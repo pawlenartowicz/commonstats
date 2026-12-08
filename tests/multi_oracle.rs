@@ -1,0 +1,191 @@
+//! p-values across many tests: `p_adjust_bh` against R `p.adjust(p, "BH")`
+//! (gated against scipy at generation, `scripts/gen_oracle.py multi`);
+//! `null_z` against numpy; `p_fwe` and `min_p_value` against direct counts by
+//! their definitions; `sign_flip_draws` at its edges.
+use commonstats::StatError;
+use commonstats::p_adjust_bh;
+use serde::Deserialize;
+
+mod common;
+use common::{Tol, assert_close};
+
+#[derive(Deserialize)]
+struct Fixture {
+    bh: Vec<Bh>,
+    null_z: Vec<NullZ>,
+}
+
+#[derive(Deserialize)]
+struct Bh {
+    p: Vec<f64>,
+    q: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+struct NullZ {
+    null: Vec<f64>,
+    z: f64,
+}
+
+fn fixture() -> Fixture {
+    let p = format!("{}/tests/fixtures/multi.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn p_adjust_bh_matches_r() {
+    let f = fixture();
+    let mut checked = 0;
+    for case in &f.bh {
+        let q = p_adjust_bh(&case.p).unwrap();
+        for (i, (&got, &want)) in q.iter().zip(&case.q).enumerate() {
+            assert_close(
+                &format!("bh m={} i={i}", case.p.len()),
+                got,
+                want,
+                // R's JSON output keeps 15 significant digits.
+                Tol {
+                    rel: 1e-14,
+                    abs: 0.0,
+                },
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 164);
+    assert_eq!(p_adjust_bh(&[]).unwrap(), Vec::<f64>::new());
+    for bad in [f64::NAN, -0.1, 1.5] {
+        assert!(matches!(
+            p_adjust_bh(&[0.2, bad]),
+            Err(StatError::DomainError(_))
+        ));
+    }
+}
+
+mod resample {
+    use super::*;
+    use commonstats::resample::{min_p_value, null_z, p_fwe, sign_flip_draws};
+
+    #[test]
+    fn null_z_matches_numpy() {
+        let f = fixture();
+        for case in &f.null_z {
+            let got = null_z(&case.null).unwrap();
+            let label = format!("null_z B={}", case.null.len());
+            assert_close(
+                &label,
+                got,
+                case.z,
+                Tol {
+                    rel: 1e-12,
+                    abs: 0.0,
+                },
+            );
+        }
+        assert_eq!(f.null_z.len(), 4);
+        // One shuffled draw: zero sd, z = ±∞, or NaN when s_0 equals the mean.
+        assert_eq!(null_z(&[2.0, 1.0]).unwrap(), f64::INFINITY);
+        assert_eq!(null_z(&[0.0, 1.0]).unwrap(), f64::NEG_INFINITY);
+        assert!(null_z(&[1.0, 1.0]).unwrap().is_nan());
+        assert!(null_z(&[1.0, 2.0, f64::NAN]).unwrap().is_nan());
+        for short in [&[][..], &[1.0][..]] {
+            assert!(matches!(null_z(short), Err(StatError::DomainError(_))));
+        }
+    }
+
+    /// A NaN made at run time, which on x86-64 has its sign bit set.
+    fn runtime_nan() -> f64 {
+        std::hint::black_box(0.0f64) / std::hint::black_box(0.0f64)
+    }
+
+    #[test]
+    fn p_fwe_counts_the_max_null() {
+        let null = [0.5, 2.0, 1.0, 3.0, 2.0];
+        let stat = [2.0, 3.0, 0.0, 3.5, f64::NAN];
+        let want = [3.0 / 5.0, 1.0 / 5.0, 1.0, 0.0, 1.0];
+        assert_eq!(p_fwe(&null, &stat).unwrap(), want);
+        assert_eq!(p_fwe(&null, &[]).unwrap(), Vec::<f64>::new());
+        // A NaN draw counts as extreme for every stat, whatever its sign bit.
+        for nan in [f64::NAN, -f64::NAN, runtime_nan()] {
+            let null = [1.0, 2.0, nan, 3.0];
+            assert_eq!(p_fwe(&null, &[2.5, 0.0, 9.0]).unwrap(), [0.5, 1.0, 0.25]);
+        }
+        assert!(matches!(p_fwe(&[], &stat), Err(StatError::DomainError(_))));
+    }
+
+    /// `min_p_value` by its definition, `O(K·B²)`, NaN draws counted as
+    /// extreme.
+    fn direct_min_p(nulls: &[&[f64]]) -> f64 {
+        let b = nulls[0].len();
+        let m: Vec<f64> = (0..b)
+            .map(|draw| {
+                nulls
+                    .iter()
+                    .map(|s| {
+                        let n = s.iter().filter(|&&x| x.is_nan() || x >= s[draw]);
+                        if draw > 0 && s[draw].is_nan() {
+                            0.0
+                        } else if s[draw].is_nan() {
+                            1.0
+                        } else {
+                            n.count() as f64 / b as f64
+                        }
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .collect();
+        m.iter().filter(|&&x| x <= m[0]).count() as f64 / b as f64
+    }
+
+    /// Three nulls of seven draws with ties inside each null and across
+    /// draws; `K = 1` is the null's own p of draw 0, a run-time NaN draw included;
+    /// empty and unequal inputs are refused.
+    #[test]
+    fn min_p_value_matches_a_direct_count() {
+        let a = [2.0, 1.0, 3.0, 2.0, 0.5, 2.0, 4.0];
+        let b = [1.5, 1.5, 0.2, 2.5, 1.5, 0.1, 0.3];
+        let c = [0.7, 0.9, 0.7, 0.1, 0.7, 2.0, 0.7];
+        let d = [0.7, runtime_nan(), 0.7, 0.1, 0.9, 2.0, 0.7];
+        let mut checked = 0usize;
+        for nulls in [
+            vec![&a[..], &b[..], &c[..]],
+            vec![&c[..], &a[..]],
+            vec![&b[..], &c[..]],
+            vec![&d[..], &b[..]],
+        ] {
+            let got = min_p_value(&nulls).unwrap();
+            assert_eq!(got, direct_min_p(&nulls), "K = {}", nulls.len());
+            checked += 1;
+        }
+        // `d`: the NaN draw counts as extreme, 5 numbers ≥ 0.7 plus the NaN.
+        for (s, own) in [
+            (&a, 5.0 / 7.0),
+            (&b, 4.0 / 7.0),
+            (&c, 6.0 / 7.0),
+            (&d, 6.0 / 7.0),
+        ] {
+            assert_eq!(min_p_value(&[&s[..]]).unwrap(), own);
+            assert_eq!(own, direct_min_p(&[&s[..]]));
+            checked += 1;
+        }
+        assert_eq!(checked, 8);
+        assert!(matches!(min_p_value(&[]), Err(StatError::DomainError(_))));
+        assert!(matches!(
+            min_p_value(&[&[][..]]),
+            Err(StatError::DomainError(_))
+        ));
+        assert_eq!(
+            min_p_value(&[&a[..], &b[..6]]),
+            Err(StatError::MismatchedLengths { a: 7, b: 6 })
+        );
+    }
+
+    #[test]
+    fn sign_flip_draws_edges() {
+        assert_eq!(sign_flip_draws(63, u64::MAX), (1u64 << 63, true));
+        assert_eq!(sign_flip_draws(64, u64::MAX), (u64::MAX, false));
+        assert_eq!(sign_flip_draws(10, 1024), (1024, true));
+        assert_eq!(sign_flip_draws(10, 1023), (1023, false));
+        assert_eq!(sign_flip_draws(0, 1), (1, true));
+    }
+}

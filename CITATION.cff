@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "commonstats — common statistical functions in Rust"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Lenartowicz
+    given-names: Paweł
+repository-code: "https://github.com/pawlenartowicz/commonstats"
+url: "https://github.com/pawlenartowicz/commonstats"
+abstract: "WASM-first Rust statistics: descriptives, hypothesis tests, distributions, density estimation, transforms, and resampling."
+keywords:
+  - statistics
+  - hypothesis testing
+  - permutation testing
+  - Rust
+  - WebAssembly
+license:
+  - MIT
+  - Apache-2.0
+version: 0.4.0
+date-released: 2026-12-08

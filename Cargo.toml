@@ -1,0 +1,86 @@
+[package]
+name = "commonstats"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.85"  # edition 2024 floor; CI checks the library (--all-features --lib) on 1.85
+license = "MIT OR Apache-2.0"
+description = "WASM-first Rust statistics: descriptives, hypothesis tests, distributions, density estimation, transforms, and resampling — validated against SciPy/R."
+repository = "https://github.com/pawlenartowicz/commonstats"
+documentation = "https://docs.rs/commonstats"
+readme = "README.md"
+authors = ["Paweł Lenartowicz"]
+keywords = ["statistics", "stats", "wasm", "distributions", "hypothesis-testing"]
+categories = ["mathematics", "science", "wasm"]
+# Repo-only files: user docs, citation metadata and the test suites with their
+# fixtures live on GitHub, not in the crate.
+exclude = ["Documentation/", "CITATION.cff", "tests/"]
+
+# docs.rs builds default features only; without this the `dist` module is missing there.
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+libm = "0.2"      # erf/erfc/tgamma — pure-Rust, WASM-clean float math
+# Philox4x32-10 streams (`from_u64_seed_stream`), multi-block `fill_u32`
+# (0.2.1 is its floor), Lemire `bounded` and `u32_to_unit_f64` behind
+# `CommonStatsRng`. The caret stops below 0.3.0 so an output-changing bump is
+# never picked up silently. default-features = false drops the rand_core impls:
+# no_std, zero deps.
+rand_philox = { version = "0.2.2", default-features = false }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+# Reads tests/fixtures/*.json oracle grids. float_roundtrip: the default parser
+# is off by an ulp on some numbers, which moves a quantile at p = 1 − 1e-10 by
+# 5e-6 relative where the tail is heavy.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# 1.11 (newest) needs rustc 1.85 per its crates.io rust-version, matching the
+# crate's own 1.85 floor exactly. default-features off + "std" only skips
+# "fork"/"timeout" (rusty-fork, tempfile) and "bit-set" (bit-set, bit-vec),
+# none of which the property suite uses.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+# Second oracle for `linalg` (tests/linalg_oracle.rs) and the baseline of
+# benches/linalg.rs. Dev-only: never in the library's dependency tree, so the
+# published crate and the wasm32 build stay faer-free. Capped to its minor
+# version and held in Cargo.lock: a faer update can move results.
+faer = { version = "~0.24", default-features = false, features = ["std"] }
+
+[features]
+default = ["std"]
+# Float math through the host's math library (`std`'s `f64` methods): faster,
+# results may differ between hosts by about an ulp.
+std = []
+# Float math through `libm` even when `std` is on: the same bits on every
+# target. Wins over `std`, so no dependency can switch it off.
+bit-parity = []
+dist = []
+
+# The oracle and property suites spend minutes unoptimised; at opt-level 2 the
+# whole `cargo test` (build included) takes well under half the time.
+[profile.test]
+opt-level = 2
+
+[lib]
+name = "commonstats"
+
+# Native `linalg` against faer (sequential).
+# Plain `std::time::Instant`, no bench framework. Run on a quiet machine:
+# `cargo bench --bench linalg`.
+[[bench]]
+name = "linalg"
+harness = false
+
+# Evaluator of `scripts/accuracy_sweep.py`; needs the distributions. Kept beside
+# the sweep in `scripts/` rather than in `examples/`: it is a test harness, not
+# a usage example.
+[[example]]
+name = "accuracy_probe"
+path = "scripts/accuracy_probe.rs"
+required-features = ["dist"]
+
+# Mirrors the CI gate (`clippy --all-features -- -D warnings`) for local builds.
+# `unsafe_code`/`missing_docs` stay in lib.rs as the owning site. Pedantic is left
+# off: it fires ~340× on intentional numeric casts (`usize as f64`) and float
+# comparisons that are correct here.
+[lints.clippy]
+all = { level = "deny", priority = -1 }

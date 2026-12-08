@@ -1,0 +1,344 @@
+[
+{
+"args": [
+1e-09
+],
+"expected": 6.828422082233159,
+"tier": "tail",
+"band": 1e-15,
+"xcheck": {
+"scipy": {
+"val": 6.828422082233159,
+"rel": 2.196706115413699e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+1e-07
+],
+"expected": 6.022102225523594,
+"tier": "tail",
+"band": 1e-15,
+"xcheck": {
+"scipy": {
+"val": 6.022102225523595,
+"rel": 1.829055531135688e-16
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+1e-06
+],
+"expected": 5.575383283274758,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 5.575383283274757,
+"rel": 1.2860177735496618e-16
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.001
+],
+"expected": 3.942391327317699,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 3.942391327317699,
+"rel": 1.3808578885648957e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.01
+],
+"expected": 3.2189490394340208,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 3.2189490394340208,
+"rel": 2.3749814199308184e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.05
+],
+"expected": 2.596227573903428,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 2.596227573903428,
+"rel": 7.436700315198517e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.1
+],
+"expected": 2.2761406940777196,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 2.2761406940777196,
+"rel": 3.251845718081605e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.25
+],
+"expected": 1.766115033773212,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 1.7661150337732119,
+"rel": 8.622266569242916e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.4
+],
+"expected": 1.4358461431214866,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 1.4358461431214866,
+"rel": 3.388540473467592e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.5
+],
+"expected": 1.2488319167365467,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 1.2488319167365465,
+"rel": 1.2630322129720533e-16
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.6
+],
+"expected": 1.0720809920306764,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 1.0720809920306764,
+"rel": 6.483979532318003e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.75
+],
+"expected": 0.8045400319539775,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.8045400319539774,
+"rel": 1.0317876212915895e-16
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.9
+],
+"expected": 0.48688926896175183,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.48688926896175183,
+"rel": 1.545752147419739e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.95
+],
+"expected": 0.3397203443598702,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.3397203443598702,
+"rel": 6.616318487895644e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.99
+],
+"expected": 0.15037704502475857,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.15037704502475857,
+"rel": 8.08443381016437e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.999
+],
+"expected": 0.0474460298714545,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.0474460298714545,
+"rel": 6.577196004964537e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.999999
+],
+"expected": 0.00150000037502177,
+"tier": "bulk",
+"band": null,
+"xcheck": {
+"scipy": {
+"val": 0.0015000003750217697,
+"rel": 9.57302744392567e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.9999999
+],
+"expected": 0.0004743416607589625,
+"tier": "tail",
+"band": 1e-15,
+"xcheck": {
+"scipy": {
+"val": 0.0004743416607589625,
+"rel": 2.4874509704767262e-17
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+},
+{
+"args": [
+0.999999999
+],
+"expected": 4.743416424361932e-05,
+"tier": "tail",
+"band": 1e-15,
+"xcheck": {
+"scipy": {
+"val": 4.7434164243619336e-05,
+"rel": 2.1729029579945143e-16
+},
+"r": {
+"val": null,
+"rel": null
+}
+}
+}
+]

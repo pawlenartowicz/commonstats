@@ -1,0 +1,221 @@
+//! The types every fit shares: the reference method, the test result, the
+//! confidence interval and the effect size.
+use crate::Sidedness;
+use crate::error::StatError;
+use alloc::vec::Vec;
+
+/// How a test's p-value is computed.
+///
+/// ```
+/// use commonstats::{Method, Sidedness, TwoSample, TwoSampleH, VarAssumption};
+/// let f = TwoSample::fit(&[5.1, 4.9, 6.2, 5.5, 5.8], &[6.1, 5.9, 7.0, 6.5, 6.8]).unwrap();
+/// let h = TwoSampleH::MeanDiff { var: VarAssumption::Equal };
+/// let perm = Method::Permutation { n_perm: 9999, seed: 42 };
+/// let r = f.test(h, Sidedness::TwoSided, perm).unwrap();
+/// let info = r.perm.unwrap();
+/// assert_eq!(info.n_draws, 9999);
+/// assert_eq!(info.null.len(), 9999);
+/// assert!(r.p_value >= 1.0 / 9999.0);
+/// // The statistic is the analytic test's; only the p-value is from the draws.
+/// assert_eq!(r.statistic, f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap().statistic);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// The analytic reference distribution of the statistic (t, F, χ², exact
+    /// binomial).
+    Analytic,
+    /// Permutation null with `n_perm` draws in total, the identity included:
+    /// draw 0 is the observed data, draws `1..n_perm` are random, drawn from
+    /// the published stream of `seed` ([`crate::resample::draw_permutation`],
+    /// [`crate::resample::draw_sign_flips`]). Sign flips enumerate all `2ⁿ` patterns
+    /// instead when `n < 64` and `2ⁿ ≤ n_perm`. With `B` the draw count and
+    /// `T` the statistic oriented by the side (itself for `Greater`, negated
+    /// for `Less`, absolute for `TwoSided`), p = `#{d in 0..B : T_d ≥ T_0} / B`,
+    /// so p ≥ 1/B. The same data, seed and `n_perm` give the same draws and the
+    /// same p as neurostats. `statistic` and `df` of the result stay the
+    /// analytic test's; only `p_value` comes from the draws. Each fit's `test`
+    /// names its draw rule; a hypothesis without one returns
+    /// [`StatError::DomainError`], as does `n_perm` of 0 or above `u32::MAX`,
+    /// or more draws than memory can hold (8 bytes each, kept in
+    /// [`PermInfo::null`]).
+    Permutation {
+        /// Total draw count `B`, the identity included; `1 ≤ n_perm ≤ u32::MAX`.
+        n_perm: u64,
+        /// Run seed: draw `d ≥ 1` is a pure function of `(seed, d)`.
+        seed: u64,
+    },
+}
+
+/// The outcome of a hypothesis test. `statistic`, `df` and `df2` are named on
+/// each fit's `test`; `p_value` is the tail that `side` names.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct TestResult {
+    /// Test statistic (t, F, χ², or the success count of the binomial test).
+    pub statistic: f64,
+    /// Degrees of freedom of the reference distribution: the single df of t
+    /// and χ², d1 of F, and the number of trials of the binomial test.
+    pub df: f64,
+    /// d2 of an F: `N − k` of a one-way ANOVA, `n − p` of a regression's
+    /// partial F; `None` for every other test.
+    pub df2: Option<f64>,
+    /// p-value of the side in `side`.
+    pub p_value: f64,
+    /// The alternative the p-value is for.
+    pub side: Sidedness,
+    /// Permutation details; `None` under [`Method::Analytic`].
+    pub perm: Option<PermInfo>,
+}
+
+/// Details of a permutation p-value.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PermInfo {
+    /// Number of draws B, the identity draw included.
+    pub n_draws: u64,
+    /// Whether every sign pattern was enumerated (B = 2ⁿ).
+    pub exact: bool,
+    /// The largest statistic among draws 1..B−1, oriented by the side as the
+    /// p-value compares it (negated for `Less`, absolute for `TwoSided`), to
+    /// show the margin of the observed statistic past the 1/B floor of the
+    /// p-value. `−∞` when B = 1; `+∞` when a draw failed (see `failed`).
+    pub null_max: f64,
+    /// Draws among 1..B−1 whose statistic is NaN: a draw with no spread
+    /// (0/0), or an OLS draw whose design is degenerate. Each counts as at
+    /// least as extreme as the observed statistic, so the p-value stays
+    /// conservative.
+    pub failed: u64,
+    /// The statistic of every draw, in draw order, draw 0 the observed data;
+    /// `len == n_draws`. Oriented as the p-value compares it: itself for
+    /// `Greater`, negated for `Less`, absolute for `TwoSided`. NaN for a
+    /// failed draw. Feeds [`crate::resample::null_z`] and
+    /// [`crate::resample::min_p_value`]; `min_p_value(&[&null])` equals
+    /// `p_value`.
+    pub null: Vec<f64>,
+}
+
+/// A two-sided confidence interval.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Ci {
+    /// Lower endpoint.
+    pub lower: f64,
+    /// Upper endpoint.
+    pub upper: f64,
+    /// Nominal coverage probability (e.g. 0.95).
+    pub level: f64,
+}
+
+/// Which effect size to report. Each fit's `effect_size` lists the kinds its
+/// hypotheses accept; any other kind is a [`StatError::DomainError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    /// The hypothesis's usual measure, named on each fit's `effect_size`.
+    Default,
+    /// Cohen's d: mean difference over a standard deviation (ddof 1).
+    CohenD,
+    /// Hedges' g: Cohen's d times the exact small-sample factor
+    /// `J(df) = Γ(df/2) / (√(df/2)·Γ((df − 1)/2))` (Hedges 1981).
+    HedgesG,
+    /// Glass's Δ: mean difference over the sd (ddof 1) of the `control`
+    /// group, no small-sample adjustment.
+    GlassDelta {
+        /// The group whose sd is the denominator.
+        control: Group,
+    },
+    /// The raw difference, in the data's units.
+    Unstandardised,
+    /// The ratio of the sample variances (ddof 1), `var(a)/var(b)`.
+    VarianceRatio,
+    /// η² = SSB / SST.
+    EtaSquared,
+    /// ω² = (SSB − (k − 1)·MSW) / (SST + MSW), not truncated at 0.
+    OmegaSquared,
+    /// Pearson's r.
+    R,
+    /// r².
+    RSquared,
+    /// Cramér's V.
+    CramersV,
+    /// Cohen's w = √(χ²/N).
+    CohenW,
+    /// Partial R² of a set of regression columns.
+    PartialR2,
+    /// Cohen's f² = partial R² / (1 − partial R²).
+    CohenF2,
+}
+
+/// One of the two samples of a two-sample fit: `A` is the first argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// The first sample.
+    A,
+    /// The second sample.
+    B,
+}
+
+/// An effect size and the kind it is. `kind` is never [`EffectKind::Default`]:
+/// it names the measure `Default` resolved to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EffectSize {
+    /// The measure.
+    pub kind: EffectKind,
+    /// Its value.
+    pub value: f64,
+}
+
+/// `kind` with `Default` replaced by `default`, paired with the value `value`
+/// gives for it; `DomainError` when `value` returns `None` (the kind does not
+/// apply to the hypothesis).
+pub(crate) fn effect(
+    kind: EffectKind,
+    default: EffectKind,
+    value: impl FnOnce(EffectKind) -> Option<f64>,
+) -> Result<EffectSize, StatError> {
+    let kind = if kind == EffectKind::Default {
+        default
+    } else {
+        kind
+    };
+    value(kind)
+        .map(|value| EffectSize { kind, value })
+        .ok_or(StatError::DomainError(
+            "effect kind does not apply to this hypothesis",
+        ))
+}
+
+/// The error of a hypothesis that has no permutation scheme.
+pub(crate) fn no_scheme() -> StatError {
+    StatError::DomainError("this hypothesis has no permutation scheme")
+}
+
+/// `Ok` for [`Sidedness::Greater`], the only side of an F or χ² omnibus
+/// statistic (its upper tail); `DomainError` otherwise.
+pub(crate) fn upper_only(side: Sidedness) -> Result<(), StatError> {
+    if side == Sidedness::Greater {
+        Ok(())
+    } else {
+        Err(StatError::DomainError(
+            "an F or χ² omnibus test has only the Greater side",
+        ))
+    }
+}
+
+/// A [`TestResult`] of the analytic method.
+pub(crate) fn analytic(
+    statistic: f64,
+    df: f64,
+    df2: Option<f64>,
+    p_value: f64,
+    side: Sidedness,
+) -> TestResult {
+    TestResult {
+        statistic,
+        df,
+        df2,
+        p_value,
+        side,
+        perm: None,
+    }
+}

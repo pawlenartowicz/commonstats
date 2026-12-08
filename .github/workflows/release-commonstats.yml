@@ -1,0 +1,26 @@
+name: Release commonstats
+
+# Publishes the commonstats crate to crates.io via Trusted Publishing (OIDC) —
+# no API token stored in the repo. Triggered by a vX.Y.Z tag.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # mint the short-lived OIDC token for crates.io
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # A tag on an untested commit must not reach crates.io.
+      - run: cargo test --all-features
+      - name: Exchange OIDC for a crates.io token
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
