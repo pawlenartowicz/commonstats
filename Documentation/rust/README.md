@@ -16,7 +16,7 @@ conventions and references: `cargo doc --open` or [docs.rs](https://docs.rs/comm
 | `density`      | (base)       | kernel density estimation and auto-histograms                     |
 | `transform`    | (base)       | distribution-free transforms (rank, normal-scores, Box–Cox, Yeo–Johnson, quantile-normalize) |
 | `htest`        | (base)       | hypothesis tests (OLS regression included), effect sizes, confidence intervals, Benjamini–Hochberg adjusted p |
-| `linalg`       | (base)       | Householder QR least squares, Cholesky and its triangular solves, the Gram matrix (column-major `f64`) |
+| `linalg`       | (base)       | Householder QR least squares, Cholesky and its triangular solves, the Gram matrix, top-k tridiagonal eigenpairs (column-major `f64`) |
 | `error`        | (base)       | `StatError`                                                       |
 | `nan`          | (base)       | `clean`                                                            |
 | `dist`         | `dist`       | continuous + discrete distribution objects (CDF/SF/PDF/quantile), PIT, and samplers |
@@ -212,6 +212,9 @@ linalg::cholesky(a: &mut [f64], n: usize) -> Result<()>  // in place, lower L; N
 linalg::solve_lower(l: &[f64], n: usize, x: &mut [f64]) -> Result<()>   // x ← L⁻¹x
 linalg::solve_lower_t(l: &[f64], n: usize, x: &mut [f64]) -> Result<()> // x ← L'⁻¹x
 linalg::gram(vectors: &[f64], m: usize) -> Result<Vec<f64>>  // Σ v v' over contiguous vectors of length m; m × m
+linalg::tridiag_top_k(d: &[f64], e: &[f64], k: usize) -> Result<SymEig> // k largest eigenpairs of the symmetric tridiagonal T (diagonal d, length m; off-diagonal e, length m − 1)
+    // SymEig { n, values (ascending), vectors (column-major n × values.len()) }; largest-magnitude entry of each vector positive
+    // bisection + inverse iteration, as LAPACK dstebz + dstein; DomainError for non-finite entries or k > m; NoConvergence { iterations }
 ```
 
 `cholesky`, its solves and `gram` fix their summation order (each entry sums its terms in a stated order, one at a time), so a result is the same bits wherever the same order is used.

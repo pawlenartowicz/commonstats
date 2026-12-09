@@ -4,7 +4,8 @@
 //! accumulator core (`accum`), descriptives (`descriptive`), kernel density and
 //! auto-histograms (`density`), distribution-free transforms (`transform`), and
 //! hypothesis tests (`htest`, with `Method::Permutation`), dense linear
-//! algebra (`linalg`: QR, Cholesky, the Gram matrix), the fixed-bin histogram
+//! algebra (`linalg`: QR, Cholesky, the Gram matrix, top-k tridiagonal
+//! eigenpairs), the fixed-bin histogram
 //! and ECDF (`accum::histogram`), the counter-based Philox RNG with Lemire
 //! bounded ints (`rng`), and resampling (`resample`: draw-addressable index
 //! generation, sign-flip generation, the permutation-test draws, p-values

@@ -42,6 +42,11 @@ pub enum StatError {
         /// Index of the column whose pivot failed, from 0.
         column: usize,
     },
+    /// An iterative method stopped without meeting its convergence test.
+    NoConvergence {
+        /// Iterations run before giving up.
+        iterations: usize,
+    },
 }
 
 impl fmt::Display for StatError {
@@ -63,6 +68,9 @@ impl fmt::Display for StatError {
                 f,
                 "matrix is not positive definite (pivot of column {column})"
             ),
+            StatError::NoConvergence { iterations } => {
+                write!(f, "no convergence after {iterations} iterations")
+            }
         }
     }
 }

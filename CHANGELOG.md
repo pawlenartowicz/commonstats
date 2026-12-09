@@ -3,6 +3,12 @@
 All notable changes to this crate are documented in this file. Earlier
 releases (0.1.0–0.2.2) predate it.
 
+## [0.4.1]
+
+### Added
+
+- `linalg::tridiag_top_k(d, e, k)` and `linalg::SymEig`: the `k` largest eigenpairs of a symmetric tridiagonal matrix, by bisection and inverse iteration (LAPACK `dstebz` + `dstein`), checked against SciPy's `eigh_tridiagonal`. New error variant `StatError::NoConvergence { iterations }`.
+
 ## [0.4.0] — 2026-12-08
 
 ### Breaking

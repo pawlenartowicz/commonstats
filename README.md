@@ -11,7 +11,7 @@
 
 - **Descriptives** — mean, variance, median, skewness, kurtosis, covariance, correlation.
 - **Hypothesis tests** — t-tests (one-sample, two-sample, Welch, paired), one-way ANOVA, F-test, χ² tests, correlation test, exact binomial test, linear regression (OLS: coefficient t-tests and the partial F of a set of columns), each one- or two-sided, with effect sizes and confidence intervals, and Benjamini–Hochberg adjusted p-values. Fit the data once, then ask the fit for a test, a confidence interval or an effect size.
-- **Linear algebra** — Householder QR least squares, Cholesky and its solves, the Gram matrix, in pure Rust.
+- **Linear algebra** — Householder QR least squares, Cholesky and its solves, the Gram matrix, the top-k eigenpairs of a symmetric tridiagonal matrix, in pure Rust.
 - **Distributions** (feature `dist`) — continuous and discrete distributions with CDF, quantile, density and sampling.
 - **Density** — kernel density estimation and histograms.
 - **Transforms** — ranks, normal scores, Box–Cox, Yeo–Johnson, quantile normalisation.

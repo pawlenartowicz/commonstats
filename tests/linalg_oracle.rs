@@ -4,7 +4,7 @@
 //! `scipy.linalg.cho_solve`; the Gram matrix against numpy `D @ D.T`. faer
 //! (dev-dependency) is a second oracle on the same inputs.
 use commonstats::StatError;
-use commonstats::linalg::{cholesky, gram, qr, solve_lower, solve_lower_t};
+use commonstats::linalg::{cholesky, gram, qr, solve_lower, solve_lower_t, tridiag_top_k};
 use serde::Deserialize;
 
 const EPS: f64 = f64::EPSILON;
@@ -14,6 +14,17 @@ struct Fixture {
     lstsq: Vec<Lstsq>,
     cholesky: Vec<Chol>,
     gram: Vec<Gram>,
+    tridiag: Vec<Tridiag>,
+}
+
+#[derive(Deserialize)]
+struct Tridiag {
+    m: usize,
+    k: usize,
+    d: Vec<f64>,
+    e: Vec<f64>,
+    values: Vec<f64>,
+    vectors: Option<Vec<f64>>,
 }
 
 #[derive(Deserialize)]
@@ -284,4 +295,97 @@ fn faer_agrees() {
         checked += 1;
     }
     assert_eq!(checked, 19);
+}
+
+/// `tridiag_top_k` against `scipy.linalg.eigh_tridiagonal(select='i',
+/// lapack_driver='stebz')` (LAPACK `dstebz` + `dstein`): eigenvalues to
+/// `m ε ‖T‖₁`; eigenvectors through the subspace of each group of values
+/// closer than `10⁻³ ‖T‖₁` (`‖Z − W W' Z‖_F`, the root sum of squared sines
+/// of the principal angles, below 1e-10). Residual and orthogonality on
+/// every case; faer's dense eigenvalues as a second check for `m ≤ 100`.
+#[test]
+fn tridiag_against_scipy() {
+    use faer::{Mat, Side};
+    let f: Fixture = load("linalg");
+    let (mut worst_res, mut worst_orth) = (0.0f64, 0.0f64);
+    for c in &f.tridiag {
+        let (m, k) = (c.m, c.k);
+        let r = tridiag_top_k(&c.d, &c.e, k).unwrap();
+        let norm1 = (0..m)
+            .map(|i| {
+                c.d[i].abs()
+                    + if i > 0 { c.e[i - 1].abs() } else { 0.0 }
+                    + c.e.get(i).map_or(0.0, |x| x.abs())
+            })
+            .fold(0.0, f64::max);
+        let tol = m as f64 * EPS * norm1;
+        for (g, w) in r.values.iter().zip(&c.values) {
+            assert!((g - w).abs() <= tol, "values m={m} k={k}: {g} vs {w}");
+        }
+        if m <= 100 {
+            let t = Mat::from_fn(m, m, |i, j| match i.abs_diff(j) {
+                0 => c.d[i],
+                1 => c.e[i.min(j)],
+                _ => 0.0,
+            });
+            let all = t.self_adjoint_eigenvalues(Side::Lower).unwrap();
+            for (g, w) in r.values.iter().zip(&all[m - k..]) {
+                assert!((g - w).abs() <= tol, "faer m={m} k={k}");
+            }
+        }
+        let col = |v: &[f64], j: usize| v[j * m..(j + 1) * m].to_vec();
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let mut res = 0.0;
+        let mut orth = 0.0;
+        for j in 0..k {
+            let z = col(&r.vectors, j);
+            for i in 0..m {
+                let mut tz = c.d[i] * z[i] - r.values[j] * z[i];
+                if i > 0 {
+                    tz += c.e[i - 1] * z[i - 1];
+                }
+                if i + 1 < m {
+                    tz += c.e[i] * z[i + 1];
+                }
+                res += tz * tz;
+            }
+            for b in 0..k {
+                let want = if b == j { 1.0 } else { 0.0 };
+                orth += (dot(&z, &col(&r.vectors, b)) - want).powi(2);
+            }
+        }
+        worst_res = worst_res.max(res.sqrt() / tol);
+        worst_orth = worst_orth.max(orth.sqrt() / (m as f64 * EPS));
+        let Some(w) = &c.vectors else { continue };
+        let mut a = 0;
+        while a < k {
+            let mut b = a + 1;
+            while b < k && c.values[b] - c.values[b - 1] < 1e-3 * norm1 {
+                b += 1;
+            }
+            let mut ss = 0.0;
+            for j in a..b {
+                let mut z = col(&r.vectors, j);
+                for i in a..b {
+                    let wi = col(w, i);
+                    let p = dot(&wi, &z);
+                    z.iter_mut().zip(&wi).for_each(|(x, y)| *x -= p * y);
+                }
+                ss += dot(&z, &z);
+            }
+            assert!(
+                ss.sqrt() < 1e-10,
+                "vectors m={m} k={k} group {a}..{b}: {}",
+                ss.sqrt()
+            );
+            a = b;
+        }
+    }
+    eprintln!(
+        "tridiag: worst residual / (m ε ‖T‖₁) = {worst_res:.3}, worst orthogonality / (m ε) = {worst_orth:.3}"
+    );
+    // Measured 0.57 and 0.33 over these fixtures; the rustdoc of
+    // `tridiag_top_k` states the bounds measured on a wider set.
+    assert!(worst_res <= 1.0 && worst_orth <= 2.0);
+    assert_eq!(f.tridiag.len(), 16);
 }

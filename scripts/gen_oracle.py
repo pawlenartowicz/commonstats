@@ -2476,8 +2476,28 @@ def gen_linalg():
     for m, count in ((50, 21), (7, 16)):
         d = rng.normal(size=(count, m))
         gram.append({"m": m, "vectors": list(d.ravel()), "g": list((d.T @ d).T.ravel())})
+    # Top-k tridiagonal eigenpairs: LAPACK dstebz (values) + dstein (vectors).
+    tri = []
+    def tri_case(d, e, k):
+        m = len(d)
+        w, v = sla.eigh_tridiagonal(d, e, select="i", select_range=(m - k, m - 1),
+                                    lapack_driver="stebz")
+        # Vectors only up to 50 000 entries (size); larger cases check values,
+        # residual and orthogonality.
+        tri.append({"m": m, "k": k, "d": list(d), "e": list(e), "values": list(w),
+                    "vectors": list(v.T.ravel()) if m * k <= 50_000 else None})
+    for m in (1, 2, 10, 100, 1000):
+        d, e = rng.normal(size=m), rng.normal(size=m - 1)
+        for k in sorted({1, 10, 50, m}):
+            if k <= m:
+                tri_case(d, e, k)
+    tri_case(np.abs(10.0 - np.arange(21.0)), np.ones(20), 4)            # Wilkinson W21+
+    b, c = rng.normal(size=5), rng.normal(size=4)
+    tri_case(np.concatenate([b, b]), np.concatenate([c, [0.0], c]), 10)  # every value twice
+    i = np.arange(50.0)
+    tri_case(10.0 ** (-i / 5), 10.0 ** (-i[:-1] / 5) / 2, 50)           # graded
     with open(os.path.join(OUT, "linalg.json"), "w") as f:
-        json.dump({"lstsq": ls, "cholesky": chol, "gram": gram}, f)
+        json.dump({"lstsq": ls, "cholesky": chol, "gram": gram, "tridiag": tri}, f)
     nist = [_nist(name, kind) for name, kind in NIST_SETS.items()]
     # R's lm on the same design matrices, for the LRE comparison.
     jobs = [{"func": f, "args": [s["n"], s["p"], j + 1] + s["y"] + s["x"]}
@@ -2488,7 +2508,8 @@ def gen_linalg():
         s["r_coef"], s["r_se"] = vals[0::2], vals[1::2]
     with open(os.path.join(OUT, "linalg_nist.json"), "w") as f:
         json.dump(nist, f)
-    print(f"wrote linalg.json ({len(ls)} lstsq, {len(chol)} cholesky, {len(gram)} gram), "
+    print(f"wrote linalg.json ({len(ls)} lstsq, {len(chol)} cholesky, {len(gram)} gram, "
+          f"{len(tri)} tridiag), "
           f"linalg_nist.json ({len(nist)} sets)")
 
 
