@@ -7,7 +7,7 @@ use commonstats::p_adjust_bh;
 use serde::Deserialize;
 
 mod common;
-use common::{Tol, assert_close};
+use common::{Tol, assert_close, load};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -28,8 +28,7 @@ struct NullZ {
 }
 
 fn fixture() -> Fixture {
-    let p = format!("{}/tests/fixtures/multi.json", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    load("multi")
 }
 
 #[test]
@@ -65,6 +64,26 @@ fn p_adjust_bh_matches_r() {
 mod resample {
     use super::*;
     use commonstats::resample::{min_p_value, null_z, p_fwe, sign_flip_draws};
+
+    /// The z of a null does not depend on its unit, and constant draws have sd 0
+    /// whatever their mean rounds to.
+    #[test]
+    fn null_z_at_any_scale_and_on_constant_draws() {
+        // Shuffled draws MAX, 0 and 1: z = −(4/3)/(√2/3) = −2√2, the 1 far below an ulp.
+        let z = null_z(&[-f64::MAX, f64::MAX, 0.0, 1.0]).unwrap();
+        assert!((z + 8f64.sqrt()).abs() <= 1e-14, "MAX: {z}");
+        for s in [1.0, 1e200, -1e200, 1e-200, 5e307, 4e-320] {
+            // Shuffled draws s and 2s: mean 1.5·s, sd s/2.
+            let z = null_z(&[3.0 * s, s, 2.0 * s]).unwrap();
+            let want = 3.0 * s.signum();
+            assert!((z - want).abs() <= 1e-15 * 3.0, "scale {s:e}: {z}");
+        }
+        assert!(null_z(&[0.1; 4]).unwrap().is_nan());
+        assert_eq!(null_z(&[1.0, 0.1, 0.1, 0.1]).unwrap(), f64::INFINITY);
+        assert_eq!(null_z(&[-1.0, 0.1, 0.1, 0.1]).unwrap(), f64::NEG_INFINITY);
+        assert!(null_z(&[1.0, f64::NAN, 0.1]).unwrap().is_nan());
+        assert!(null_z(&[1.0, f64::INFINITY, 0.1]).unwrap().is_nan());
+    }
 
     #[test]
     fn null_z_matches_numpy() {
@@ -102,8 +121,9 @@ mod resample {
     fn p_fwe_counts_the_max_null() {
         let null = [0.5, 2.0, 1.0, 3.0, 2.0];
         let stat = [2.0, 3.0, 0.0, 3.5, f64::NAN];
-        let want = [3.0 / 5.0, 1.0 / 5.0, 1.0, 0.0, 1.0];
-        assert_eq!(p_fwe(&null, &stat).unwrap(), want);
+        let p = p_fwe(&null, &stat).unwrap();
+        assert_eq!(p[..4], [3.0 / 5.0, 1.0 / 5.0, 1.0, 0.0]);
+        assert!(p[4].is_nan());
         assert_eq!(p_fwe(&null, &[]).unwrap(), Vec::<f64>::new());
         // A NaN draw counts as extreme for every stat, whatever its sign bit.
         for nan in [f64::NAN, -f64::NAN, runtime_nan()] {
@@ -114,19 +134,20 @@ mod resample {
     }
 
     /// `min_p_value` by its definition, `O(K·B²)`, NaN draws counted as
-    /// extreme.
+    /// extreme, NaN for a NaN observed draw.
     fn direct_min_p(nulls: &[&[f64]]) -> f64 {
         let b = nulls[0].len();
+        if nulls.iter().any(|s| s[0].is_nan()) {
+            return f64::NAN;
+        }
         let m: Vec<f64> = (0..b)
             .map(|draw| {
                 nulls
                     .iter()
                     .map(|s| {
                         let n = s.iter().filter(|&&x| x.is_nan() || x >= s[draw]);
-                        if draw > 0 && s[draw].is_nan() {
+                        if s[draw].is_nan() {
                             0.0
-                        } else if s[draw].is_nan() {
-                            1.0
                         } else {
                             n.count() as f64 / b as f64
                         }
@@ -169,6 +190,10 @@ mod resample {
             checked += 1;
         }
         assert_eq!(checked, 8);
+        // A NaN observed draw in any null gives NaN.
+        let e = [runtime_nan(), 1.0, 2.0, 0.5, 0.9, 2.0, 0.7];
+        assert!(min_p_value(&[&a[..], &e[..]]).unwrap().is_nan());
+        assert!(min_p_value(&[&e[..]]).unwrap().is_nan());
         assert!(matches!(min_p_value(&[]), Err(StatError::DomainError(_))));
         assert!(matches!(
             min_p_value(&[&[][..]]),

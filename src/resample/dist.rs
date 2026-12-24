@@ -6,6 +6,7 @@ use crate::accum::{Accumulator, Mergeable, quantile_sorted};
 use crate::error::StatError;
 use crate::htest::Ci;
 use crate::htest::ci::check_level;
+use crate::resample::tie::TieScale;
 use alloc::vec::Vec;
 
 /// Monte-Carlo permutation p-value accumulator.
@@ -16,21 +17,27 @@ use alloc::vec::Vec;
 /// p is `1/(B + 1)`. It is a valid Monte-Carlo permutation p
 /// (`P(p ≤ α) ≤ α`), slightly conservative rather than unbiased (Davison &
 /// Hinkley 1997; Phipson & Smyth 2010). The observed statistic is the same injected `statistic` evaluated on
-/// the identity (unpermuted) index, computed once by the consumer before the
-/// loop. Validated by exact full-enumeration p-values on tiny samples.
+/// the identity (unpermuted) index, computed once by the caller before the
+/// loop.
 ///
-/// NaN, as in the fits' permutation p: a NaN draw counts as extreme, and a
-/// NaN observed statistic counts every draw, so p = 1.
+/// Ties: a draw that ties the observed statistic up to rounding counts (the tie
+/// rule in [`crate::resample`]). The rule reads the spread of the draws, so
+/// every draw is kept: 8 bytes each, and `O(B log B)` for `finalize`.
+///
+/// NaN: a NaN draw counts as at least as extreme as the observed statistic and
+/// is counted apart ([`NullDist::nan_count`]); a NaN observed statistic gives
+/// p = NaN (see [`crate::nan`]).
 ///
 /// `finalize()` returns the p-value; an empty accumulator (`B = 0`) yields
-/// `1/1 = 1.0`.
+/// `1/1 = 1.0`. [`NullDist::empty`] with draws folded in has no observed
+/// statistic to compare them with and yields NaN.
+// No `Default`: `empty()` has no observed statistic, so `accum::from_slice` must not accept it.
 #[derive(Debug, Clone)]
 pub struct NullDist {
     observed: f64,
     side: Sidedness,
-    set: bool,  // false only for the unconfigured monoid identity (empty())
-    count: u64, // draws as-or-more-extreme than `observed`
-    b: u64,     // draws folded in
+    set: bool, // false only for the unconfigured monoid identity (empty())
+    draws: Vec<f64>,
 }
 
 impl NullDist {
@@ -41,23 +48,35 @@ impl NullDist {
             observed,
             side,
             set: true,
-            count: 0,
-            b: 0,
+            draws: Vec::new(),
         }
+    }
+
+    /// Number of NaN draws folded in (each counted as extreme).
+    pub fn nan_count(&self) -> u64 {
+        self.draws.iter().filter(|x| x.is_nan()).count() as u64
     }
 }
 
 impl Mergeable for NullDist {
-    fn merge(&mut self, o: &Self) {
-        // Adopt the configured operand's setup when self is the empty identity —
-        // mirrors `Variance::merge`'s n==0 absorb.
+    /// An unconfigured [`NullDist::empty`] on either side is absorbed.
+    ///
+    /// # Errors
+    /// [`StatError::DomainError`] if both are configured with a different
+    /// `observed` value (compared bitwise, so NaN matches NaN) or `side`.
+    fn merge(&mut self, o: &Self) -> Result<(), StatError> {
         if !self.set {
             self.observed = o.observed;
             self.side = o.side;
             self.set = o.set;
+        } else if o.set && (self.observed.to_bits() != o.observed.to_bits() || self.side != o.side)
+        {
+            return Err(StatError::DomainError(
+                "merge: null distributions with different observed value or side",
+            ));
         }
-        self.count += o.count;
-        self.b += o.b;
+        self.draws.extend_from_slice(&o.draws);
+        Ok(())
     }
 }
 
@@ -72,41 +91,48 @@ impl Accumulator for NullDist {
             observed: f64::NAN,
             side: Sidedness::TwoSided,
             set: false,
-            count: 0,
-            b: 0,
+            draws: Vec::new(),
         }
     }
     fn update(&mut self, x: f64) {
-        self.b += 1;
-        let (t, t0) = match self.side {
-            Sidedness::Less => (-x, -self.observed),
-            Sidedness::Greater => (x, self.observed),
-            Sidedness::TwoSided => (x.abs(), self.observed.abs()),
-        };
-        // Not below t0: a NaN on either side compares as None and counts.
-        if t.partial_cmp(&t0) != Some(core::cmp::Ordering::Less) {
-            self.count += 1;
-        }
+        self.draws.push(x);
     }
     fn finalize(&self) -> f64 {
-        (self.count as f64 + 1.0) / (self.b as f64 + 1.0)
+        // NaN too while unconfigured (`observed` is NaN then), except over no draws.
+        if !self.set && self.draws.is_empty() {
+            return 1.0;
+        }
+        if self.observed.is_nan() {
+            return f64::NAN;
+        }
+        let orient = |x: f64| self.side.orient(x);
+        let t0 = orient(self.observed);
+        let mut all: Vec<f64> = self.draws.iter().map(|&x| orient(x)).collect();
+        all.push(t0);
+        // Sorted, so the p does not depend on how the draws were merged.
+        all.sort_unstable_by(f64::total_cmp);
+        let cut = TieScale::new(all).cut(t0, 0.0);
+        // A NaN draw is not below `cut` and counts.
+        let b = self.draws.len();
+        let below = self.draws.iter().filter(|&&x| orient(x) < cut).count();
+        ((b - below) as f64 + 1.0) / (b as f64 + 1.0)
     }
 }
 
 /// Percentile-bootstrap CI accumulator.
 ///
-/// Store-and-sort (decision 2026-06-21): holds every per-draw statistic; `merge`
-/// concatenates; `finalize` sorts and reads off percentiles. Costs `O(B)`
-/// **scalars**, not `O(B·n)` data copies, and gives an *exact* percentile CI; a
-/// future t-digest backend is a drop-in `O(1)` swap behind the same `finalize` — see [`crate::accum::TDigest`].
+/// Holds every per-draw statistic (`O(B)` scalars, not `O(B·n)` data copies):
+/// `merge` concatenates, `finalize` sorts and reads off the exact percentiles.
 ///
 /// Convention: percentile-bootstrap CI at confidence `level` (e.g. `0.95` →
 /// the 2.5th/97.5th percentiles). Percentiles use linear interpolation between
-/// order statistics — `Matches numpy.percentile(..., method="linear")` (its
-/// default; Hyndman–Fan type 7). Validated by feeding known statistic-value sets
-/// directly.
+/// order statistics. Matches `numpy.percentile(..., method="linear")` (its
+/// default; Hyndman–Fan type 7).
 ///
-/// `finalize()` returns a [`Ci`]; an empty accumulator yields a NaN-filled `Ci`.
+/// `finalize()` returns a [`Ci`]; an empty accumulator, or one holding a NaN
+/// draw, yields NaN bounds (Propagate, see [`crate::nan`]), and so does
+/// [`BootDist::empty`] with draws folded in, which has no level.
+// No `Default`: `empty()` has no level, so `accum::from_slice` must not accept it.
 #[derive(Debug, Clone)]
 pub struct BootDist {
     stats: Vec<f64>,
@@ -129,13 +155,21 @@ impl BootDist {
 }
 
 impl Mergeable for BootDist {
-    fn merge(&mut self, o: &Self) {
+    /// An unconfigured [`BootDist::empty`] on either side is absorbed.
+    ///
+    /// # Errors
+    /// [`StatError::DomainError`] if both are configured with different `level`.
+    fn merge(&mut self, o: &Self) -> Result<(), StatError> {
         if self.level.is_nan() {
             self.level = o.level;
+        } else if !o.level.is_nan() && self.level != o.level {
+            return Err(StatError::DomainError(
+                "merge: bootstrap distributions with different levels",
+            ));
         }
-        // Concatenate in draw-block order — keeps finalize order-independent
-        // (a sort follows) while respecting the ordered-merge preference.
+        // `finalize` sorts, so the merge order does not matter.
         self.stats.extend_from_slice(&o.stats);
+        Ok(())
     }
 }
 
@@ -154,6 +188,13 @@ impl Accumulator for BootDist {
         self.stats.push(x);
     }
     fn finalize(&self) -> Ci {
+        if self.level.is_nan() || self.stats.iter().any(|x| x.is_nan()) {
+            return Ci {
+                lower: f64::NAN,
+                upper: f64::NAN,
+                level: self.level,
+            };
+        }
         let mut sorted = self.stats.clone();
         sorted.sort_by(|a, b| a.total_cmp(b));
         let alpha = 1.0 - self.level;
@@ -203,10 +244,25 @@ mod tests {
         assert!((feed(Sidedness::TwoSided, -2.0, &diffs) - 3.0 / 7.0).abs() < 1e-15);
     }
 
-    // A NaN observed counts every draw (p = 1); a NaN draw counts as extreme.
+    // Ties up to rounding count, in any unit, and merging in another order
+    // gives the same p.
     #[test]
-    fn nulldist_nan_is_conservative() {
-        assert_eq!(feed(Sidedness::Greater, f64::NAN, &[0.0, 1.0, 2.0]), 1.0);
+    fn nulldist_counts_rounded_ties() {
+        for s in [1e-13, 1.0, 1e9] {
+            let t = (0.1 + 0.2) * s;
+            let xs = [0.3 * s, -0.3 * s, 0.2999 * s, 0.1 * s, -0.2 * s];
+            assert_eq!(feed(Sidedness::Greater, t, &xs), 2.0 / 6.0, "{s}");
+            assert_eq!(feed(Sidedness::TwoSided, t, &xs), 3.0 / 6.0, "{s}");
+            assert_eq!(feed(Sidedness::Less, -t, &xs), 2.0 / 6.0, "{s}");
+            let rev: Vec<f64> = xs.iter().rev().copied().collect();
+            assert_eq!(feed(Sidedness::Greater, t, &rev), 2.0 / 6.0, "{s}");
+        }
+    }
+
+    // A NaN observed gives p = NaN; a NaN draw counts as extreme.
+    #[test]
+    fn nulldist_nan() {
+        assert!(feed(Sidedness::Greater, f64::NAN, &[0.0, 1.0, 2.0]).is_nan());
         assert_eq!(feed(Sidedness::Greater, 1.0, &[f64::NAN; 9]), 1.0);
         assert_eq!(feed(Sidedness::Less, 0.0, &[f64::NAN, 1.0, 2.0]), 0.5);
     }
@@ -216,6 +272,26 @@ mod tests {
         for level in [95.0, -0.5, 0.0, 1.0, f64::NAN] {
             assert!(BootDist::new(level).is_err(), "level {level}");
         }
+    }
+
+    // Draws without a test or a level to read them against have no p and no CI.
+    #[test]
+    fn unconfigured_with_draws_is_nan() {
+        let mut null = NullDist::empty();
+        for x in [3.0, 1.0, 2.0] {
+            null.update(x);
+        }
+        let p = null.finalize();
+        assert!(p.is_nan(), "{p}");
+        for xs in [&[3.0, 1.0, 2.0][..], &[2.0]] {
+            let mut boot = BootDist::empty();
+            for &x in xs {
+                boot.update(x);
+            }
+            let ci = boot.finalize();
+            assert!(ci.lower.is_nan() && ci.upper.is_nan(), "{ci:?}");
+        }
+        assert_eq!(NullDist::empty().finalize(), 1.0);
     }
 
     #[test]
@@ -230,8 +306,28 @@ mod tests {
         for &x in &xs[3..] {
             b.update(x);
         }
-        a.merge(&b);
+        a.merge(&b).unwrap();
         assert!((a.finalize() - whole).abs() < 1e-15);
+    }
+
+    #[test]
+    fn merge_mismatch_is_error() {
+        assert!(
+            BootDist::new(0.9)
+                .unwrap()
+                .merge(&BootDist::new(0.95).unwrap())
+                .is_err()
+        );
+        assert!(
+            BootDist::empty()
+                .merge(&BootDist::new(0.95).unwrap())
+                .is_ok()
+        );
+        let g = |o| NullDist::new(o, Sidedness::Greater);
+        assert!(g(1.0).merge(&g(2.0)).is_err());
+        assert!(g(1.0).merge(&NullDist::new(1.0, Sidedness::Less)).is_err());
+        assert!(g(f64::NAN).merge(&g(f64::NAN)).is_ok());
+        assert!(g(1.0).merge(&NullDist::empty()).is_ok());
     }
 
     #[test]
@@ -241,7 +337,7 @@ mod tests {
         for x in [0.0, 1.0, 2.0] {
             configured.update(x);
         }
-        acc.merge(&configured);
+        acc.merge(&configured).unwrap();
         assert!((acc.finalize() - configured.finalize()).abs() < 1e-15);
         // Draws after the merge are counted against the adopted `observed` and
         // `side`: 3 is extreme, −3 is not (it would be under `TwoSided`).
@@ -295,7 +391,7 @@ mod tests {
         for i in 51..=100 {
             b.update(i as f64);
         }
-        a.merge(&b);
+        a.merge(&b).unwrap();
         let (ca, cw) = (a.finalize(), whole.finalize());
         assert!((ca.lower - cw.lower).abs() < 1e-12);
         assert!((ca.upper - cw.upper).abs() < 1e-12);

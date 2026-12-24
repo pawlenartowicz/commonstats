@@ -1,21 +1,42 @@
-//! Distribution object suite (feature `dist`).
+//! Distribution object suite.
 //!
 //! A decomposed trait set: [`Distribution`] (support + moments),
-//! [`ContinuousDensity`]/[`DiscreteMass`] (pdf/pmf), [`ContinuousCdf`]/
-//! [`DiscreteCdf`] (cdf + quantile), and `Sampler`/`DiscreteSampler`
-//! (sampling, by the algorithm each type names on its impl; also gated on
-//! `rng`). Every constructor returns `Result<_, StatError>`; quantiles
-//! return `Err(ProbabilityOutOfRange)` for `p ∉ [0,1]`.
+//! `ContinuousDensity`/`DiscreteMass` (pdf/pmf), [`ContinuousCdf`]/
+//! `DiscreteCdf` (cdf + quantile), and `Sampler`/`DiscreteSampler`
+//! (sampling, by the algorithm each type names on its impl). Every constructor
+//! returns `Result<_, StatError>`; quantiles return
+//! `Err(ProbabilityOutOfRange)` for `p ∉ [0,1]`.
 //!
-//! Moments are **`None`** where undefined for the parameters (never a NaN
-//! sentinel); `kurtosis_excess` is **excess** (Kurt − 3), following `scipy.stats`.
+//! [`Bound`], [`Distribution`] and [`ContinuousCdf`] are always compiled:
+//! [`GofH::Ks`](crate::htest::GofH::Ks) takes any `ContinuousCdf`, a type of
+//! your own included. The rest of the module needs the feature `dist`.
+//!
+//! Moments are **`None`** where undefined for the parameters or not provided
+//! (never a NaN sentinel); `kurtosis_excess` is **excess** (Kurt − 3),
+//! following `scipy.stats`.
 
 use crate::error::StatError;
 use crate::math;
-use crate::rng::CommonStatsRng;
+#[cfg(feature = "dist")]
+use crate::rng::{RandomSource, tail_uniform};
 
+#[cfg(feature = "dist")]
 pub mod continuous;
+#[cfg(feature = "dist")]
 pub mod discrete;
+#[cfg(feature = "dist")]
+mod draws;
+#[cfg(feature = "dist")]
+pub mod multivariate;
+#[cfg(feature = "dist")]
+mod ziggurat_table;
+
+/// `ln √(2π)` as a double-double (mpmath).
+#[cfg(feature = "dist")]
+const LN_SQRT_2PI_DD: crate::dd::Dd = (
+    crate::special::elementary::LN_SQRT_2PI,
+    -3.878_294_158_067_241_4e-17,
+);
 
 /// Typed support boundary — no `±∞` float sentinel.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,9 +62,12 @@ impl Bound {
 
 /// Support boundaries + optional moments.
 ///
-/// Moments are `None` when undefined for the parameters. `kurtosis_excess` is
-/// **excess** (Kurt − 3). The `sd` default (`variance().map(sqrt)`) is
-/// correct for all 19 distributions in this suite.
+/// A moment is `None` when it is undefined for the parameters or the type does
+/// not provide it, so `None` alone does not say that the moment does not exist.
+/// A moment whose integral diverges, as the variance of `StudentT` with
+/// `df ≤ 2`, counts as undefined. `kurtosis_excess` is **excess** (Kurt − 3).
+/// A moment is 0 or `±∞` only where its own value is, or leaves the f64 range:
+/// no intermediate of its formula overflows or underflows first.
 pub trait Distribution {
     /// Lower edge of the support.
     fn support_min(&self) -> Bound;
@@ -57,15 +81,21 @@ pub trait Distribution {
     fn variance(&self) -> Option<f64> {
         None
     }
-    /// Standard deviation; defaults to `variance().map(sqrt)`.
+    /// Standard deviation, or `None` if undefined. It is an ordinary f64 for
+    /// scales whose square, the variance, is not: `Normal(0, 1e200)` has sd
+    /// 1e200 and variance `∞`. The default, `variance().map(sqrt)`, is for
+    /// types whose variance leaves the f64 range only where the sd does.
     fn sd(&self) -> Option<f64> {
         self.variance().map(math::sqrt)
     }
-    /// Skewness, or `None` if undefined.
+    /// Skewness, or `None` if undefined or not provided. `Normal`, `StudentT`,
+    /// `ChiSquared`, `Uniform`, `Exponential`, `Gamma`, `InverseGaussian` and
+    /// `Poisson` provide it.
     fn skewness(&self) -> Option<f64> {
         None
     }
-    /// Excess kurtosis (Kurt − 3), or `None` if undefined.
+    /// Excess kurtosis (Kurt − 3), or `None` if undefined or not provided. The
+    /// types that provide `skewness` provide it.
     fn kurtosis_excess(&self) -> Option<f64> {
         None
     }
@@ -80,6 +110,7 @@ pub trait Distribution {
 /// `log_density` is **required** and computed directly (not `density(x).ln()`)
 /// so it stays finite in tails where `density` underflows to `0`. Outside the
 /// support, `density` → `0.0` and `log_density` → `NEG_INFINITY`.
+#[cfg(feature = "dist")]
 pub trait ContinuousDensity: Distribution {
     /// Probability density at `x`.
     fn density(&self, x: f64) -> f64;
@@ -90,6 +121,7 @@ pub trait ContinuousDensity: Distribution {
 /// Discrete mass.
 ///
 /// `log_mass` is **required** (same tail-underflow reason as `log_density`).
+#[cfg(feature = "dist")]
 pub trait DiscreteMass: Distribution {
     /// Probability mass at integer `k`.
     fn mass(&self, k: i64) -> f64;
@@ -99,22 +131,29 @@ pub trait DiscreteMass: Distribution {
 
 /// Continuous CDF + quantile, both tails.
 ///
-/// All four methods are required: each type evaluates its upper tail
+/// All six methods are required: each type evaluates its upper tail
 /// (`sf`, `isf`) from its own complementary form, never `1 −` a value that is
 /// itself near 1, as `1 − cdf` or `quantile(1 − q)` would be. That keeps only
 /// the absolute accuracy of the value being subtracted: `1 − cdf` returns 0
 /// for any tail below ~1e-16, and `1 − q` in f64 keeps only ~7 digits of a
 /// `q = 1e-9` request. Taking `1 −` a value that is already a tail ≤ ½ is
-/// fine (Cauchy's `cdf_sf`, FisherF's `ln_sf`, Hypergeometric's `sf` do this)
-/// since there is no cancellation. `quantile` and `isf` return
-/// `Err(ProbabilityOutOfRange)` for an argument outside `[0, 1]`.
+/// fine, since there is no cancellation. `ln_cdf` and `ln_sf` have no default because
+/// `ln` of a tail is `−∞` where the tail underflows. A NaN `x` gives NaN from
+/// `cdf`, `sf`, `ln_cdf` and `ln_sf`. `quantile` and `isf` return
+/// `Err(ProbabilityOutOfRange)` for an argument outside `[0, 1]` or NaN.
 pub trait ContinuousCdf: Distribution {
     /// Cumulative probability `P(X ≤ x)`.
     fn cdf(&self, x: f64) -> f64;
     /// Survival function `P(X > x)`, evaluated directly on the upper tail, so
-    /// a small tail keeps its relative precision. Matches
-    /// `scipy.stats.<dist>.sf(x)` (`tests/fixtures/dist_*_sf.json`).
+    /// a small tail keeps its relative precision. Same convention as
+    /// `scipy.stats.<dist>.sf(x)`; checked against the
+    /// reference values (`tests/fixtures/accuracy_continuous.json`).
     fn sf(&self, x: f64) -> f64;
+    /// `ln cdf(x)`, computed in log form: finite and accurate also where the
+    /// cdf underflows to 0 or rounds to 1.
+    fn ln_cdf(&self, x: f64) -> f64;
+    /// `ln sf(x)`, the mirror of `ln_cdf`.
+    fn ln_sf(&self, x: f64) -> f64;
     /// Inverse CDF: smallest `x` with `cdf(x) ≥ p`.
     ///
     /// # Errors
@@ -123,7 +162,8 @@ pub trait ContinuousCdf: Distribution {
     /// Inverse survival function: smallest `x` with `sf(x) ≤ q`, i.e. the
     /// upper-tail critical value for tail mass `q`, solved on `q` itself
     /// (symmetry, `−ln q`, or a root of `sf`), never as `quantile(1 − q)`.
-    /// Matches `scipy.stats.<dist>.isf(q)` (`tests/fixtures/dist_*_isf.json`).
+    /// Same convention as `scipy.stats.<dist>.isf(q)`; checked against the
+    /// reference values (`tests/fixtures/accuracy_continuous.json`).
     ///
     /// # Errors
     /// `ProbabilityOutOfRange(q)` when `q ∉ [0, 1]`.
@@ -138,15 +178,22 @@ pub trait ContinuousCdf: Distribution {
 /// a value that is itself near 1: `1 − cdf` returns 0 for any tail below
 /// ~1e-16. Taking `1 −` a tail that is already ≤ ½ is fine (Hypergeometric's
 /// `cdf`/`sf` do this) since there is no cancellation.
+#[cfg(feature = "dist")]
 pub trait DiscreteCdf: Distribution {
     /// Cumulative probability `P(X ≤ k)`.
     fn cdf(&self, k: i64) -> f64;
     /// Survival function `P(X > k)`, evaluated directly on the upper tail, so
     /// a small tail keeps its relative precision. Same convention as
-    /// `scipy.stats.<dist>.sf(k)`; validated against mpmath
-    /// (`tests/fixtures/accuracy_discrete.json`).
+    /// `scipy.stats.<dist>.sf(k)`; checked against the
+    /// reference values (`tests/fixtures/accuracy_discrete.json`).
     fn sf(&self, k: i64) -> f64;
-    /// Inverse CDF: smallest integer `k` with `cdf(k) ≥ p`. On a bounded
+    /// Inverse CDF: smallest integer `k` with `cdf(k) ≥ p`; for `p > ½` the
+    /// comparison is `sf(k) ≤ 1 − p` instead, because the f64 `cdf` rounds to 1
+    /// near `p = 1` and would stop the search early, while `1 − p` is exact and
+    /// the `sf` keeps its digits. A `p` that passes `cdf(k)` by no more than
+    /// rounding (1e-13 relative to the smaller tail, plus half an ulp of a `p`
+    /// above ½) counts as equal to it: `Hypergeometric::new(2, 1, 1)?.quantile(0.5)`
+    /// is 0, although `cdf(0)` can compute as 0.49999999999999994. On a bounded
     /// support `quantile(1)` is the largest `k` with positive mass, as in
     /// `scipy.stats.<dist>.ppf(1)`, not the first `k` whose f64 `cdf` rounds
     /// to 1. `Binomial(n, 0)` and `Bernoulli(0)` have their entire mass at
@@ -156,26 +203,74 @@ pub trait DiscreteCdf: Distribution {
     ///
     /// # Errors
     /// `ProbabilityOutOfRange(p)` when `p ∉ [0, 1]`; `DomainError` when the
-    /// quantile exceeds `i64::MAX`: `p = 1` on an unbounded support
+    /// quantile exceeds `i64::MAX`: at `p = 1` on an unbounded support
     /// (`Poisson`, `NegBinomial`, `Geometric` with success probability < 1),
-    /// where the true quantile is +∞, or `Poisson` with `λ` large enough that
-    /// its search bracket cannot reach a finite `i64` quantile.
+    /// where it is +∞, or at `p < 1` for parameters that put it that far out.
     fn quantile(&self, p: f64) -> Result<i64, StatError>;
 }
 
 /// Sampling for continuous distributions.
 ///
-/// `CommonStatsRng` is the crate's only RNG (a concrete struct), so `sample`
-/// takes it by `&mut`. Impls use the inverse CDF,
-/// `self.quantile(rng.uniform()).expect(...)` (`uniform() ∈ (0,1)` is always a
-/// valid quantile arg), or a closed form of it where one exists; one uniform
-/// per draw. `InverseGaussian` instead uses the Michael–Schucany–Haas
-/// transform (two uniforms per draw) and `Gamma` and `ChiSquared` (through
-/// `Gamma`) the Marsaglia–Tsang rejection sampler (a variable number of
-/// uniforms per draw); see their impls.
+/// Draws come from any [`RandomSource`], and each is a fixed function of the
+/// words it reads. With [`CommonStatsRng`](crate::rng::CommonStatsRng) the same
+/// `(seed, draw_id)` reproduces the same draws; no other source carries that
+/// contract. Another crate's generator goes through
+/// [`from_fn`](crate::rng::from_fn):
+///
+/// ```
+/// use commonstats::dist::{Normal, Sampler};
+/// use commonstats::rng::from_fn;
+///
+/// // SplitMix64, standing in for any 64-bit generator.
+/// let mut state = 1u64;
+/// let mut source = from_fn(|| {
+///     state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+///     let mut z = state;
+///     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+///     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+///     z ^ (z >> 31)
+/// });
+/// let x = Normal::new(0.0, 1.0).unwrap().sample(&mut source);
+/// assert!(x.is_finite());
+/// ```
+///
+/// What `sample` uses, per type (a word is one 32-bit word of `CommonStatsRng`
+/// and a 64-bit word is two; with `from_fn` either is one call of the closure):
+/// - `Normal` and `LogNormal`: the ziggurat normal, one 64-bit word on about
+///   99% of draws, more on a rejection or in the tail.
+/// - `Exponential` and `Weibull`: the Exponential ziggurat, with the same word
+///   counts.
+/// - `Gamma` and `ChiSquared`: Marsaglia–Tsang rejection on the ziggurat
+///   normal (the Exponential draw at shape 1, half a squared normal at shape ½);
+///   `Cauchy`: a ratio of two ziggurat normals; `StudentT`, `FisherF` and `Beta`: composition of normal and gamma
+///   draws; `InverseGaussian`: the Michael–Schucany–Haas transform of one
+///   ziggurat normal and one `uniform()`. All take a variable number of words.
+/// - `Uniform`: one `uniform52()` (two words, a 2⁻⁵² grid on `[a, b]`),
+///   since its inverse is bounded.
+///
+/// `sample` is the fast draw. Where the draws for one seed must move smoothly
+/// with the parameters (common random numbers, power curves), use
+/// `sample_inverse_cdf`: one uniform through the quantile, at the cost of a
+/// quantile evaluation or solve per draw.
+#[cfg(feature = "dist")]
 pub trait Sampler: ContinuousCdf {
     /// Draw one sample.
-    fn sample(&self, rng: &mut CommonStatsRng) -> f64;
+    fn sample<R: RandomSource + ?Sized>(&self, rng: &mut R) -> f64;
+
+    /// Draw one sample by inverse transform of one 64-bit uniform (two words):
+    /// `quantile(u)` in the lower half, `isf(u)` in the upper half, with `u ∈
+    /// [2⁻⁶⁵, ½]`, so both tails keep full relative precision (a standard
+    /// normal reaches about ±9.1, an `Exponential(1)` about 45.1).
+    ///
+    /// Each draw is a non-decreasing function of one uniform, so the draws for
+    /// one seed move smoothly with the parameters. Slower than `sample` where
+    /// `sample` is not inversion (a quantile solve per draw).
+    #[inline]
+    fn sample_inverse_cdf<R: RandomSource + ?Sized>(&self, rng: &mut R) -> f64 {
+        let (upper, u) = tail_uniform(rng);
+        if upper { self.isf(u) } else { self.quantile(u) }
+            .expect("u ∈ [2⁻⁶⁵, ½] is a valid probability")
+    }
 }
 
 /// Sampling for integer-valued distributions.
@@ -183,157 +278,89 @@ pub trait Sampler: ContinuousCdf {
 /// The discrete counterpart of [`Sampler`], with no default body: plain
 /// inversion, `quantile(rng.uniform())`, resolves a probability `P` only to ≈
 /// 2⁻³²/`P` relative on the 32-bit uniform grid, so each type names its own
-/// algorithm on its impl (`Geometric` inverts with a 52-bit uniform for `p <
-/// 10⁻³`; the others use rejection or search methods, the rejection samplers
-/// consuming a variable number of uniforms per draw). A draw is a
-/// deterministic function of the RNG stream, so the same `(seed, draw_id)`
-/// reproduces the same draws.
+/// algorithm on its impl (`Geometric` takes the integer part of a scaled
+/// Exponential draw; the others use rejection or search methods, the rejection
+/// samplers consuming a variable number of uniforms per draw). As with
+/// [`Sampler`], draws come from any [`RandomSource`], and only
+/// [`CommonStatsRng`](crate::rng::CommonStatsRng) reproduces them by
+/// `(seed, draw_id)`.
+#[cfg(feature = "dist")]
 pub trait DiscreteSampler: DiscreteCdf {
     /// Draw one sample, by the algorithm named on the type's impl.
-    fn sample(&self, rng: &mut CommonStatsRng) -> i64;
+    fn sample<R: RandomSource + ?Sized>(&self, rng: &mut R) -> i64;
 }
 
-pub(crate) use crate::transform::normal_scores::norm_quantile;
+#[cfg(feature = "dist")]
+pub use continuous::{
+    Beta, Cauchy, ChiSquared, Exponential, FisherF, Gamma, InverseGaussian, LogNormal, Normal,
+    StudentT, StudentizedRange, Uniform, Weibull,
+};
+#[cfg(feature = "dist")]
+pub use discrete::{Bernoulli, Binomial, Geometric, Hypergeometric, NegBinomial, Poisson};
+#[cfg(feature = "dist")]
+pub use multivariate::{MultivariateNormal, MvnPrecision};
 
-/// Log density of `Gamma(shape α, rate β)` at `x`, `ln(β^α·x^{α−1}·e^{−βx}/Γ(α))`.
-/// At `x = 0`, `+∞` for `α < 1`, `ln β` for `α = 1` and `NEG_INFINITY` for
-/// `α > 1`; `NEG_INFINITY` for `x < 0` and `x = +∞`. Shared by `Gamma` and `ChiSquared` (`χ²(k) = Gamma(k/2, 1/2)`).
-///
-/// For `α ≥ 8`, with `y = β·x`, the saddle-point form `½·ln(α/2π) − δ(α) −
-/// α·(e − ln(1 + e)) − ln x`, `1 + e = y/α` (`gamma_saddle_dev`, DiDonato &
-/// Morris 1986 `rcomp`): the sum `α·ln β + (α−1)·ln x − y − lnΓ(α)` would
-/// keep the rounding of terms of size `α·|ln x|` (`0` for `−346.65` at
-/// `χ²(1e300)`, `x = 1e300`). Where `y` leaves the normal range the sum, whose
-/// terms no longer cancel. For `½ ≤ α < 8` the sum, `lnΓ(α)` from `ln_gamma`.
-/// For `α < ½` the sum with `lnΓ(α) = lnΓ(1 + α) − ln α`, as
-/// `α·ln β + α·ln x + ln(α/x) − y − lnΓ(1 + α)`: at a tiny `α`, `(α − 1)·ln x` and `lnΓ(α)`
-/// are each about `−ln x` and `−ln α` (690 at `χ²(1e-300)`, `x = 1.4e-300`)
-/// and would keep the rounding of that size where the result is `O(1)`. The
-/// split itself cancels as `α → 1` (`α·ln x` against `ln(α/x)`, relative
-/// error `ε/(1 − α)`), and for `α ≥ ½` `|lnΓ(α)| < 0.58` leaves the sum
-/// nothing to cancel, hence the cut at `½`.
-pub(crate) fn gamma_log_density(shape: f64, rate: f64, x: f64) -> f64 {
-    gamma_log_density_with(shape, rate, gamma_log_density_consts(shape, rate), x)
-}
+#[cfg(all(test, feature = "dist"))]
+mod tests {
+    use super::*;
+    use crate::rng::{CommonStatsRng, tail_uniform_of};
 
-/// The `x`-free terms of [`gamma_log_density`], for a caller (the Gamma
-/// quantile solver) that evaluates it at many `x`: `(½·ln(α/2π) − δ(α), 0)`
-/// for `α ≥ 8`, `(α·ln β, lnΓ(α))` for `½ ≤ α < 8` and `(α·ln β, lnΓ(1 +
-/// α))` for `α < ½`.
-pub(crate) fn gamma_log_density_consts(shape: f64, rate: f64) -> (f64, f64) {
-    if shape >= 8.0 {
-        (
-            0.5 * math::log(shape / (2.0 * core::f64::consts::PI))
-                - crate::special::elementary::stirling_del(shape),
-            0.0,
-        )
-    } else if shape >= 0.5 {
-        (shape * math::log(rate), crate::special::ln_gamma(shape))
-    } else {
-        (
-            shape * math::log(rate),
-            crate::special::elementary::ln_gamma_1p(shape),
-        )
-    }
-}
-
-/// Density of `Gamma(shape α, rate β)` at `x`, `β^α·x^{α−1}·e^{−βx}/Γ(α)`,
-/// as the incomplete gamma prefactor `y^α·e^{−y}/Γ(α) = m·e^{e}`, `y = β·x`
-/// (`gamma_prefactor`), over `x`: `value_of_parts(m/x, e)`. `exp` of
-/// [`gamma_log_density`] would carry the rounding of that log's terms, up to
-/// `α·|ln β|` (1.1e3 at `Gamma(5.1, 4.6e-94)`, `x = 1.1e94`), and of `ln x`.
-/// Where `y` is subnormal (`α < 8`), it is formed as `2⁶⁴·y` from the exact
-/// inputs and `2^{−64·α}` goes to the scale. Where `y` or `m/x` leaves the
-/// normal range, and at `x = 0`, `exp` of the log density. Shared by `Gamma`
-/// and `ChiSquared`.
-pub(crate) fn gamma_density(shape: f64, rate: f64, x: f64) -> f64 {
-    const TWO_64: f64 = 18_446_744_073_709_551_616.0;
-    if x > 0.0 {
-        let y = rate * x;
-        // `x·2⁶⁴` (`β ≥ 1`, so `x ≤ y`) and `β·2⁶⁴` are exact.
-        let (y, scale) = if y >= f64::MIN_POSITIVE {
-            (y, 1.0)
-        } else if shape < 8.0 {
-            let ys = if rate >= 1.0 {
-                rate * (x * TWO_64)
-            } else {
-                (rate * TWO_64) * x
-            };
-            (ys, math::pow(2.0, -64.0 * shape))
-        } else {
-            (0.0, 0.0)
-        };
-        if (f64::MIN_POSITIVE..f64::INFINITY).contains(&y) {
-            let (m, e) = crate::special::incomplete::gamma_prefactor(shape, y, true);
-            // `m/x` before the scale: `m·2^{−64α}` can fall below the normal
-            // range where the quotient is normal. Where `m/x` overflows, `m` is
-            // large and the other order loses nothing.
-            let s = m / x * scale;
-            let s = if s.is_finite() { s } else { m * scale / x };
-            if (f64::MIN_POSITIVE..f64::INFINITY).contains(&s) {
-                return crate::special::incomplete::value_of_parts(s, e);
-            }
+    fn inverse_draws_match<D: Sampler>(d: &D, stream: u64) {
+        let mut a = CommonStatsRng::new(7, stream);
+        let mut b = a.clone();
+        for _ in 0..1_000 {
+            let (upper, u) = tail_uniform(&mut b);
+            let want = if upper { d.isf(u) } else { d.quantile(u) }.unwrap();
+            assert_eq!(d.sample_inverse_cdf(&mut a).to_bits(), want.to_bits());
         }
     }
-    math::exp(gamma_log_density(shape, rate, x))
-}
 
-/// [`gamma_log_density`] given `(c, ln_gamma) = gamma_log_density_consts(..)`.
-pub(crate) fn gamma_log_density_with(
-    shape: f64,
-    rate: f64,
-    (c, ln_gamma): (f64, f64),
-    x: f64,
-) -> f64 {
-    if x == 0.0 {
-        // `(α − 1)·ln x` is 0·(−∞) at α = 1, where the density at 0 is β.
-        return if shape < 1.0 {
-            f64::INFINITY
-        } else if shape == 1.0 {
-            math::log(rate)
-        } else {
-            f64::NEG_INFINITY
-        };
+    #[test]
+    fn sample_inverse_cdf_is_quantile_or_isf_of_the_tail_uniform() {
+        inverse_draws_match(&Normal::new(1.0, 2.0).unwrap(), 0);
+        inverse_draws_match(&StudentT::new(5.0).unwrap(), 1);
+        inverse_draws_match(&Beta::new(2.0, 5.0).unwrap(), 2);
+        inverse_draws_match(&Exponential::new(3.0).unwrap(), 3);
+        inverse_draws_match(&Cauchy::new(0.0, 1.0).unwrap(), 4);
+        inverse_draws_match(&LogNormal::new(0.0, 1.0).unwrap(), 5);
+        inverse_draws_match(&Weibull::new(2.0, 1.0).unwrap(), 6);
     }
-    if x < 0.0 || x == f64::INFINITY {
-        return f64::NEG_INFINITY;
-    }
-    let y = rate * x;
-    if shape < 0.5 {
-        // ln(α/x), from the two logs where the quotient is not normal.
-        let q = shape / x;
-        let ln_q = if (f64::MIN_POSITIVE..f64::INFINITY).contains(&q) {
-            math::log(q)
-        } else {
-            math::log(shape) - math::log(x)
-        };
-        return c + shape * math::log(x) + ln_q - y - ln_gamma;
-    }
-    if shape < 8.0 {
-        return c + (shape - 1.0) * math::log(x) - y - ln_gamma;
-    }
-    if (f64::MIN_POSITIVE..f64::INFINITY).contains(&y) {
-        return c + crate::special::saddle::gamma_saddle_dev(shape, y) - math::log(x);
-    }
-    shape * math::log(rate) + (shape - 1.0) * math::log(x) - y - crate::special::ln_gamma(shape)
-}
 
-pub use continuous::Beta;
-pub use continuous::Cauchy;
-pub use continuous::ChiSquared;
-pub use continuous::Exponential;
-pub use continuous::FisherF;
-pub use continuous::Gamma;
-pub use continuous::InverseGaussian;
-pub use continuous::LogNormal;
-pub use continuous::Normal;
-pub use continuous::StudentT;
-pub use continuous::StudentizedRange;
-pub use continuous::Uniform;
-pub use continuous::Weibull;
-pub use discrete::Bernoulli;
-pub use discrete::Binomial;
-pub use discrete::Geometric;
-pub use discrete::Hypergeometric;
-pub use discrete::NegBinomial;
-pub use discrete::Poisson;
+    // The extreme words W = 0 and W = u64::MAX reach u = 2⁻⁶⁵ in each tail.
+    #[test]
+    fn tail_uniform_reach() {
+        let at = |d: &dyn Fn(bool, f64) -> f64, w| {
+            let (upper, u) = tail_uniform_of(w);
+            d(upper, u)
+        };
+        let n = Normal::new(0.0, 1.0).unwrap();
+        let n_inv = |upper: bool, u: f64| if upper { n.isf(u) } else { n.quantile(u) }.unwrap();
+        let lo = at(&n_inv, 0);
+        let hi = at(&n_inv, u64::MAX);
+        assert_eq!(lo, n.quantile(2f64.powi(-65)).unwrap());
+        assert_eq!(hi, n.isf(2f64.powi(-65)).unwrap());
+        assert!((-9.2..-9.1).contains(&lo) && hi == -lo, "{lo} {hi}");
+        let e = Exponential::new(1.0).unwrap();
+        let e_inv = |upper: bool, u: f64| if upper { e.isf(u) } else { e.quantile(u) }.unwrap();
+        let top = at(&e_inv, u64::MAX);
+        assert!(
+            (top - 65.0 * core::f64::consts::LN_2).abs() < 1e-12,
+            "{top}"
+        );
+        assert_eq!(at(&e_inv, 0), 2f64.powi(-65));
+        // The half boundary must not step back an ulp.
+        let c = Cauchy::new(0.0, 1.0).unwrap();
+        assert_eq!(
+            e.quantile(0.5).unwrap().to_bits(),
+            e.isf(0.5).unwrap().to_bits()
+        );
+        assert_eq!(
+            n.quantile(0.5).unwrap().to_bits(),
+            n.isf(0.5).unwrap().to_bits()
+        );
+        assert_eq!(
+            c.quantile(0.5).unwrap().to_bits(),
+            c.isf(0.5).unwrap().to_bits()
+        );
+    }
+}

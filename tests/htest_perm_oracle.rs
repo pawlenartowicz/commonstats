@@ -4,7 +4,7 @@
 //! mpmath or exact rationals and counts `T_d ≥ T_0`. The enumerated sign-flip
 //! cases are also cross-checked against `scipy.stats.permutation_test` at
 //! generation. Also: the published draws themselves, one case against
-//! neurostats's output, the `run_serial` numbering, and the error contract.
+//! recorded reference values, the `run_serial` numbering, and the error contract.
 use commonstats::accum::Accumulator;
 use commonstats::error::StatError;
 use commonstats::resample::{NullDist, Scheme, draw_permutation, draw_sign_flips, run_serial};
@@ -16,7 +16,7 @@ use commonstats::{
 use serde::Deserialize;
 
 mod common;
-use common::{Tol, assert_close, assert_perm_null};
+use common::{Tol, assert_close, assert_perm_null, load, side};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -68,24 +68,14 @@ struct Case {
     n_draws: u64,
     exact: bool,
     expected: f64,
-    null_max: f64,
+    // None: a draw failed, so the crate's null_max is +inf.
+    null_max: Option<f64>,
+    #[serde(default)]
+    failed: u64,
 }
 
 fn fixture() -> Fixture {
-    let p = format!(
-        "{}/tests/fixtures/htest_perm.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
-}
-
-fn side(s: &str) -> Sidedness {
-    match s {
-        "less" => Sidedness::Less,
-        "greater" => Sidedness::Greater,
-        "two_sided" => Sidedness::TwoSided,
-        other => panic!("unknown side {other}"),
-    }
+    load("htest_perm")
 }
 
 /// The permutation result of `c` and the analytic result of the same test.
@@ -114,8 +104,25 @@ fn run(c: &Case) -> (TestResult, TestResult) {
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
             both(&|m| f.test(TwoSampleH::MeanDiff { var }, s, m).unwrap())
         }
-        "cor" => {
-            let f = Bivariate::fit(&c.a, &c.b, CorMethod::Pearson).unwrap();
+        "ranksum" => {
+            let f = TwoSample::fit(&c.a, &c.b).unwrap();
+            both(&|m| f.test(TwoSampleH::RankSum, s, m).unwrap())
+        }
+        "bm" => {
+            let f = TwoSample::fit(&c.a, &c.b).unwrap();
+            both(&|m| f.test(TwoSampleH::BrunnerMunzel, s, m).unwrap())
+        }
+        "ks2" => {
+            let f = TwoSample::fit(&c.a, &c.b).unwrap();
+            both(&|m| f.test(TwoSampleH::Ks, s, m).unwrap())
+        }
+        "cor" | "spearman" | "kendall" => {
+            let method = match c.test.as_str() {
+                "cor" => CorMethod::Pearson,
+                "spearman" => CorMethod::Spearman,
+                _ => CorMethod::Kendall,
+            };
+            let f = Bivariate::fit(&c.a, &c.b, method).unwrap();
             both(&|m| f.test(BivariateH::Zero, s, m).unwrap())
         }
         "groups" => {
@@ -154,40 +161,56 @@ fn permutation_p_matches_the_replay() {
     for c in &f.cases {
         let label = format!("{} {} {} n_perm {}", c.test, c.var, c.side, c.n_perm);
         let (r, an) = run(c);
-        assert_perm_null(&r, &label);
+        // The rank-sum null is centred at nA·nB/2 (so |T| is a two-sided
+        // distance); its statistic is the plain U.
+        let mut centred = r.clone();
+        if c.test == "ranksum" {
+            centred.statistic -= (c.a.len() * c.b.len()) as f64 / 2.0;
+        }
+        // The KS null holds the side's own statistic, tested upward.
+        if c.test == "ks2" {
+            centred.side = Sidedness::Greater;
+        }
+        assert_perm_null(&centred, &label);
         let info = r.perm.expect("permutation result carries PermInfo");
         // p = count / B: the counts must agree exactly.
         assert_eq!(r.p_value, c.expected, "{label}: p");
         assert_eq!(info.n_draws, c.n_draws, "{label}: B");
         assert_eq!(info.exact, c.exact, "{label}: exact");
-        assert_close(
-            &format!("{label}: null_max"),
-            info.null_max,
-            c.null_max,
-            Tol {
-                rel: 1e-13,
-                abs: 0.0,
-            },
-        );
+        assert_eq!(info.failed, c.failed, "{label}: failed");
+        match c.null_max {
+            Some(m) => assert_close(
+                &format!("{label}: null_max"),
+                info.null_max,
+                m,
+                Tol {
+                    rel: 1e-13,
+                    abs: 0.0,
+                },
+            ),
+            None => assert_eq!(info.null_max, f64::INFINITY, "{label}: null_max"),
+        }
         // Only the p-value comes from the draws.
-        assert_eq!((r.statistic, r.df, r.df2), (an.statistic, an.df, an.df2));
+        assert_eq!(r.statistic, an.statistic);
+        assert_eq!(r.df.map(f64::to_bits), an.df.map(f64::to_bits)); // `None` for rank sum and Kendall
+        assert_eq!(r.df2, an.df2);
         assert_eq!(r.side, an.side);
         assert!(an.perm.is_none());
     }
     // 4 sign-flip fits × 3 sides, 3 two-sample × 3, correlation × 3, 2 ANOVA
-    // and 2 tables × Greater.
-    assert_eq!(f.cases.len(), 28);
+    // and 2 tables × Greater, 2 rank-sum samples × 3, 2 Brunner–Munzel × 3,
+    // 1 KS × 3, 2 samples under Spearman and under Kendall × 3.
+    assert_eq!(f.cases.len(), 55);
 }
 
 // One-sample sign flips (random draws, n = 70) and the regressor test (shuffles,
-// n = 20), each against neurostats 0.2 `tfce_ols` on one node without TFCE
-// (`p_fwe_t`, `null.max_t`) for the same data, seed and n_perm. The data are
-// `x_i = sin(1.3·i + 0.4) + 0.15` and, for the regressor test, brain
-// `a_i = cos(0.7·i)` against `b_i = sin(2.1·i) + 0.3·a_i`. Pinned from
-// neurostats's output (a scratch program calling `tfce_ols` with
-// `PermOpts::new(None, tail, 2026, 5000)`), not from this crate.
+// n = 20), each against the p, largest null t and observed t of a separate
+// implementation for the same data, seed and n_perm. The data are
+// `x_i = sin(1.3·i + 0.4) + 0.15` and, for the regressor test,
+// `a_i = cos(0.7·i)` against `b_i = sin(2.1·i) + 0.3·a_i`. The values
+// are recorded from that implementation's output, not from this crate.
 #[test]
-fn same_draws_and_p_as_neurostats() {
+fn same_draws_and_p_as_recorded_reference() {
     let x: Vec<f64> = (0..70)
         .map(|i| (1.3 * i as f64 + 0.4).sin() + 0.15)
         .collect();
@@ -201,23 +224,23 @@ fn same_draws_and_p_as_neurostats() {
     };
     let one = OneSample::fit(&x).unwrap();
     let cor = Bivariate::fit(&a, &b, CorMethod::Pearson).unwrap();
-    // (result, (neurostats p, max over draws 1..B−1 of the oriented t, observed t))
+    // (result, (reference p, max over draws 1..B−1 of the oriented t, observed t))
     let cases = [
         (
             one.test(OneSampleH::Mean { mu0: 0.0 }, Sidedness::TwoSided, perm),
-            NS_ONE_TWO_SIDED,
+            REF_ONE_TWO_SIDED,
         ),
         (
             one.test(OneSampleH::Mean { mu0: 0.0 }, Sidedness::Greater, perm),
-            NS_ONE_GREATER,
+            REF_ONE_GREATER,
         ),
         (
             cor.test(BivariateH::Zero, Sidedness::TwoSided, perm),
-            NS_COR_TWO_SIDED,
+            REF_COR_TWO_SIDED,
         ),
         (
             cor.test(BivariateH::Zero, Sidedness::Less, perm),
-            NS_COR_LESS,
+            REF_COR_LESS,
         ),
     ];
     for (i, (r, (p, null_max, t))) in cases.into_iter().enumerate() {
@@ -246,10 +269,10 @@ fn same_draws_and_p_as_neurostats() {
     }
 }
 
-const NS_ONE_TWO_SIDED: (f64, f64, f64) = (0.0502, 4.8716999525585365, 2.026106898586592);
-const NS_ONE_GREATER: (f64, f64, f64) = (0.0268, 3.927786856801206, 2.026106898586592);
-const NS_COR_TWO_SIDED: (f64, f64, f64) = (0.129, 4.9717717480736905, 1.567818217201777);
-const NS_COR_LESS: (f64, f64, f64) = (0.936, 4.59894264466578, 1.567818217201777);
+const REF_ONE_TWO_SIDED: (f64, f64, f64) = (0.0502, 4.8716999525585365, 2.026106898586592);
+const REF_ONE_GREATER: (f64, f64, f64) = (0.0268, 3.927786856801206, 2.026106898586592);
+const REF_COR_TWO_SIDED: (f64, f64, f64) = (0.129, 4.9717717480736905, 1.567818217201777);
+const REF_COR_LESS: (f64, f64, f64) = (0.936, 4.59894264466578, 1.567818217201777);
 
 // `run_serial` with b draws numbers them 1..=b, so with NullDist's
 // (count + 1)/(b + 1) it gives the p of a permutation test with n_perm = b + 1.
@@ -339,5 +362,22 @@ fn perfect_correlation_draw_is_infinite() -> Result<(), StatError> {
         info.null_max,
         -r.statistic
     );
+    Ok(())
+}
+
+// The sign-flip draws of x − mu0 are not rescaled, so a huge mu0 puts their
+// spread past the streaming variance range; their t must still be exact. Only
+// the all-plus and all-minus patterns of the 256 reach |T_0|: p = 2/256.
+#[test]
+fn sign_flips_with_huge_mu0() -> Result<(), StatError> {
+    let f = OneSample::fit(&[1.0, 2.0, 3.5, 0.25, 4.0, 2.5, 1.5, 3.0])?;
+    let m = Method::Permutation {
+        n_perm: 999,
+        seed: 1,
+    };
+    for mu0 in [1e140, 1e300] {
+        let r = f.test(OneSampleH::Mean { mu0 }, Sidedness::TwoSided, m)?;
+        assert_eq!(r.p_value, 0.0078125, "mu0 = {mu0:e}");
+    }
     Ok(())
 }

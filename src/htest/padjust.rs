@@ -10,8 +10,7 @@ use alloc::vec::Vec;
 /// `q_(k) = min(1, min_{k' ≥ k} p_(k') · m / k')`, mapped back to input order;
 /// equal p give equal q. Matches R `p.adjust(p, "BH")` and
 /// `scipy.stats.false_discovery_control(p, method="bh")`
-/// (`tests/fixtures/multi.json`). The same arithmetic as the BH step of
-/// neurostats's `q_fdr_bh`.
+/// (`tests/fixtures/multi.json`).
 ///
 /// `p`: p-values in `[0, 1]`, any length (empty gives an empty result).
 /// Returns `m` adjusted p-values in `[0, 1]`, each at least its own p.

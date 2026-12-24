@@ -1,8 +1,10 @@
 //! p-values read off stored permutation nulls: the FWE p from a null of
 //! per-draw maxima, the min-p combination of several nulls, and the z of the
 //! observed statistic against its null.
+use crate::Ddof;
+use crate::descriptive::variance_scaled;
 use crate::error::StatError;
-use crate::math;
+use crate::resample::tie::TieScale;
 use alloc::vec::Vec;
 
 /// Single-step max-statistic FWE p-values (Westfall & Young 1993):
@@ -12,13 +14,13 @@ use alloc::vec::Vec;
 /// extreme (a two-sided test passes `|t|`). With `null_max` holding the
 /// observed draw, as a permutation run's draw 0 does, every p is at least
 /// `1/B`. A NaN in `null_max` counts as extreme, whatever its sign bit; a NaN
-/// `stat[j]` gives `p_j = 1` (the NaN rule of [`crate::Method::Permutation`]).
+/// `stat[j]` gives `p_j = NaN` (the NaN rule of [`crate::Method::Permutation`]).
+/// `≥` takes ties up to rounding (the tie rule in [`crate::resample`]).
 /// Cost `O(B log B + V log B)`: a sorted copy of the numbers of `null_max`,
-/// then one binary search per `stat[j]`. Without NaN, the same arithmetic as
-/// neurostats's max-t and max-TFCE p.
+/// then one binary search per `stat[j]`.
 ///
 /// `null_max`: per-draw maxima in any order, `B ≥ 1`. `stat`: the observed
-/// statistics, any length `V`. Returns `V` p-values in `[1/B, 1]`.
+/// statistics, any length `V`. Returns `V` p-values in `[0, 1]` or NaN.
 ///
 /// # Errors
 /// [`StatError::DomainError`] if `null_max` is empty.
@@ -35,21 +37,24 @@ pub fn p_fwe(null_max: &[f64], stat: &[f64]) -> Result<Vec<f64>, StatError> {
     Ok(count_at_least(null_max, stat.iter().copied()))
 }
 
-/// `#{b : null[b] ≥ t} / B` for each `t` of `tested`, a NaN of `null`
-/// counted for every `t` and a NaN `t` counting all of `null`. The NaNs are
+/// `#{b : null[b] ≥ t} / B` for each `t` of `tested`, a value that ties `t` up
+/// to rounding (`TieScale`) counted as equal to it, and a NaN of `null`
+/// counted for every `t`; NaN for a NaN `t`. The NaNs are
 /// counted apart because a run-time NaN (`0.0/0.0` on x86-64) has its sign
 /// bit set, which `total_cmp` sorts before every number.
 fn count_at_least(null: &[f64], tested: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut sorted: Vec<f64> = null.iter().copied().filter(|x| !x.is_nan()).collect();
     sorted.sort_unstable_by(f64::total_cmp);
     let nan = (null.len() - sorted.len()) as f64;
+    let scale = TieScale::new(sorted.clone());
     let b = null.len() as f64;
     tested
         .map(|t| {
             if t.is_nan() {
-                return 1.0;
+                return f64::NAN;
             }
-            (nan + (sorted.len() - sorted.partition_point(|&m| m < t)) as f64) / b
+            let cut = scale.cut(t, 0.0);
+            (nan + (sorted.len() - sorted.partition_point(|&m| m < cut)) as f64) / b
         })
         .collect()
 }
@@ -60,14 +65,16 @@ fn count_at_least(null: &[f64], tested: impl Iterator<Item = f64>) -> Vec<f64> {
 ///
 /// Convention: each null `s_k` holds one statistic per draw in draw order,
 /// draw 0 the observed data, larger more extreme. Per null and draw,
-/// `p_k(b) = #{b' : s_k(b') ≥ s_k(b)} / B`, a NaN `s_k(b')` counted as in
-/// [`p_fwe`]; a NaN shuffled draw (`b ≥ 1`) is extreme, `p_k(b) = 0`, and a
-/// NaN observed draw gives `p_k(0) = 1`; `m(b) = min_k p_k(b)`; the result is `#{b : m(b) ≤ m(0)} / B`. With
+/// `p_k(b) = #{b' : s_k(b') ≥ s_k(b)} / B`, ties and a NaN `s_k(b')` counted as in
+/// [`p_fwe`]; a NaN shuffled draw (`b ≥ 1`) is extreme, `p_k(b) = 0`;
+/// `m(b) = min_k p_k(b)`; the result is `#{b : m(b) ≤ m(0)} / B`, and NaN
+/// when any null's observed draw is NaN. With
 /// `K = 1` it is `p_1(0)`. The nulls must be aligned draw by draw. Cost
 /// `O(K·B log B)`. Checked against a direct `O(K·B²)` count
-/// (`tests/multi_oracle.rs`). neurostats's `min_p_value` with the same rule.
+/// (`tests/multi_oracle.rs`).
 ///
-/// `nulls`: `K ≥ 1` slices, each of length `B ≥ 1`. Returns p in `[1/B, 1]`.
+/// `nulls`: `K ≥ 1` slices, each of length `B ≥ 1`. Returns p in `[1/B, 1]`,
+/// or NaN.
 ///
 /// # Errors
 /// [`StatError::DomainError`] if `nulls` or its first null is empty;
@@ -89,6 +96,9 @@ pub fn min_p_value(nulls: &[&[f64]]) -> Result<f64, StatError> {
     if let Some(bad) = nulls.iter().find(|s| s.len() != b) {
         return Err(StatError::MismatchedLengths { a: b, b: bad.len() });
     }
+    if nulls.iter().any(|s| s[0].is_nan()) {
+        return Ok(f64::NAN);
+    }
     let mut m = alloc::vec![f64::INFINITY; b];
     for s in nulls {
         let p = count_at_least(s, s.iter().copied());
@@ -108,8 +118,9 @@ pub fn min_p_value(nulls: &[&[f64]]) -> Result<f64, StatError> {
 /// Convention: the mean and the sd run over the `B − 1` shuffled draws
 /// `null[1..]`; the sd is the population sd (divisor `B − 1`, the count of
 /// shuffled draws). Matches numpy `(x[0] - x[1:].mean()) / x[1:].std()`
-/// (`tests/fixtures/multi.json`). A NaN in `null` gives NaN, as numpy; a zero
-/// sd gives ±∞, or NaN when `s_0` equals the mean.
+/// (`tests/fixtures/multi.json`). A NaN in `null` gives NaN; a zero
+/// sd (the shuffled draws all equal) gives ±∞, or NaN when `s_0` equals the
+/// mean. Any finite data is covered: the z does not depend on the unit.
 ///
 /// `null`: draw 0 the observed statistic, then the shuffled draws; length
 /// `≥ 2`.
@@ -130,8 +141,8 @@ pub fn null_z(null: &[f64]) -> Result<f64, StatError> {
         ));
     }
     let draws = &null[1..];
-    let n = draws.len() as f64;
-    let mean = draws.iter().sum::<f64>() / n;
-    let var = draws.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n;
-    Ok((null[0] - mean) / math::sqrt(var))
+    let (v, k) = variance_scaled(draws);
+    // `0 −` rather than negation, so that a zero z is +0.
+    let past = 0.0 - v.mean_minus(libm::scalbn(null[0], -k), 0.0);
+    Ok(past / v.sd(Ddof::Population))
 }

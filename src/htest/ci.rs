@@ -2,6 +2,7 @@
 //! special functions.
 use crate::error::StatError;
 use crate::math;
+use crate::special::student;
 use crate::special::{erfc_inv, inv_beta_reg};
 
 /// Reject a confidence `level` outside the open interval (0, 1).
@@ -14,13 +15,15 @@ pub(crate) fn check_level(level: f64) -> Result<(), StatError> {
     }
 }
 
-/// Two-sided t critical value t_{1-α/2, df} via inverse regularized incomplete beta.
-/// For two-sided level, total tail = 1-level; t = sqrt(df*(1/x - 1)) where
-/// x = inv_beta_reg(df/2, 1/2, 1-level).
+/// Two-sided t critical value t_{1-α/2, df}, α = 1-level: the upper α/2 quantile
+/// by `student::isf`; where that gives none (df < 1), sqrt(df*(1/x - 1)) with
+/// x = inv_beta_reg(df/2, 1/2, α).
 pub(crate) fn t_crit(level: f64, df: f64) -> f64 {
     let alpha_tail = 1.0 - level;
-    let x = inv_beta_reg(df / 2.0, 0.5, alpha_tail);
-    math::sqrt(df * (1.0 / x - 1.0))
+    student::isf(df, student::density_at_0(df), 0.5 * alpha_tail).unwrap_or_else(|| {
+        let x = inv_beta_reg(df / 2.0, 0.5, alpha_tail);
+        math::sqrt(df * (1.0 / x - 1.0))
+    })
 }
 
 /// Two-sided normal critical value z_{1-α/2} = √2 · erfc_inv(1-level).

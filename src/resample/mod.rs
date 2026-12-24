@@ -1,22 +1,40 @@
-//! The CommonStats half of the frozen resampling seam: draw-addressable, no-alloc
-//! index generation; the [`NullDist`]/[`BootDist`] distribution accumulators; and
-//! a serial reference driver that is both the standalone path and the
-//! differential-testing oracle for a consumer's parallel driver. Orchestration
-//! (worker pool, shared buffers, seed mixing) belongs to the consumer and stays
-//! out of this crate.
+//! Resampling: draw-addressable, no-alloc index generation, the
+//! [`NullDist`]/[`BootDist`] distribution accumulators, and a serial driver.
+//! Worker pools, shared buffers and seed mixing are the caller's.
+//!
+//! **Ties.** Every permutation p-value counts the draws with `T ≥ T_0`, `T_0`
+//! the observed statistic. Two draws that are equal on paper can differ in
+//! their last bits, because each sums the data in its own order, so a draw ties
+//! `T_0`, and counts, when it is below it by at most
+//! `max(1e-6·min(s, |T_0| + m), 100ε·|T_0|)`, with `s` the population sd of the
+//! draws, `m` the 99th percentile of `|T|` (below 101 draws the second largest),
+//! both over the finite draws with the observed one, and `ε = 2⁻⁵²`. The width
+//! follows the unit of the statistic. The tests of [`crate::htest`] whose
+//! statistic has a df (t, F, χ²) know that unit, about 1, and take a width of
+//! at least `1e-6`. [`NullDist`], [`p_fwe`] and [`min_p_value`] take a
+//! statistic of unknown unit: where 99% of the draws or more tie, at 0 or
+//! elsewhere, `s` and `m` are only rounding, and draws that tie `T_0` on
+//! paper can count as distinct. From
+//! `|T_0| ≥ m` on it is at most `2e-6·|T_0|`; a smaller `T_0` in a null whose
+//! values span many orders of magnitude can tie values distinct from it, which
+//! raises a p that is already large.
 mod dist;
 mod pvalue;
+pub(crate) mod tie;
 
 pub use dist::{BootDist, NullDist};
 pub use pvalue::{min_p_value, null_z, p_fwe};
 
 use crate::accum::Accumulator;
 use crate::error::StatError;
+use crate::linalg::check_len;
 use crate::rng::{CommonStatsRng, STREAM_TAG_SIGNFLIP};
-use alloc::vec;
+use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 /// Row-index resampling scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Scheme {
     /// Fisher–Yates shuffle of `0..n` — sampling without replacement.
     Permutation,
@@ -63,9 +81,7 @@ pub fn gen_resample_indices(
     out: &mut [u32],
 ) -> Result<(), StatError> {
     let n32 = index_bound(n)?;
-    if out.len() != n {
-        return Err(StatError::MismatchedLengths { a: n, b: out.len() });
-    }
+    check_len(n, 1, out.len())?;
     if n == 0 {
         return Ok(());
     }
@@ -75,15 +91,16 @@ pub fn gen_resample_indices(
             for (i, slot) in (0..n32).zip(out.iter_mut()) {
                 *slot = i;
             }
-            // Fisher–Yates: for i = n-1 down to 1, swap i with a uniform j in [0, i].
+            // Fisher–Yates.
             for i in (1..n32).rev() {
-                let j = rng.bounded(i + 1) as usize;
+                let j = rng.bounded(NonZeroU32::MIN.saturating_add(i)) as usize;
                 out.swap(i as usize, j);
             }
         }
         Scheme::Bootstrap => {
+            let bound = NonZeroU32::new(n32).expect("n >= 1 after the early return");
             for slot in out.iter_mut() {
-                *slot = rng.bounded(n32);
+                *slot = rng.bounded(bound);
             }
         }
     }
@@ -102,8 +119,7 @@ pub fn gen_resample_indices(
 /// special-cased: a caller that wants the identity realization in its null
 /// supplies it itself.
 ///
-/// These are also Rademacher wild-bootstrap weights (the reserved
-/// `gen_resample_weights` slot of the resampling seam).
+/// These are also Rademacher wild-bootstrap weights.
 ///
 /// `n`: number of subjects/rows. `draw_id`: the draw index in `0..B`. `seed`:
 /// the run seed. `out`: caller-owned buffer; **its length must equal `n`**.
@@ -117,9 +133,7 @@ pub fn gen_resample_indices(
 /// assert!(s.iter().all(|&v| v == 1.0 || v == -1.0));
 /// ```
 pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Result<(), StatError> {
-    if out.len() != n {
-        return Err(StatError::MismatchedLengths { a: n, b: out.len() });
-    }
+    check_len(n, 1, out.len())?;
     let mut rng = CommonStatsRng::new_tagged(seed, draw_id, STREAM_TAG_SIGNFLIP);
     // Words come from `fill_u32` one stack buffer at a time. 64 words are 16
     // Philox blocks, the widest step `fill_u32` generates at once; a shorter
@@ -145,9 +159,7 @@ pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Res
 /// [`gen_resample_indices`]`(Scheme::Permutation, n, d, seed)`, a Fisher–Yates
 /// shuffle on the published Philox stream keyed by `(seed, d)`. A test with
 /// `n_perm` draws runs draws `0..n_perm`, so its p counts the observed
-/// statistic once. neurostats's permutation engines draw their row shuffles
-/// with this rule, so the same `(n, seed, draw)` gives the same shuffle in
-/// both crates.
+/// statistic once.
 ///
 /// `n`: number of rows. `draw`: the draw index. `seed`: the run seed. `out`:
 /// caller-owned buffer, **its length must equal `n`**.
@@ -166,9 +178,7 @@ pub fn draw_permutation(n: usize, draw: u64, seed: u64, out: &mut [u32]) -> Resu
         return gen_resample_indices(Scheme::Permutation, n, draw, seed, out);
     }
     let n32 = index_bound(n)?;
-    if out.len() != n {
-        return Err(StatError::MismatchedLengths { a: n, b: out.len() });
-    }
+    check_len(n, 1, out.len())?;
     for (i, slot) in (0..n32).zip(out.iter_mut()) {
         *slot = i;
     }
@@ -179,8 +189,7 @@ pub fn draw_permutation(n: usize, draw: u64, seed: u64, out: &mut [u32]) -> Resu
 /// asked for `n_perm` draws: `(2ⁿ, true)` when `n < 64` and `2ⁿ ≤ n_perm`
 /// (every sign pattern once, draws `0..2ⁿ` of [`draw_sign_flips`] with
 /// `exact = true`), else `(n_perm, false)` (random draws). The rule of
-/// [`crate::Method::Permutation`]'s sign flips and of neurostats's sign-flip
-/// engine.
+/// [`crate::Method::Permutation`]'s sign flips.
 ///
 /// ```
 /// use commonstats::resample::sign_flip_draws;
@@ -203,10 +212,7 @@ pub fn sign_flip_draws(n: usize, n_perm: u64) -> (u64, bool) {
 /// the `2ⁿ` sign patterns (a repeated pattern is a valid draw). `exact = true`:
 /// the draw id is the pattern, subject `i` flipped when bit `i` of `draw` is
 /// set, so draws `0..2ⁿ` enumerate every pattern once and `seed` is not used.
-/// A test with `n_perm` draws enumerates when `n < 64` and `2ⁿ ≤ n_perm`, and
-/// then runs `2ⁿ` draws whatever `n_perm` asked for. neurostats's sign-flip
-/// engine follows these rules, so the same `(n, seed, draw)` gives the same
-/// signs in both crates.
+/// [`sign_flip_draws`] gives the rule for when a test enumerates.
 ///
 /// `n`: number of subjects. `draw`: the draw index (`< 2ⁿ` when `exact`).
 /// `seed`: the run seed. `exact`: enumerate (see above). `out`: caller-owned
@@ -228,9 +234,7 @@ pub fn draw_sign_flips(
     exact: bool,
     out: &mut [f64],
 ) -> Result<(), StatError> {
-    if out.len() != n {
-        return Err(StatError::MismatchedLengths { a: n, b: out.len() });
-    }
+    check_len(n, 1, out.len())?;
     if exact {
         if n >= 64 || draw >> n != 0 {
             return Err(StatError::DomainError(
@@ -248,14 +252,12 @@ pub fn draw_sign_flips(
     Ok(())
 }
 
-/// Serial reference driver: run `b` resample draws, inject the consumer's
-/// `statistic` on each, and fold the scalar result into `dist`.
+/// Serial driver: run `b` resample draws, call `statistic` on each and fold the
+/// scalar result into `dist`.
 ///
-/// This is the standalone resampling path **and** the differential-testing oracle
-/// for a consumer's parallel driver (same role an interpreter plays for a
-/// compiled loop). It reuses one index buffer across draws (RAM flat in `B`) and seeds
-/// each draw by `(seed, draw_id)`, so the result set is identical regardless of
-/// thread count.
+/// One index buffer is reused across draws, so index memory is flat in `b`. Each
+/// draw is keyed by `(seed, draw_id)`, so a parallel driver over the same draw ids
+/// gets the same set of values.
 ///
 /// Draws are numbered `1..=b`, the random draws of a permutation test (whose
 /// draw 0 is the identity, see [`draw_permutation`]); the identity itself is
@@ -263,15 +265,15 @@ pub fn draw_sign_flips(
 /// with `b` draws gives the p of a permutation test with `n_perm = b + 1` and
 /// the same seed. `Scheme::Bootstrap` uses the same numbering.
 ///
-/// `statistic(base, idx)` is **injected** by the consumer: `base` is the
+/// `statistic(base, idx)` is supplied by the caller: `base` is the
 /// immutable column set, `idx` the current draw's row indices; it returns the
-/// per-draw scalar. (Current signature: scalar `f64` per draw. The `fit` prelude
-/// slot and vector-valued return are reserved for future generalization.)
+/// per-draw scalar.
 ///
 /// `dist` is constructed and owned by the caller (e.g. `NullDist::new(observed,
 /// side)` or `BootDist::new(level)`).
 ///
-/// Returns [`StatError::DomainError`] when `b == 0` or `n > u32::MAX`.
+/// Returns [`StatError::DomainError`] when `b == 0`, `n > u32::MAX` or the
+/// `4·n` bytes of indices cannot be allocated.
 ///
 /// ```
 /// use commonstats::Sidedness;
@@ -308,7 +310,10 @@ where
     }
     // Before the allocation: an `n` past u32::MAX would ask for ≥ 16 GiB first.
     index_bound(n)?;
-    let mut idx = vec![0u32; n];
+    let mut idx = Vec::new();
+    idx.try_reserve_exact(n)
+        .map_err(|_| StatError::DomainError("run_serial: n indices do not fit in memory"))?;
+    idx.resize(n, 0u32);
     for draw_id in 1..=b {
         gen_resample_indices(scheme, n, draw_id, seed, &mut idx)?;
         dist.update(statistic(base, &idx));
@@ -320,7 +325,7 @@ where
 mod tests {
     use super::*;
     use crate::Sidedness;
-    use alloc::vec::Vec;
+    use alloc::vec;
 
     #[test]
     fn permutation_is_a_valid_permutation() {
@@ -352,8 +357,8 @@ mod tests {
         );
     }
 
-    // Published streams, seed 77, draw 5: NeuroStats and other downstream crates replay these exact draws.
-    // A change here is a breaking change of every downstream p-value and CI.
+    // Published streams, seed 77, draw 5: a change here changes every fixed-seed
+    // p-value and CI.
     #[test]
     fn published_streams_known_answers() {
         let mut idx = [0u32; 10];

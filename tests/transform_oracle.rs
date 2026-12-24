@@ -1,20 +1,11 @@
 //! Oracle-based integration tests for src/transform/*.
-//! Run: cargo test (base transforms); cargo test --features dist (PIT family).
+//! Run: cargo test (base transforms); cargo test --features dist (`quantile_map`).
 
 mod common;
-use common::{Tol, assert_close};
+use common::{Tol, assert_close, load};
 
+use commonstats::nan::complete;
 use commonstats::transform::{Ties, rank};
-
-fn fixture_path(name: &str) -> String {
-    format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"))
-}
-
-fn load_str(name: &str) -> String {
-    let path = fixture_path(name);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("missing fixture {path}: {e} — run scripts/gen_oracle.py"))
-}
 
 // ── rank ─────────────────────────────────────────────────────────────────────
 
@@ -43,11 +34,11 @@ fn method_to_ties(m: &str) -> Ties {
 
 #[test]
 fn rank_oracle() {
-    let records: Vec<RankRecord> =
-        serde_json::from_str(&load_str("rankdata")).expect("rankdata fixture parse");
+    let records: Vec<RankRecord> = load("rankdata");
     for r in &records {
         let ties = method_to_ties(&r.method);
-        let input_f64 = opt_vec_to_f64(&r.input);
+        // The fixture drops NaN before ranking (scipy on the non-NaN values).
+        let input_f64 = complete(&opt_vec_to_f64(&r.input)).unwrap();
         let got = rank(&input_f64, ties)
             .unwrap_or_else(|e| panic!("rank({:?}, {:?}): {:?}", r.input, r.method, e));
         assert_eq!(
@@ -84,8 +75,7 @@ struct PowerRecord {
 
 #[test]
 fn boxcox_oracle() {
-    let records: Vec<PowerRecord> =
-        serde_json::from_str(&load_str("boxcox")).expect("boxcox fixture parse");
+    let records: Vec<PowerRecord> = load("boxcox");
     for r in &records {
         let result = box_cox(&[r.x], r.lambda);
         match r.expected {
@@ -107,7 +97,7 @@ fn boxcox_oracle() {
                     got[0],
                     w,
                     Tol {
-                        rel: 1e-12,
+                        rel: 1e-14 + 1e-16 * r.lambda.abs(),
                         abs: 1e-14,
                     },
                 );
@@ -124,6 +114,17 @@ fn boxcox_domain_error_on_nonpositive() {
     assert!(matches!(r, Err(StatError::DomainError(_))));
 }
 
+/// λ must be finite, whatever the data.
+#[test]
+fn power_transforms_reject_a_non_finite_lambda() {
+    use commonstats::error::StatError;
+    for l in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for r in [box_cox(&[1.0, 2.0], l), yeo_johnson(&[-1.0, 2.0], l)] {
+            assert!(matches!(r, Err(StatError::DomainError(_))), "{l}: {r:?}");
+        }
+    }
+}
+
 // ── yeo_johnson ──────────────────────────────────────────────────────────────
 
 use commonstats::transform::yeo_johnson;
@@ -137,8 +138,7 @@ struct YjRecord {
 
 #[test]
 fn yeojohnson_oracle() {
-    let records: Vec<YjRecord> =
-        serde_json::from_str(&load_str("yeojohnson")).expect("yeojohnson fixture parse");
+    let records: Vec<YjRecord> = load("yeojohnson");
     for r in &records {
         let got = yeo_johnson(&[r.x], r.lambda)
             .unwrap_or_else(|e| panic!("yeo_johnson([{}], lambda={}): {:?}", r.x, r.lambda, e));
@@ -147,10 +147,18 @@ fn yeojohnson_oracle() {
             got[0],
             r.expected,
             Tol {
-                rel: 1e-12,
+                rel: 1e-14 + 1e-16 * r.lambda.abs(),
                 abs: 1e-14,
             },
         );
+    }
+}
+
+// The exponent 2 − λ rounds by 2 at the first λ; the overflow keeps its sign.
+#[test]
+fn yeo_johnson_overflow_keeps_its_sign() {
+    for lambda in [-18014398509481988.0, -18014398509481984.0] {
+        assert_eq!(yeo_johnson(&[-1.0], lambda).unwrap(), [f64::NEG_INFINITY]);
     }
 }
 
@@ -167,10 +175,10 @@ struct NsRecord {
 
 #[test]
 fn normal_scores_oracle() {
-    let records: Vec<NsRecord> =
-        serde_json::from_str(&load_str("normal_scores")).expect("normal_scores fixture parse");
+    let records: Vec<NsRecord> = load("normal_scores");
     for r in &records {
-        let input_f64 = opt_vec_to_f64(&r.input);
+        // The fixture drops NaN before scoring.
+        let input_f64 = complete(&opt_vec_to_f64(&r.input)).unwrap();
         let got = normal_scores(&input_f64)
             .unwrap_or_else(|e| panic!("normal_scores({:?}): {:?}", r.input, e));
         assert_eq!(
@@ -193,27 +201,45 @@ fn normal_scores_oracle() {
     }
 }
 
-// ── empty / all-NaN input ────────────────────────────────────────────────────
+#[derive(serde::Deserialize)]
+struct NsLargeRecord {
+    n: usize,
+    rank: usize,
+    expected: f64,
+}
 
-/// Every slice entry point applies the crate's Omit policy (`nan::clean`):
-/// empty input is `EmptyInput`, all-NaN is `AllNaN`, and NaNs are dropped, so
-/// the result equals the run on the NaN-free values. `count`/`sum`/`min`/`max`/
-/// `range` fold through `accum::from_slice` instead (accum tests own them);
-/// `quantile_normalize*` keeps NaN in place (its own tests own that).
+/// Both ends of long tie-free data at full relative precision, the score of
+/// rank `r` the exact negative of that of rank `n + 1 − r`.
 #[test]
-fn slice_entry_points_follow_omit_policy() {
-    use commonstats::density::{Bandwidth, Bins, Kde, Kernel, Norm, Rule, histogram};
+fn normal_scores_large_n() {
+    let records: Vec<NsLargeRecord> = load("normal_scores_large");
+    for n in [10_000, 1_000_000] {
+        let v: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let z = normal_scores(&v).unwrap();
+        assert!((0..n).all(|i| z[i] == -z[n - 1 - i]), "n = {n}");
+        for r in records.iter().filter(|r| r.n == n) {
+            let tol = Tol {
+                rel: 2e-15,
+                abs: 0.0,
+            };
+            let label = format!("normal_scores n={n} rank={}", r.rank);
+            assert_close(&label, z[r.rank - 1], r.expected, tol);
+        }
+    }
+}
+
+// ── empty / NaN input ────────────────────────────────────────────────────────
+
+/// Every slice entry point rejects empty input with `EmptyInput`. The batch
+/// statistics propagate NaN (the result is NaN, all-NaN included), and
+/// `nan::complete` first gives the run on the NaN-free values.
+#[test]
+fn slice_entry_points_propagate_nan() {
+    use commonstats::density::{Bandwidth, Kde, Kernel};
     use commonstats::error::StatError;
-    use commonstats::{
-        Ddof, Method, OneSample, OneSampleH, Sidedness, describe, kurtosis_excess, mean, median,
-        sd, skewness, var,
-    };
+    use commonstats::{Ddof, describe, kurtosis_excess, mean, median, sd, skewness, var};
     type Entry = fn(&[f64]) -> Result<Vec<f64>, StatError>;
-    let entries: [(&str, Entry); 14] = [
-        ("rank", |xs| rank(xs, Ties::Average)),
-        ("box_cox", |xs| box_cox(xs, 1.0)),
-        ("yeo_johnson", |xs| yeo_johnson(xs, 1.0)),
-        ("normal_scores", normal_scores),
+    let entries: [(&str, Entry); 8] = [
         ("mean", |xs| mean(xs).map(|v| vec![v])),
         ("median", |xs| median(xs).map(|v| vec![v])),
         ("var", |xs| var(xs, Ddof::Sample).map(|v| vec![v])),
@@ -223,7 +249,6 @@ fn slice_entry_points_follow_omit_policy() {
         ("describe", |xs| {
             describe(xs).map(|d| {
                 vec![
-                    d.n as f64,
                     d.min,
                     d.q1,
                     d.median,
@@ -239,20 +264,8 @@ fn slice_entry_points_follow_omit_policy() {
         ("kde", |xs| {
             Kde::fit(xs, Kernel::Gaussian, Bandwidth::Silverman).map(|k| {
                 let mut v = k.evaluate(&[2.5]);
-                v.extend([k.n() as f64, k.bandwidth()]);
+                v.push(k.bandwidth());
                 v
-            })
-        }),
-        ("histogram", |xs| {
-            histogram(xs, Bins::Rule(Rule::Sturges))
-                .map(|h| [h.edges.clone(), h.values(Norm::Count)].concat())
-        }),
-        ("OneSample", |xs| {
-            let h = OneSampleH::Mean { mu0: 0.0 };
-            OneSample::fit(xs).and_then(|f| {
-                let r = f.test(h, Sidedness::TwoSided, Method::Analytic)?;
-                let c = f.ci(h, 0.95)?;
-                Ok(vec![r.statistic, r.df, r.p_value, c.lower, c.upper])
             })
         }),
     ];
@@ -260,8 +273,49 @@ fn slice_entry_points_follow_omit_policy() {
     let with_nan = [f64::NAN, 1.0, 2.5, f64::NAN, 4.0, 7.0, f64::NAN];
     for (name, f) in entries {
         assert_eq!(f(&[]), Err(StatError::EmptyInput), "{name}");
-        assert_eq!(f(&[f64::NAN, f64::NAN]), Err(StatError::AllNaN), "{name}");
-        assert_eq!(f(&with_nan), f(&finite), "{name}: NaN not omitted");
+        let all_nan = f(&[f64::NAN, f64::NAN]).unwrap();
+        let got = f(&with_nan).unwrap();
+        assert!(all_nan.iter().all(|v| v.is_nan()), "{name}: {all_nan:?}");
+        assert!(got.iter().all(|v| v.is_nan()), "{name}: {got:?}");
+        assert_eq!(f(&complete(&with_nan).unwrap()), f(&finite), "{name}");
+    }
+}
+
+/// One output per input; NaN at the NaN positions, the rest computed among
+/// the non-NaN values.
+#[test]
+fn transforms_keep_positions() {
+    use commonstats::error::StatError;
+    let r = rank(&[3.0, f64::NAN, 1.0], Ties::Average).unwrap();
+    assert_eq!((r.len(), r[0], r[2]), (3, 2.0, 1.0));
+    assert!(r[1].is_nan());
+    // −0.0 and 0.0 tie: Ordinal keeps their order of appearance, as scipy.
+    assert_eq!(
+        rank(&[0.0, -0.0, 0.0], Ties::Ordinal).unwrap(),
+        [1.0, 2.0, 3.0]
+    );
+    type Entry = fn(&[f64]) -> Result<Vec<f64>, StatError>;
+    let entries: [(&str, Entry); 5] = [
+        ("rank", |xs| rank(xs, Ties::Ordinal)),
+        ("box_cox", |xs| box_cox(xs, 0.5)),
+        ("yeo_johnson", |xs| yeo_johnson(xs, 0.5)),
+        ("normal_scores", normal_scores),
+        ("yeo_johnson lambda 2", |xs| yeo_johnson(xs, 2.0)),
+    ];
+    let with_nan = [f64::NAN, 1.0, 2.5, f64::NAN, 4.0, 7.0, f64::NAN];
+    let finite = [1.0, 2.5, 4.0, 7.0];
+    for (name, f) in entries {
+        assert_eq!(f(&[]), Err(StatError::EmptyInput), "{name}");
+        let all = f(&[f64::NAN, f64::NAN]).unwrap();
+        assert!(all.len() == 2 && all.iter().all(|v| v.is_nan()), "{name}");
+        let got = f(&with_nan).unwrap();
+        assert_eq!(got.len(), with_nan.len(), "{name}");
+        let kept: Vec<f64> = got.iter().copied().filter(|v| !v.is_nan()).collect();
+        assert!(
+            [0, 3, 6].iter().all(|&i| got[i].is_nan()),
+            "{name}: {got:?}"
+        );
+        assert_eq!(kept, f(&finite).unwrap(), "{name}");
     }
 }
 
@@ -277,8 +331,7 @@ struct QnFixture {
 
 #[test]
 fn quantile_normalize_bolstad_example() {
-    let fixture: QnFixture =
-        serde_json::from_str(&load_str("quantile_normalize")).expect("qn fixture parse");
+    let fixture: QnFixture = load("quantile_normalize");
     let cols: Vec<&[f64]> = fixture.matrix.iter().map(|c| c.as_slice()).collect();
     let got = quantile_normalize(&cols, Infinities::AsMissing).unwrap();
     assert_eq!(got.len(), fixture.expected.len(), "column count mismatch");
@@ -308,8 +361,11 @@ struct QnMissingCase {
 
 #[test]
 fn quantile_normalize_missing_values_oracle() {
-    let cases: Vec<QnMissingCase> = serde_json::from_str(&load_str("quantile_normalize_missing"))
-        .expect("qn missing fixture parse");
+    let mut cases: Vec<QnMissingCase> = Vec::new();
+    for name in ["quantile_normalize_missing", "quantile_normalize_huge"] {
+        let more: Vec<QnMissingCase> = load(name);
+        cases.extend(more);
+    }
     for case in &cases {
         let cols: Vec<Vec<f64>> = case
             .matrix
@@ -364,6 +420,23 @@ fn quantile_normalize_as_extremes_pools_a_decreasing_target() {
     let got = quantile_normalize(&[&a, &b], Infinities::AsExtremes).unwrap();
     let p = 205.0 / 3.0;
     assert_cols_close(&got, &[&[50.5, p, p], &[50.5, p, f64::INFINITY]]);
+}
+
+/// Grid positions 1 and 2 of the target get no finite contribution, and the
+/// values 0 and 3 next to them differ by more than `f64::MAX`. The target is
+/// a, (2a + b)/3, (a + 2b)/3, b, and the finite value of `c` maps to its
+/// middle, (a + b)/2.
+#[test]
+fn quantile_normalize_as_extremes_fills_a_wide_gap() {
+    const INF: f64 = f64::INFINITY;
+    let (lo, hi) = (-1.7e308, 1e308);
+    let a = [lo, INF, INF, INF];
+    let b = [-INF, -INF, -INF, hi];
+    let c = [-INF, 0.0, INF, f64::NAN];
+    let got = quantile_normalize(&[&a, &b, &c], Infinities::AsExtremes).unwrap();
+    let mid = 0.5 * lo + 0.5 * hi;
+    assert!((got[2][1] / mid - 1.0).abs() < 1e-14, "{:e}", got[2][1]);
+    assert_eq!((got[0][0], got[1][3]), (lo, hi));
 }
 
 #[test]
@@ -545,45 +618,15 @@ fn quantile_normalize_unequal_columns_is_err() {
     assert!(matches!(r, Err(StatError::MismatchedLengths { .. })));
 }
 
-// ── PIT family (requires --features dist) ────────────────────────────────────
+// ── Quantile mapping (requires --features dist) ──────────────────────────────
 
 #[cfg(feature = "dist")]
-mod pit_tests {
+mod quantile_map_tests {
+    use commonstats::StatError;
     use commonstats::dist::continuous::Normal;
-    use commonstats::error::StatError;
-    use commonstats::transform::{inv_pit, pit};
 
     fn normal() -> Normal {
         Normal::new(0.0, 1.0).unwrap()
-    }
-
-    #[test]
-    fn pit_normal_cdf() {
-        let n = normal();
-        let p2 = pit(1.6448536269514729, &n); // Φ(1.645) ≈ 0.95
-        assert!(
-            (p2 - 0.95).abs() < 1e-12,
-            "pit(1.645, N(0,1)) ≈ 0.95, got {p2}"
-        );
-    }
-
-    #[test]
-    fn inv_pit_normal_quantile() {
-        let n = normal();
-        // Asymmetric u: at 0.5 `quantile` and `isf` agree, so it cannot tell them apart.
-        let x = inv_pit(0.95, &n).unwrap();
-        assert!(
-            (x - 1.6448536269514729).abs() < 1e-12,
-            "inv_pit(0.95, N(0,1)) should be 1.6448536269514729, got {x}"
-        );
-        assert!(matches!(
-            inv_pit(-0.1, &n),
-            Err(StatError::ProbabilityOutOfRange(_))
-        ));
-        assert!(matches!(
-            inv_pit(1.1, &n),
-            Err(StatError::ProbabilityOutOfRange(_))
-        ));
     }
 
     #[test]
@@ -593,4 +636,52 @@ mod pit_tests {
         let mapped = commonstats::transform::quantile_map(1.5, &normal(), &to).unwrap();
         assert!((mapped - 4.0).abs() < 1e-12, "got {mapped:e}");
     }
+
+    /// Both tails keep their digits, where the cdf rounds to 1 too; the median
+    /// and ±∞ map exactly.
+    #[test]
+    fn quantile_map_keeps_both_tails() {
+        use commonstats::transform::quantile_map;
+        const INF: f64 = f64::INFINITY;
+        let to = Normal::new(1.0, 1.0).unwrap();
+        for x in [-37.0, -9.0, -6.0, -0.5, 0.5, 2.0, 6.0, 8.0, 9.0, 37.0] {
+            let got = quantile_map(x, &normal(), &to).unwrap();
+            assert!((got - (x + 1.0)).abs() <= 1e-14 * x.abs(), "{x}: {got:e}");
+        }
+        for (x, want) in [(0.0, 1.0), (INF, INF), (-INF, -INF)] {
+            assert_eq!(quantile_map(x, &normal(), &to).unwrap(), want);
+        }
+        assert!(matches!(
+            quantile_map(f64::NAN, &normal(), &to),
+            Err(StatError::ProbabilityOutOfRange(_))
+        ));
+    }
+}
+
+#[test]
+fn quantile_normalize_huge() {
+    let (a, b) = ([f64::MAX, 1.0], [f64::MAX, 2.0]);
+    let out = quantile_normalize(&[&a, &b], Infinities::AsMissing).unwrap();
+    assert_eq!(out[0], [f64::MAX, 1.5]);
+    assert_eq!(out[1], [f64::MAX, 1.5]);
+    // Tiny values keep their plain mean, bit for bit.
+    let (c, d) = ([3e-300, 1e-300, 2e-300], [1e-300, 5e-300, 4e-300]);
+    let out = quantile_normalize(&[&c, &d], Infinities::AsMissing).unwrap();
+    let t = [
+        (1e-300 + 1e-300) / 2.0,
+        (2e-300 + 4e-300) / 2.0,
+        (3e-300 + 5e-300) / 2.0,
+    ];
+    assert_eq!(out[0], [t[2], t[0], t[1]]);
+    assert_eq!(out[1], [t[0], t[2], t[1]]);
+}
+
+#[test]
+fn power_tiny_t() {
+    use commonstats::transform::{box_cox, yeo_johnson};
+    assert_eq!(
+        yeo_johnson(&[1e-300, 1.0, 1e300], 1e-300).unwrap()[0],
+        1e-300
+    );
+    assert_eq!(box_cox(&[2.0], 1e-320).unwrap()[0], 2f64.ln());
 }

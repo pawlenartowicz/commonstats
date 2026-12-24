@@ -1,16 +1,16 @@
-//! Dunning merging t-digest: associative, mergeable streaming quantile/CDF
-//! estimation (arXiv:1902.04023). The sole *approximation* in CommonStats —
-//! rank error ≤ 0.75% at the default δ = 100. Exact `min`/`max` are tracked
-//! separately so the endpoints and extreme tails are exact, not sketch-based.
+//! Dunning merging t-digest: mergeable streaming quantile/CDF estimation
+//! (arXiv:1902.04023). Approximate: measured rank errors are listed at
+//! [`TDigest`]. `min`/`max` are tracked separately, so `quantile(0)` and
+//! `quantile(1)` are exact.
 
-use crate::accum::{Accumulator, Mergeable};
-use crate::error::StatError;
+use crate::accum::{Accumulator, Mergeable, lerp};
+use crate::error::{StatError, check_prob};
 use crate::math;
 use alloc::vec::Vec;
 
 /// A weighted summary point: the mean of a cluster of observations and the
 /// number of observations it stands for. Sorted by `mean`; `weight ≥ 1` after
-/// `compress`. Private — an implementation detail of the sketch.
+/// `compress`.
 #[derive(Debug, Clone, Copy)]
 struct Centroid {
     /// Cluster mean (the abscissa the sketch interpolates over).
@@ -21,29 +21,46 @@ struct Centroid {
 
 /// A Dunning merging t-digest over `f64` observations.
 ///
-/// Estimates quantiles and the CDF of a (possibly streaming) sample with bounded
-/// rank error. Implements [`Mergeable`] + [`Accumulator`] so chunks can be summed
-/// in any order; the result is order-independent within the approximation bound.
+/// Estimates quantiles and the CDF of a (possibly streaming) sample. Implements
+/// [`Mergeable`] + [`Accumulator`] so chunks can be summed in any order; the
+/// order changes the result by no more than an error of the size below.
 ///
-/// **Approximation:** rank error ≤ `3/(4·delta)` (≤ 0.75% at `delta = 100`),
-/// worst near the median and tighter in the tails. Errors are *rank* errors, not
-/// value errors. `min`/`max` and `quantile(0)`/`quantile(1)` are exact. On tied
-/// data the bound holds for the generalized inverse; `cdf` at a tied value may
-/// fall anywhere in the empirical CDF's jump there.
+/// **Approximation:** the error is one of *rank*, not of value, and it has no
+/// worst-case bound: between centroid means the digest interpolates linearly,
+/// which fails where neighbouring values differ by orders of magnitude. The
+/// largest rank error of `quantile` and `cdf` measured over q = 0.001 … 0.999
+/// and 10 samples each of 1000, 20 000 and 200 000 values:
 ///
-/// Approximates `numpy.quantile(method="linear")` on the underlying sample to
-/// within the rank-error bound above (no exact oracle — validated by statistical
-/// tolerance, see `tests/tdigest_test.rs`).
+/// | data | δ = 100 | δ = 500 |
+/// |---|---|---|
+/// | uniform, normal, Cauchy, log-normal (σ = 1), in random order | 0.8% | 0.4% |
+/// | the same, sorted | 0.8% | 0.4% |
+/// | the same, merged from 20 digests | 1.0% | 0.3% |
+/// | log-normal (σ = 10), any of the three | 1.3% | 0.4% |
+/// | log-uniform over 20 decades, any of the three | 2.0% | 0.4% |
+/// | log-uniform over 600 decades, any of the three | 62% | 4.3% |
+///
+/// For data over many decades digest the logarithms, or raise `delta`.
+/// `min`/`max` and `quantile(0)`/`quantile(1)` are exact. On tied data the error
+/// is that of the generalized inverse; `cdf` at a tied value may fall anywhere in
+/// the empirical CDF's jump there.
+///
+/// Approximates `numpy.quantile(method="linear")` on the underlying sample
+/// (checked against the sorted sample in `tests/tdigest_test.rs`).
+///
+/// NaN is counted apart ([`TDigest::nan_count`]); once it is above 0,
+/// `quantile`, `cdf`, `min`, `max` and [`quantile_edges`] return NaN
+/// (Propagate, see [`crate::nan`]).
 #[derive(Debug, Clone)]
 pub struct TDigest {
     /// Compressed summary, sorted by `mean`.
     centroids: Vec<Centroid>,
     /// Unsorted staging buffer; flushed into `centroids` when it reaches `buf_cap`.
     ingest_buf: Vec<f64>,
-    /// Σ centroid weights + `ingest_buf.len()`.
-    total_weight: f64,
     /// Count of non-NaN observations seen. `0` is the `empty()` identity sentinel.
     n: u64,
+    /// Count of NaN observations seen.
+    nan: u64,
     /// Exact minimum observed (`+∞` when empty).
     min: f64,
     /// Exact maximum observed (`−∞` when empty).
@@ -57,7 +74,7 @@ pub struct TDigest {
 
 /// A lightweight, flushed snapshot of a [`TDigest`].
 ///
-/// Holds the compressed centroids, total weight, count, and exact `min`/`max`,
+/// Holds the compressed centroids, count, and exact `min`/`max`,
 /// exposing the same query methods (`quantile`, `cdf`, `min`, `max`, `count`) so
 /// callers can query without holding the mutable digest. Produced by
 /// [`TDigest::finalize`].
@@ -65,10 +82,10 @@ pub struct TDigest {
 pub struct TDigestResult {
     /// Compressed summary, sorted by `mean`.
     centroids: Vec<Centroid>,
-    /// Σ centroid weights.
-    total_weight: f64,
     /// Count of non-NaN observations summarized.
     n: u64,
+    /// Count of NaN observations seen.
+    nan: u64,
     /// Exact minimum (`+∞` when empty).
     min: f64,
     /// Exact maximum (`−∞` when empty).
@@ -86,8 +103,7 @@ fn k1(q: f64, delta: f64) -> f64 {
 }
 
 /// Merge two centroid lists, each already sorted by `mean`, into one sorted list
-/// (stable two-pointer merge). Pure — the second half of merge's associativity
-/// guarantee.
+/// (stable two-pointer merge).
 fn merge_sorted_centroids(a: &[Centroid], b: &[Centroid]) -> Vec<Centroid> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
@@ -106,8 +122,7 @@ fn merge_sorted_centroids(a: &[Centroid], b: &[Centroid]) -> Vec<Centroid> {
 }
 
 /// Compress a sorted centroid list in place, merging adjacent centroids while the
-/// k1 span stays within one k-unit (Dunning §3.1). Pure function of the input
-/// list + `total`: this is what makes [`TDigest::merge`] associative.
+/// k1 span stays within one k-unit (Dunning §3.1).
 ///
 /// `total` = Σ weights of `centroids` (passed in to avoid recomputation).
 fn compress(centroids: &mut Vec<Centroid>, total: f64, delta: f64) {
@@ -116,18 +131,37 @@ fn compress(centroids: &mut Vec<Centroid>, total: f64, delta: f64) {
     }
     let mut out: Vec<Centroid> = Vec::with_capacity(centroids.len());
     let mut q_lo = 0.0_f64;
+    let mut k_lo = k1(q_lo, delta);
     let mut current = centroids[0];
     for &c in &centroids[1..] {
         // q_lo is a cumulative probability; the candidate upper probability after
         // absorbing c is q_lo + (current.weight + c.weight)/total, written here as
         // one expression (algebraically identical).
         let q_hi = (q_lo * total + current.weight + c.weight) / total;
-        if k1(q_hi, delta) - k1(q_lo, delta) <= 1.0 {
+        // An infinite centroid takes in only the same infinity: mixing would
+        // make a NaN mean (opposite infinities) or hide the finite values.
+        let mean_defined =
+            (current.mean.is_finite() && c.mean.is_finite()) || current.mean == c.mean;
+        if mean_defined && k1(q_hi, delta) - k_lo <= 1.0 {
             let new_w = current.weight + c.weight;
-            current.mean = (current.mean * current.weight + c.mean * c.weight) / new_w;
+            // Tied means keep their value, and a merged mean stays between the
+            // two it comes from: rounding must not put a centroid past its
+            // neighbour or past the data.
+            let (lo, hi) = (current.mean, c.mean);
+            if lo != hi {
+                let fast = (lo * current.weight + hi * c.weight) / new_w;
+                // A product of mean and weight can overflow: then weights first.
+                let mean = if fast.is_finite() {
+                    fast
+                } else {
+                    lo * (current.weight / new_w) + hi * (c.weight / new_w)
+                };
+                current.mean = mean.max(lo).min(hi);
+            }
             current.weight = new_w;
         } else {
             q_lo += current.weight / total;
+            k_lo = k1(q_lo, delta);
             out.push(current);
             current = c;
         }
@@ -154,12 +188,7 @@ fn quantile_interior(centroids: &[Centroid], total: f64, min: f64, max: f64, q: 
         if r < pos {
             // interpolate between (prev_pos, prev_mean) and (pos, c.mean)
             let span = pos - prev_pos;
-            let t = if span > 0.0 {
-                (r - prev_pos) / span
-            } else {
-                0.0
-            };
-            return prev_mean + t * (c.mean - prev_mean);
+            return lerp(prev_mean, c.mean, (r - prev_pos) / span);
         }
         prev_pos = pos;
         prev_mean = c.mean;
@@ -167,19 +196,34 @@ fn quantile_interior(centroids: &[Centroid], total: f64, min: f64, max: f64, q: 
     }
     // r is at or beyond the last midpoint: interpolate toward exact max at rank total.
     let span = total - prev_pos;
-    let t = if span > 0.0 {
-        (r - prev_pos) / span
-    } else {
-        0.0
-    };
-    prev_mean + t * (max - prev_mean)
+    lerp(prev_mean, max, (r - prev_pos) / span)
+}
+
+/// Fraction of the way from `lo` to `hi` at which `x` sits, `flat` if `hi <= lo`.
+/// An infinite span is not divided: with one infinite end the position is that of
+/// the finite end, or of `lo` when `x` is that infinite `lo`; otherwise the
+/// halves are used (`hi − lo` overflowed).
+fn cdf_frac(x: f64, lo: f64, hi: f64, flat: f64) -> f64 {
+    let span = hi - lo;
+    if span.is_finite() {
+        return if span > 0.0 { (x - lo) / span } else { flat };
+    }
+    if span.is_nan() {
+        return flat;
+    }
+    match (lo.is_infinite(), hi.is_infinite()) {
+        (true, false) => f64::from(x != lo),
+        (false, true) => 0.0,
+        (true, true) => 0.5,
+        _ => (x / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0),
+    }
 }
 
 /// CDF core (inverse of `quantile_interior`). 0 below `min`, 1 above `max`, NaN
-/// when empty (`n == 0`). Interior: locate `x` among centroid means and map back
+/// when empty (`n == 0`) or for a NaN `x`. Interior: locate `x` among centroid means and map back
 /// to cumulative probability via the same midpoint interpolation.
 fn cdf_core(centroids: &[Centroid], total: f64, n: u64, min: f64, max: f64, x: f64) -> f64 {
-    if n == 0 {
+    if n == 0 || x.is_nan() {
         return f64::NAN;
     }
     if x < min {
@@ -188,50 +232,37 @@ fn cdf_core(centroids: &[Centroid], total: f64, n: u64, min: f64, max: f64, x: f
     if x > max {
         return 1.0;
     }
-    if centroids.is_empty() {
-        // n>0 but unflushed/degenerate guard; treat as a point mass at min==max.
-        return if x >= min { 1.0 } else { 0.0 };
-    }
     let mut cum = 0.0_f64;
     let mut prev_pos = 0.0_f64;
     let mut prev_mean = min;
     for c in centroids {
         let pos = cum + c.weight / 2.0;
         if x < c.mean {
-            let span = c.mean - prev_mean;
-            let t = if span > 0.0 {
-                (x - prev_mean) / span
-            } else {
-                0.0
-            };
-            return (prev_pos + t * (pos - prev_pos)) / total;
+            return (prev_pos + cdf_frac(x, prev_mean, c.mean, 0.0) * (pos - prev_pos)) / total;
         }
         prev_pos = pos;
         prev_mean = c.mean;
         cum += c.weight;
     }
-    let span = max - prev_mean;
-    let t = if span > 0.0 {
-        (x - prev_mean) / span
-    } else {
-        1.0
-    };
-    (prev_pos + t * (total - prev_pos)) / total
+    (prev_pos + cdf_frac(x, prev_mean, max, 1.0) * (total - prev_pos)) / total
 }
 
-/// `k+1` quantile-spaced (approximately equal-frequency) bin edges spanning
-/// `[min, max]`, for variable-width histogramming.
+/// Up to `k + 1` quantile-spaced (approximately equal-frequency) bin edges
+/// spanning `[min, max]`, strictly increasing, for variable-width histogramming.
 ///
-/// **Convention:** `edges[i] = digest.quantile(i/k)` for `i ∈ 0..=k`, so
-/// `edges[0]` is the exact `min` and `edges[k]` the exact `max`. Feed the result
-/// to `histogram(xs, Bins::Edges(edges))` — there is **no**
-/// `Histogram::from_edges` constructor; the variable-width binning lives in
-/// `histogram`'s `Bins::Edges` path. Edges are approximate (rank-spaced),
-/// so equal frequency holds only within the digest's rank-error bound.
+/// **Convention:** the edges are `digest.quantile(i/k)` for `i ∈ 0..=k`, each
+/// value once, so tied data can give fewer than `k + 1`. The first is the exact
+/// `min` and the last the exact `max`; constant data gives one edge, which is
+/// not enough for a histogram. Feed the result to
+/// [`histogram`](crate::density::histogram) as `Bins::Edges(edges)`. Edges are
+/// approximate (rank-spaced), so equal frequency holds only within the digest's
+/// rank error ([`TDigest`]).
 ///
 /// # Errors
 /// `DomainError("quantile_edges requires k >= 1")` if `k == 0`;
+/// `DomainError("quantile_edges: too many edges")` if `k >` [`MAX_BINS`](super::MAX_BINS) (1e7);
 /// `DomainError("quantile_edges on empty digest")` if the digest has no data.
+/// A digest that has seen NaN gives `k + 1` NaN edges.
 ///
 /// ```
 /// use commonstats::accum::{TDigest, quantile_edges};
@@ -246,7 +277,10 @@ pub fn quantile_edges(digest: &TDigest, k: usize) -> Result<Vec<f64>, StatError>
     if k < 1 {
         return Err(StatError::DomainError("quantile_edges requires k >= 1"));
     }
-    if digest.count() == 0 {
+    if k > super::histogram::MAX_BINS {
+        return Err(StatError::DomainError("quantile_edges: too many edges"));
+    }
+    if digest.count() == 0 && digest.nan == 0 {
         return Err(StatError::DomainError("quantile_edges on empty digest"));
     }
     // One flush and sort for all k + 1 queries.
@@ -258,7 +292,14 @@ pub fn quantile_edges(digest: &TDigest, k: usize) -> Result<Vec<f64>, StatError>
         let q = i as f64 / k as f64;
         edges.push(r.quantile(q)?);
     }
+    edges.dedup();
     Ok(edges)
+}
+
+impl Default for TDigest {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl TDigest {
@@ -282,8 +323,8 @@ impl TDigest {
         Ok(TDigest {
             centroids: Vec::new(),
             ingest_buf: Vec::new(),
-            total_weight: 0.0,
             n: 0,
+            nan: 0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             delta,
@@ -291,13 +332,12 @@ impl TDigest {
         })
     }
 
-    /// Default compression δ = 100 (rank error ≤ 0.75%).
+    /// Default compression δ = 100 (rank errors: see [`TDigest`]).
     pub fn default_delta() -> f64 {
         100.0
     }
 
     /// Empty identity digest at the default δ. `n = 0`, `min = +∞`, `max = −∞`.
-    /// This is the body reused by [`Accumulator::empty`].
     pub fn empty() -> Self {
         // default_delta() is always ≥ 1, so new cannot fail.
         TDigest::new(TDigest::default_delta()).expect("default_delta() >= 1")
@@ -308,25 +348,30 @@ impl TDigest {
         self.n
     }
 
-    /// Exact minimum observed (`+∞` when empty).
+    /// Number of NaN observations seen.
+    pub fn nan_count(&self) -> u64 {
+        self.nan
+    }
+
+    /// Exact minimum observed (`+∞` when empty, NaN once a NaN is seen).
     pub fn min(&self) -> f64 {
-        self.min
+        if self.nan > 0 { f64::NAN } else { self.min }
     }
 
-    /// Exact maximum observed (`−∞` when empty).
+    /// Exact maximum observed (`−∞` when empty, NaN once a NaN is seen).
     pub fn max(&self) -> f64 {
-        self.max
+        if self.nan > 0 { f64::NAN } else { self.max }
     }
 
-    /// Add one observation. NaN is silently omitted (no error, no count). The
-    /// ingest buffer flushes and compresses when it reaches `buf_cap`. This is
-    /// the body reused by [`Accumulator::update`].
+    /// Add one observation. NaN is counted apart ([`TDigest::nan_count`]) and
+    /// kept out of the sketch. The ingest buffer flushes and compresses when it
+    /// reaches `buf_cap`.
     pub fn update(&mut self, x: f64) {
         if x.is_nan() {
+            self.nan += 1;
             return;
         }
         self.ingest_buf.push(x);
-        self.total_weight += 1.0;
         self.n += 1;
         if x < self.min {
             self.min = x;
@@ -341,7 +386,7 @@ impl TDigest {
 
     /// Drain `ingest_buf` into `centroids`: sort the buffer, turn each value into
     /// a unit-weight centroid, sorted-merge into the existing list, then compress.
-    /// `total_weight` already includes the buffered values (added in `update`).
+    /// `n` already counts the buffered values (added in `update`).
     fn flush(&mut self) {
         if self.ingest_buf.is_empty() {
             return;
@@ -357,7 +402,7 @@ impl TDigest {
             })
             .collect();
         let mut all = merge_sorted_centroids(&self.centroids, &fresh);
-        compress(&mut all, self.total_weight, self.delta);
+        compress(&mut all, self.n as f64, self.delta);
         self.centroids = all;
         self.ingest_buf.clear();
     }
@@ -367,76 +412,66 @@ impl TDigest {
     /// **Convention:** `q ∈ [0,1]`; `quantile(0)` returns the exact `min`,
     /// `quantile(1)` the exact `max`. Interior values use Dunning's linear
     /// interpolation on centroid midpoints (`pos[i] = Σ_{j<i} w[j] + w[i]/2`,
-    /// interpolated at rank `r = q·total`). Approximate within the rank-error bound.
+    /// interpolated at rank `r = q·total`). Its rank errors are listed at [`TDigest`].
+    /// NaN once a NaN observation is seen.
+    ///
+    /// Each call copies the digest; for many queries call
+    /// [`finalize`](Accumulator::finalize) once and query its [`TDigestResult`].
     ///
     /// # Errors
     /// `ProbabilityOutOfRange(q)` if `q ∉ [0,1]`; `EmptyInput` if no observations.
     pub fn quantile(&self, q: f64) -> Result<f64, StatError> {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(StatError::ProbabilityOutOfRange(q));
-        }
-        if self.n == 0 {
-            return Err(StatError::EmptyInput);
-        }
-        if q == 0.0 {
-            return Ok(self.min);
-        }
-        if q == 1.0 {
-            return Ok(self.max);
-        }
-        let mut flushed = self.clone();
-        flushed.flush();
-        Ok(quantile_interior(
-            &flushed.centroids,
-            flushed.total_weight,
-            flushed.min,
-            flushed.max,
-            q,
-        ))
+        self.finalize().quantile(q)
     }
 
     /// Estimate the cumulative probability `P(X ≤ x)`.
     ///
     /// **Convention:** 0 below the exact `min`, 1 above the exact `max`; interior
-    /// is the inverse of [`TDigest::quantile`]. Returns NaN for an empty digest.
+    /// is the inverse of [`TDigest::quantile`]. Returns NaN for a NaN `x`, for an
+    /// empty digest and once a NaN observation is seen. Copies the digest on
+    /// each call, as [`TDigest::quantile`] does.
     pub fn cdf(&self, x: f64) -> f64 {
-        let mut flushed = self.clone();
-        flushed.flush();
-        cdf_core(
-            &flushed.centroids,
-            flushed.total_weight,
-            flushed.n,
-            flushed.min,
-            flushed.max,
-            x,
-        )
+        self.finalize().cdf(x)
     }
 }
 
 impl Mergeable for TDigest {
-    /// Associative, order-independent merge using the empty-absorb idiom. Both
-    /// sides flush, their centroids are sorted-merged and recompressed (a pure
-    /// fn of the merged list + total), and exact `min`/`max`/`n` combine.
-    fn merge(&mut self, other: &Self) {
-        if self.n == 0 {
-            *self = other.clone();
-            return;
-        }
+    /// Merge two digests; an empty one is absorbed. The result depends on the
+    /// order of the merges, within the rank error listed at [`TDigest`]. Both
+    /// sides flush, their centroids are sorted-merged and recompressed, and the
+    /// exact `min`/`max`/`n` and the NaN counts combine.
+    ///
+    /// # Errors
+    /// [`StatError::DomainError`] if both are non-empty and were built with
+    /// different compression `delta`.
+    fn merge(&mut self, other: &Self) -> Result<(), StatError> {
         if other.n == 0 {
-            return;
+            self.nan += other.nan;
+            return Ok(());
         }
-        debug_assert_eq!(self.delta, other.delta, "t-digest merge mixes deltas");
+        if self.n == 0 {
+            let nan = self.nan;
+            *self = other.clone();
+            self.nan += nan;
+            return Ok(());
+        }
+        if self.delta != other.delta {
+            return Err(StatError::DomainError(
+                "merge: t-digests with different compression",
+            ));
+        }
         self.flush();
         let mut rhs = other.clone();
         rhs.flush();
-        let total = self.total_weight + rhs.total_weight;
+        let total = (self.n + rhs.n) as f64;
         let mut all = merge_sorted_centroids(&self.centroids, &rhs.centroids);
         compress(&mut all, total, self.delta);
         self.centroids = all;
-        self.total_weight = total;
         self.n += rhs.n;
+        self.nan += rhs.nan;
         self.min = self.min.min(rhs.min);
         self.max = self.max.max(rhs.max);
+        Ok(())
     }
 }
 
@@ -458,8 +493,8 @@ impl Accumulator for TDigest {
         flushed.flush();
         TDigestResult {
             centroids: flushed.centroids,
-            total_weight: flushed.total_weight,
             n: flushed.n,
+            nan: flushed.nan,
             min: flushed.min,
             max: flushed.max,
         }
@@ -473,8 +508,9 @@ impl TDigestResult {
     /// # Errors
     /// `ProbabilityOutOfRange(q)` if `q ∉ [0,1]`; `EmptyInput` if empty.
     pub fn quantile(&self, q: f64) -> Result<f64, StatError> {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(StatError::ProbabilityOutOfRange(q));
+        check_prob(q)?;
+        if self.nan > 0 {
+            return Ok(f64::NAN);
         }
         if self.n == 0 {
             return Err(StatError::EmptyInput);
@@ -487,18 +523,22 @@ impl TDigestResult {
         }
         Ok(quantile_interior(
             &self.centroids,
-            self.total_weight,
+            self.n as f64,
             self.min,
             self.max,
             q,
         ))
     }
 
-    /// Estimate `P(X ≤ x)`. Same convention as [`TDigest::cdf`]; NaN when empty.
+    /// Estimate `P(X ≤ x)`. Same convention as [`TDigest::cdf`]; NaN when empty
+    /// or once a NaN observation is seen.
     pub fn cdf(&self, x: f64) -> f64 {
+        if self.nan > 0 {
+            return f64::NAN;
+        }
         cdf_core(
             &self.centroids,
-            self.total_weight,
+            self.n as f64,
             self.n,
             self.min,
             self.max,
@@ -511,22 +551,25 @@ impl TDigestResult {
         self.n
     }
 
-    /// Exact minimum (`+∞` when empty).
-    pub fn min(&self) -> f64 {
-        self.min
+    /// Number of NaN observations seen.
+    pub fn nan_count(&self) -> u64 {
+        self.nan
     }
 
-    /// Exact maximum (`−∞` when empty).
+    /// Exact minimum (`+∞` when empty, NaN once a NaN is seen).
+    pub fn min(&self) -> f64 {
+        if self.nan > 0 { f64::NAN } else { self.min }
+    }
+
+    /// Exact maximum (`−∞` when empty, NaN once a NaN is seen).
     pub fn max(&self) -> f64 {
-        self.max
+        if self.nan > 0 { f64::NAN } else { self.max }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- Task 1: skeleton ----
 
     #[test]
     fn new_rejects_bad_delta() {
@@ -555,8 +598,6 @@ mod tests {
         assert_eq!(TDigest::default_delta(), 100.0);
     }
 
-    // ---- Task 2: k1 ----
-
     #[test]
     fn k1_monotonic_and_bounded() {
         let delta = 100.0;
@@ -575,8 +616,6 @@ mod tests {
         }
     }
 
-    // ---- Task 3: compression ----
-
     #[test]
     fn compress_reduces_centroid_count() {
         // The greedy pass closes a centroid only when absorbing the next one
@@ -593,25 +632,26 @@ mod tests {
             d.centroids.len()
         );
         // total weight is conserved exactly.
-        assert_eq!(d.total_weight, 10_000.0);
-        // Merge path: every merge recompresses, so chunked ingestion obeys the same bound.
+        assert_eq!(d.centroids.iter().map(|c| c.weight).sum::<f64>(), 10_000.0);
+        // Merge path: every merge recompresses, so chunked ingestion obeys the same limit.
         let mut merged = TDigest::new(10.0).unwrap();
         for c in 0..10 {
             let mut part = TDigest::new(10.0).unwrap();
             for i in 0..1000 {
                 part.update((c * 1000 + i) as f64);
             }
-            merged.merge(&part);
+            merged.merge(&part).unwrap();
         }
         assert!(
             merged.centroids.len() <= 11,
             "merge left {} centroids at δ = 10",
             merged.centroids.len()
         );
-        assert_eq!(merged.total_weight, 10_000.0);
+        assert_eq!(
+            merged.centroids.iter().map(|c| c.weight).sum::<f64>(),
+            10_000.0
+        );
     }
-
-    // ---- Task 4: query ----
 
     #[test]
     fn quantile_rejects_bad_q() {
@@ -638,7 +678,7 @@ mod tests {
     fn finalize_snapshot_matches_digest_queries() {
         let mut d = TDigest::new(100.0).unwrap();
         for i in 0..1000 {
-            d.update(math::sin(i as f64 * 0.317).abs());
+            d.update(libm::sin(i as f64 * 0.317).abs());
         }
         let snap = d.finalize();
         assert_eq!(snap.count(), d.count());
@@ -651,12 +691,10 @@ mod tests {
         }
     }
 
-    // ---- Task 5: merge ----
-
     // Deterministic, rng-free data generator (sin-based).
     fn sample(n: usize) -> Vec<f64> {
         (0..n)
-            .map(|i| math::sin((i as f64 + 1.0) * 0.6180339887).abs() * 100.0)
+            .map(|i| libm::sin((i as f64 + 1.0) * 0.6180339887).abs() * 100.0)
             .collect()
     }
 
@@ -668,7 +706,15 @@ mod tests {
         d
     }
 
-    // ---- Task 6: quantile_edges ----
+    #[test]
+    fn quantile_edges_limit() {
+        let mut d = TDigest::empty();
+        for i in 0..10 {
+            d.update(i as f64);
+        }
+        assert!(quantile_edges(&d, usize::MAX).is_err());
+        assert!(quantile_edges(&d, super::super::MAX_BINS + 1).is_err());
+    }
 
     #[test]
     fn quantile_edges_rejects_k0_and_empty() {

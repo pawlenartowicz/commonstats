@@ -5,46 +5,62 @@
 [![CI](https://github.com/pawlenartowicz/commonstats/actions/workflows/ci.yml/badge.svg)](https://github.com/pawlenartowicz/commonstats/actions/workflows/ci.yml)
 [![License](https://img.shields.io/crates/l/commonstats.svg)](#license)
 
-**Everyday statistics in pure Rust — descriptives, classical tests, distributions, density, transforms and resampling, made for reliability, predictability and speed. Also builds for WebAssembly.**
+**Everyday statistics, accurate over the whole f64 range: descriptives, classical tests, distributions, density, transforms and resampling.**
+
+Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. Avoids usull 'extreme' values inaccuracies. Speed usually match or beats other packages. Build for WASM.
 
 ## What's in it
 
-- **Descriptives** — mean, variance, median, skewness, kurtosis, covariance, correlation.
-- **Hypothesis tests** — t-tests (one-sample, two-sample, Welch, paired), one-way ANOVA, F-test, χ² tests, correlation test, exact binomial test, linear regression (OLS: coefficient t-tests and the partial F of a set of columns), each one- or two-sided, with effect sizes and confidence intervals, and Benjamini–Hochberg adjusted p-values. Fit the data once, then ask the fit for a test, a confidence interval or an effect size.
-- **Linear algebra** — Householder QR least squares, Cholesky and its solves, the Gram matrix, the top-k eigenpairs of a symmetric tridiagonal matrix, in pure Rust.
-- **Distributions** (feature `dist`) — continuous and discrete distributions with CDF, quantile, density and sampling.
-- **Density** — kernel density estimation and histograms.
-- **Transforms** — ranks, normal scores, Box–Cox, Yeo–Johnson, quantile normalisation.
-- **Resampling** — permutation p-values for the tests (`Method::Permutation`), FWE and min-p p-values and the z of a statistic against its stored permutation null, and permutation and bootstrap draws from a seeded, reproducible random number generator.
+### **Descriptives**
+
+mean, variance, median, skewness, kurtosis, covariance, correlation (Pearson, Spearman, Kendall).
+
+### **Hypothesis tests** 
+
+t-tests (one-sample, two-sample, Welch, paired), F-test of two variances, one-way ANOVA, rank tests (Mann–Whitney, Brunner–Munzel), Kolmogorov–Smirnov (one- and two-sample), D'Agostino's skewness test, χ² tests (independence, goodness of fit), Fisher's exact test, exact binomial test, correlation tests (Pearson, Spearman, Kendall), linear regression (OLS: coefficient t-tests and the partial F of a set of columns) and logistic regression (score test of an added column). Tests are one- or two-sided and come with effect sizes and confidence intervals, where these apply. Benjamini–Hochberg adjusted p-values are also included. Fit the data once, then ask the fit for a test, a confidence interval or an effect size.
+
+### **Linear algebra** 
+
+least squares with rank detection, residuals and the coefficient covariance; Cholesky factorisation and solves for symmetric positive-definite matrices; Gram matrices; the largest eigenvalues and eigenvectors of a symmetric tridiagonal matrix.
+
+### **Distributions** 
+
+(feature `dist`) continuous and discrete distributions with CDF, quantile, density and sampling, from the built-in seeded generator or any other (`rng::RandomSource`, `rng::from_fn`).
+
+### **Density**
+
+kernel density estimation and histograms.
+
+### **Transforms** 
+
+ranks, normal scores, Box–Cox, Yeo–Johnson, quantile normalisation.
+
+### **Resampling**
+
+permutation p-values for the tests (`Method::Permutation`), FWE and min-p p-values and the z of a statistic against its stored permutation null, and permutation and bootstrap draws from a seeded, reproducible random number generator.
 
 Plain `&[f64]` slices go in and results come out. There are no system libraries to install. Every function states its convention and is checked against SciPy, R or mpmath.
+
+## Goals
+
+- **Safe.** No panic or wrong number for valid input, and no hang or runaway cost on hard inputs. NaN appears only where it is the correct answer, such as 0/0 or NaN in the data. Invalid input returns an error, or NaN from functions that return a plain `f64`. Where full accuracy isn't reached, the docs say where and by how much.
+- **Fast and Predictable.** Every function documents its domain, and the module docs give the measured accuracy of the special functions and distributions. Hard input does not blow up the computational cost, and no function is slower than its accuracy goal requires. The feature `bit-parity` makes results the same on every target (x86_64, aarch64, WASM).
 
 ## Install
 
 ```toml
 [dependencies]
-commonstats = "0.4"   # optional features: "dist", "bit-parity"
+commonstats = "0.5"   # optional features: "dist", "bit-parity"
 ```
 
 Minimum supported Rust version: **1.85**.
 
-## Accuracy
-
-Usually commonstats is accurate to 15–16 significant digits, never worse than 12 digits, against exact values from mpmath on about 150,000 test points.
-
-Usually more accurate than SciPy, R or statrs, and better documented: the worst measured error of every distribution and special function is published in its docs.
-
-## Same bits on every platform
-
-With the feature `bit-parity`, every result has the same bits on every target: x86_64, aarch64 and WebAssembly. Develop and test on your machine, and the browser or another OS gives exactly the same numbers. All float math then goes through [`libm`](https://crates.io/crates/libm), pure Rust.
 
 ```toml
-commonstats = { version = "0.4", features = ["bit-parity"] }
+commonstats = { version = "0.5", features = ["bit-parity"] }
 ```
 
-This holds for the same commonstats and `libm` versions, so pin both in `Cargo.lock`.
-
-By default (feature `std`), float math goes through the host's math library, which is faster (`exp` about 2x, `pow` about 4x on x86_64 Linux) but may differ between hosts by about an ulp. `bit-parity` wins over `std`: if any crate in your build turns it on, the whole build gets it, so a dependency cannot switch it off. Libraries that depend on commonstats should leave both choices to the final application. For targets without `std`, use `default-features = false`; float math then goes through `libm` too.
+By default (std), float math uses the host's math library: faster (exp about 2x, pow about 4x on x86_64 Linux), but results may differ between hosts by about an ulp. bit-parity uses libm everywhere for the same bits on every host. It takes priority over std for the whole build, so libraries should leave the choice to the final application. Without std, use default-features = false. Float math then uses libm.
 
 ## Example
 
@@ -75,7 +91,7 @@ println!("permutation p = {}", r.p_value);
 ## Documentation
 
 - [docs.rs/commonstats](https://docs.rs/commonstats) — every function, with its convention and the reference it is checked against
-- [Crate guide](Documentation/rust/README.md) — API overview, feature flags, accuracy, how the reference values are made
+- [Crate guide](Documentation/rust/README.md) — API overview, feature flags, accuracy and how it is checked
 - [Python](Documentation/python/README.md) — not bound yet
 
 ## Citing

@@ -3,8 +3,10 @@
 //! values; Cholesky against `numpy.linalg.cholesky` and
 //! `scipy.linalg.cho_solve`; the Gram matrix against numpy `D @ D.T`. faer
 //! (dev-dependency) is a second oracle on the same inputs.
-use commonstats::StatError;
+mod common;
+use common::load;
 use commonstats::linalg::{cholesky, gram, qr, solve_lower, solve_lower_t, tridiag_top_k};
+use commonstats::{Ols, StatError};
 use serde::Deserialize;
 
 const EPS: f64 = f64::EPSILON;
@@ -65,11 +67,6 @@ struct Nist {
     r_se: Vec<Option<f64>>,
 }
 
-fn load<T: serde::de::DeserializeOwned>(name: &str) -> T {
-    let p = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
-}
-
 fn norm(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
@@ -86,6 +83,63 @@ fn spd(n: usize) -> Vec<f64> {
         }
     }
     a
+}
+
+#[derive(Deserialize)]
+struct Scales {
+    label: String,
+    n: usize,
+    p: usize,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    coef: Vec<f64>,
+    resid: Vec<f64>,
+    se: Vec<f64>,
+}
+
+/// Columns from the smallest subnormals to 1e306, alone and mixed, against
+/// exact rational least squares. The tolerance adds to 1e-14 what rounding a
+/// subnormal `y` to its grid of 2^-1074 costs.
+#[test]
+fn least_squares_at_every_scale() {
+    for c in load::<Vec<Scales>>("linalg_scales") {
+        let f = qr(&c.x, c.n, c.p).unwrap();
+        let ymax = c.y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let tol = 1e-14 + 4.0 * 5e-324 / ymax;
+        for (got, want) in f.solve_ls(&c.y).unwrap().iter().zip(&c.coef) {
+            assert!(
+                (got / want - 1.0).abs() <= tol,
+                "{}: {got:e} vs {want:e}",
+                c.label
+            );
+        }
+        let mut r = c.y.clone();
+        f.project_out(&mut r).unwrap();
+        for (got, want) in r.iter().zip(&c.resid) {
+            assert!(
+                ((got - want) / ymax).abs() <= tol,
+                "{}: {got:e} vs {want:e}",
+                c.label
+            );
+        }
+        // `Ols` centres the columns on their means, which rounds a subnormal
+        // column once more.
+        if c.n > c.p + 1 {
+            let o = Ols::fit(&c.x, c.n, c.p, &c.y).unwrap();
+            for (got, want) in o
+                .coef()
+                .iter()
+                .chain(o.se())
+                .zip(c.coef.iter().chain(&c.se))
+            {
+                let label = &c.label;
+                assert!(
+                    (got / want - 1.0).abs() <= 1e-13,
+                    "Ols {label}: {got:e} vs {want:e}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -187,10 +241,13 @@ fn lre(got: f64, want: f64) -> f64 {
 
 /// Coefficients and SEs reach the certified values to within 1.5 digits
 /// of R's `lm` on the same design, set by set (the weakest coefficient and
-/// the weakest SE of each set). Measured 2026-12-05, ours vs R, coefficients:
-/// Norris 12.5/12.3, Pontius 13.1/12.0, NoInt1 14.7/14.7, NoInt2 15/15,
-/// Longley 13.0/12.9, Wampler1 8.9/9.3, Wampler2 12.5/13.8, Wampler3 9.4/9.5,
-/// Wampler4 7.9/8.1, Wampler5 5.8/6.1. Filip is rank deficient at R's
+/// the weakest SE of each set). Measured 2026-12-21, ours vs R, coefficients:
+/// Norris 13.3/12.3, Pontius 12.8/12.0, NoInt1 14.7/15.0, NoInt2 15/15,
+/// Longley 13.3/12.9, Wampler1 9.7/9.3, Wampler2 12.7/13.8, Wampler3 9.3/9.5,
+/// Wampler4 8.0/8.1, Wampler5 6.0/6.1; SEs: Norris 13.7/13.7, Pontius
+/// 13.7/12.3, NoInt1 14.4/14.2, NoInt2 15/15, Longley 14.0/14.2, Wampler1
+/// 9.6/10.0, Wampler2 14.7/14.9, Wampler3 13.4/13.6, Wampler4 13.6/13.7,
+/// Wampler5 13.6/13.7. Filip is rank deficient at R's
 /// `tol = 1e-7`: R reports its `x^10` coefficient as `NA`.
 #[test]
 fn nist_strd_certified_values() {
@@ -388,4 +445,41 @@ fn tridiag_against_scipy() {
     // `tridiag_top_k` states the bounds measured on a wider set.
     assert!(worst_res <= 1.0 && worst_orth <= 2.0);
     assert_eq!(f.tridiag.len(), 16);
+}
+
+#[test]
+fn sizes_checked_before_allocation() {
+    use commonstats::htest::Ols;
+    let x = [1.0, 2.0, 3.0, 5.0];
+    for (n, p) in [
+        (2147483648usize, 1usize),
+        (1 << 20, 1 << 20),
+        (usize::MAX, 2),
+        (usize::MAX, usize::MAX),
+    ] {
+        assert!(qr(&x, n, p).is_err());
+        assert!(Ols::fit(&x, n, p, &[1.0, 2.0]).is_err());
+    }
+    for n in [usize::MAX / 2, usize::MAX] {
+        assert!(cholesky(&mut [4.0, 2.0, 2.0, 3.0], n).is_err());
+        assert!(solve_lower(&[2.0, 0.0, 1.0, 1.0], n, &mut [1.0, 1.0]).is_err());
+        assert!(solve_lower_t(&[2.0, 0.0, 1.0, 1.0], n, &mut [1.0, 1.0]).is_err());
+    }
+    assert!(gram(&[], usize::MAX).is_err());
+    assert!(gram(&[], 10_001).is_err());
+    assert_eq!(gram(&[], 3).unwrap(), vec![0.0; 9]);
+}
+
+#[test]
+fn solve_lower_rejects_a_zero_diagonal() {
+    let l = [1.0, 2.0, 0.0, 0.0];
+    let mut x = [1.0, 1.0];
+    assert!(matches!(
+        solve_lower(&l, 2, &mut x),
+        Err(StatError::DomainError(_))
+    ));
+    assert!(matches!(
+        solve_lower_t(&l, 2, &mut x),
+        Err(StatError::DomainError(_))
+    ));
 }

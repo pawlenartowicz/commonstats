@@ -1,23 +1,19 @@
-//! Bolstad (2003) quantile normalization for expression matrices.
-//!
-//! This is the genomics/microarray algorithm — **NOT** sklearn's
-//! `QuantileTransformer`. sklearn maps each column to a reference distribution
-//! (e.g., uniform or normal) using per-column sorted order; this function
-//! instead averages the per-column sorted values across columns to build a
-//! reference row, then maps each value in each column to the reference at its
-//! average rank. The two algorithms produce different outputs even on the same
-//! matrix — cite Bolstad 2003, not sklearn, when using this function.
+//! Bolstad et al. (2003) quantile normalization: average the per-column sorted
+//! values into a reference row, then map each value to the reference at its
+//! average rank. This is not the quantile transform that maps each column to a
+//! fixed uniform or normal distribution.
 
+use crate::accum::lerp;
 use crate::error::StatError;
 use crate::math;
-use crate::transform::rank::{Ties, rank};
 use alloc::{vec, vec::Vec};
 
 /// How [`quantile_normalize`] treats ±∞. NaN is missing under both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Infinities {
     /// ±∞ is missing, like NaN: it takes no rank, adds nothing to the target,
-    /// and is returned unchanged. The default convention.
+    /// and is returned unchanged.
     AsMissing,
     /// ±∞ is an observation beyond every finite value: in each column −∞ takes
     /// the lowest ranks and +∞ the highest (equal infinities share their
@@ -43,14 +39,11 @@ pub enum Infinities {
 ///    between adjacent target entries. Without missing values this is the
 ///    target at the average rank.
 ///
-/// **Missing values, a deviation from crate default:** under `AsMissing`, NaN
-/// and ±∞ are missing and propagate element-wise; the output matrix has the
-/// same shape as the input, with each missing value left in place unchanged.
-/// They take no rank and add nothing to the target. A ±∞ is missing rather than
-/// ranked here: ranked in and averaged, it would make its target entry infinite
-/// and carry that infinity into the finite values of every other column at the
-/// same rank (`AsExtremes` ranks it without averaging it in). This is the
-/// documented exception to the crate's NaN-omit policy.
+/// **Missing values** are returned unchanged in place, take no rank and add
+/// nothing to the target. Under `AsMissing` this includes ±∞, this function's
+/// exception to the crate's rule that ±∞ is an ordinary value: ranked and
+/// averaged in, an infinity would make its target entry infinite and reach the
+/// finite values of every other column at that rank.
 ///
 /// **Convention (`Infinities::AsExtremes`):** the steps above with NaN as the
 /// only missing value, so ±∞ is an observation beyond every finite value: in
@@ -79,9 +72,8 @@ pub enum Infinities {
 /// (`tests/fixtures/quantile_normalize.json`); with missing values, Bioconductor
 /// `preprocessCore::normalize.quantiles` (NA for NaN), including its tie
 /// handling (`tests/fixtures/quantile_normalize_missing.json`, mpmath truth),
-/// except two cases where preprocessCore's result is an artifact: a column with
-/// one value (it takes the target maximum there) and an all-missing column (its
-/// target averages in a stale buffer; here the column is left out).
+/// except for a column with one value, mapped here to the middle of the target,
+/// and an all-missing column, left out of the target here.
 /// `AsExtremes` has no external implementation to match; it is checked against
 /// hand-derived cases, such as A = [2, −∞, 3], B = [0, 5, 7]: sorted A =
 /// [−∞, 2, 3] adds nothing at position 0, so the target is
@@ -124,74 +116,95 @@ pub fn quantile_normalize(
     }
     let n = matrix[0].len();
     for col in matrix.iter().skip(1) {
-        if col.len() != n {
-            return Err(StatError::MismatchedLengths { a: n, b: col.len() });
-        }
+        crate::linalg::check_len(n, 1, col.len())?;
     }
     let is_missing = |x: f64| match infinities {
         Infinities::AsMissing => !x.is_finite(),
         Infinities::AsExtremes => x.is_nan(),
     };
 
-    // Per column, its non-missing values in row order with their row indices.
+    // Per column, its non-missing values sorted, with their row indices.
     let observed: Vec<(Vec<usize>, Vec<f64>)> = matrix
         .iter()
         .map(|col| {
-            col.iter()
+            let mut cells: Vec<(usize, f64)> = col
+                .iter()
+                .copied()
                 .enumerate()
-                .filter(|&(_, &x)| !is_missing(x))
-                .map(|(i, &x)| (i, x))
-                .unzip()
+                .filter(|&(_, x)| !is_missing(x))
+                .collect();
+            cells.sort_by(|a, b| a.1.partial_cmp(&b.1).expect("NaN is missing"));
+            cells.into_iter().unzip()
         })
         .collect();
+    let sorted_cols = || {
+        let cols = observed.iter().map(|(_, sorted)| sorted);
+        cols.filter(|sorted| !sorted.is_empty())
+    };
+    // The value a column's sorted values, stretched onto n points, put at grid
+    // position `i`.
+    let at = |sorted: &[f64], i: usize| {
+        let m = sorted.len();
+        if m == n {
+            sorted[i]
+        } else {
+            interpolate(sorted, (m - 1) as f64 * i as f64 / (n - 1) as f64)
+        }
+    };
 
     // Per grid position, the sum and count of the finite values the columns'
-    // sorted values, stretched onto n points, put there. Without infinities
-    // every column with a value adds at every position, so a complete matrix
-    // gets the plain mean of the k-th smallest values.
+    // sorted values put there. Without infinities every column with a value
+    // adds at every position, so a complete matrix gets the plain mean of the
+    // k-th smallest values.
     let mut sum = vec![0.0; n];
     let mut count = vec![0usize; n];
-    for (_, vals) in &observed {
-        if vals.is_empty() {
-            continue;
-        }
-        let mut sorted = vals.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let m = sorted.len();
+    for sorted in sorted_cols() {
         for i in 0..n {
-            let v = if m == n {
-                sorted[i]
-            } else {
-                interpolate(&sorted, (m - 1) as f64 * i as f64 / (n - 1) as f64)
-            };
+            let v = at(sorted, i);
             if v.is_finite() {
                 sum[i] += v;
                 count[i] += 1;
             }
         }
     }
-    let target = monotone_target(&sum, &count);
+    // A sum that overflowed is redone at that position alone, with its values
+    // scaled by 2^-shift (so the sum is at most MAX/2); `shift[i]` says so.
+    let mut shift = vec![0i32; n];
+    let overflowed: Vec<usize> = (0..n).filter(|&i| sum[i].is_infinite()).collect();
+    for i in overflowed {
+        let k = usize::BITS - (count[i] - 1).leading_zeros() + 1;
+        shift[i] = k as i32;
+        sum[i] = sorted_cols()
+            .map(|sorted| at(sorted, i))
+            .filter(|v| v.is_finite())
+            .map(|v| libm::scalbn(v, -shift[i]))
+            .sum();
+    }
+    let target = monotone_target(&sum, &count, &shift);
 
     let mut output: Vec<Vec<f64>> = matrix.iter().map(|col| col.to_vec()).collect();
-    for ((rows, vals), out) in observed.iter().zip(output.iter_mut()) {
-        if vals.is_empty() {
-            continue; // all missing: left as is
-        }
-        let m = vals.len();
-        let ranks =
-            rank(vals, Ties::Average).expect("rank cannot fail on a non-empty NaN-free slice");
-        for ((&row, &r), &x) in rows.iter().zip(ranks.iter()).zip(vals.iter()) {
-            if !x.is_finite() {
+    for ((rows, sorted), out) in observed.iter().zip(output.iter_mut()) {
+        let m = sorted.len();
+        let mut end = 0;
+        for tied in sorted.chunk_by(|a, b| a == b) {
+            let start = end;
+            end += tied.len();
+            if !tied[0].is_finite() {
                 continue; // an infinity under `AsExtremes`: left as is
             }
+            // The mean 0-based rank of the tied values.
+            let r = (start + end - 1) as f64 / 2.0;
             let pos = if m == n {
-                r - 1.0
+                r
             } else if m == 1 {
                 (n - 1) as f64 / 2.0
             } else {
-                (n - 1) as f64 * (r - 1.0) / (m - 1) as f64
+                (n - 1) as f64 * r / (m - 1) as f64
             };
-            out[row] = interpolate(&target, pos);
+            let v = interpolate(&target, pos);
+            for &row in &rows[start..end] {
+                out[row] = v;
+            }
         }
     }
 
@@ -205,25 +218,35 @@ pub fn quantile_normalize(
 /// nearest one's value past either end; NaN everywhere if none has any).
 /// Means that already rise are kept as computed, bit for bit: without
 /// infinities they always do, since every column adds at every position.
-fn monotone_target(sum: &[f64], count: &[usize]) -> Vec<f64> {
+/// A position's true sum is `sum[i]·2^shift[i]`; a pooled block keeps its sum
+/// in the same scaled form, so no sum of finite values overflows.
+fn monotone_target(sum: &[f64], count: &[usize], shift: &[i32]) -> Vec<f64> {
     let n = sum.len();
     // Pool-adjacent-violators over the positions with contributions: blocks of
-    // (sum, count, first position).
-    let mut blocks: Vec<(f64, usize, usize)> = Vec::new();
+    // (scaled sum, count, first position, shift).
+    let mut blocks: Vec<(f64, usize, usize, i32)> = Vec::new();
     for i in (0..n).filter(|&i| count[i] > 0) {
-        blocks.push((sum[i], count[i], i));
-        while let [.., (s1, c1, first), (s2, c2, _)] = blocks[..] {
-            if s1 / c1 as f64 <= s2 / c2 as f64 {
+        blocks.push((sum[i], count[i], i, shift[i]));
+        while let [.., (s1, c1, first, e1), (s2, c2, _, e2)] = blocks[..] {
+            let e = e1.max(e2);
+            let mean = |s: f64, c: usize, f: i32| libm::scalbn(s / c as f64, f - e);
+            if mean(s1, c1, e1) <= mean(s2, c2, e2) {
                 break;
             }
             blocks.pop();
-            *blocks.last_mut().unwrap() = (s1 + s2, c1 + c2, first);
+            let mut e = e;
+            let mut pooled = libm::scalbn(s1, e1 - e) + libm::scalbn(s2, e2 - e);
+            if pooled.is_infinite() {
+                e += 1;
+                pooled = libm::scalbn(s1, e1 - e) + libm::scalbn(s2, e2 - e);
+            }
+            *blocks.last_mut().unwrap() = (pooled, c1 + c2, first, e);
         }
     }
     let mut target = vec![f64::NAN; n];
-    for (b, &(s, c, first)) in blocks.iter().enumerate() {
+    for (b, &(s, c, first, e)) in blocks.iter().enumerate() {
         let end = blocks.get(b + 1).map_or(n, |next| next.2);
-        let v = s / c as f64;
+        let v = libm::scalbn(s / c as f64, e);
         for (t, _) in target[first..end]
             .iter_mut()
             .zip(&count[first..end])
@@ -244,7 +267,7 @@ fn monotone_target(sum: &[f64], count: &[usize]) -> Vec<f64> {
                 None => target[i],
                 Some(p) => {
                     let w = (k - p) as f64 / (i - p) as f64;
-                    target[p] + (target[i] - target[p]) * w
+                    lerp(target[p], target[i], w)
                 }
             };
         }
@@ -262,10 +285,11 @@ fn monotone_target(sum: &[f64], count: &[usize]) -> Vec<f64> {
 /// between adjacent entries; an entry itself where `pos` is whole. `s` is
 /// nondecreasing, and so is the result in `pos`: `lo + (hi − lo)·frac` is
 /// monotone in `frac` under rounding and capped at `hi`, where
-/// `lo·(1 − frac) + hi·frac` is not and can step back by an ulp over a nearly
-/// flat stretch. The half position (the only fractional one a complete matrix
-/// produces, from tied ranks) keeps the symmetric midpoint `lo·½ + hi·½`,
-/// which lies between the two.
+/// `lo·(1 − frac) + hi·frac` can step back by an ulp over a nearly flat
+/// stretch. [`lerp`] takes the second form only where `hi − lo` overflows, so
+/// `lo` and `hi` have opposite signs and both of its terms are monotone. The
+/// half position (the only fractional one a complete matrix produces, from tied
+/// ranks) keeps the symmetric midpoint `lo·½ + hi·½`, which lies between the two.
 fn interpolate(s: &[f64], pos: f64) -> f64 {
     let lo = math::floor(pos);
     let frac = pos - lo;
@@ -276,9 +300,9 @@ fn interpolate(s: &[f64], pos: f64) -> f64 {
         s[lo] * 0.5 + s[lo + 1] * 0.5
     } else {
         let (a, b) = (s[lo], s[lo + 1]);
-        // The comparison form, unlike `min`, keeps a NaN (an infinite
-        // target pair under AsExtremes) as NaN.
-        let v = a + (b - a) * frac;
+        let v = lerp(a, b, frac);
+        // The comparison form, unlike `min`, keeps NaN (a target without any
+        // finite contribution, or −∞ next to +∞) as NaN.
         if v > b { b } else { v }
     }
 }

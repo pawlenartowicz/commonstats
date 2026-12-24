@@ -1,50 +1,16 @@
-//! Class-A special-function oracle grids, validated against committed mpmath
-//! truth via the shared harness (accuracy-validation spec). Tolerances are the
-//! spec §3 bulk ladder: value-kind (erf/gamma/incomplete fns) 1e-12, inverse
-//! (quantile-kind) 1e-10. Tail rows assert against a curated band.
+//! Special functions at hand-picked inputs (extreme shapes, limits, known
+//! values), and logsumexp against `logsumexp.json` (mpmath truth). The value
+//! grids are in `tests/accuracy.rs`.
 mod common;
-use common::{Tol, assert_close, check_grid, measure_band};
+use common::{Tol, assert_close, check_grid};
 
 use commonstats::special;
 
-// Bulk ladder (spec §3): pdf/cdf/density-like vs inverse/quantile.
 const VAL: Tol = Tol {
     rel: 1e-12,
     abs: 1e-14,
 };
-const INV: Tol = Tol {
-    rel: 1e-10,
-    abs: 1e-12,
-};
 
-#[test]
-fn erf_grid() {
-    check_grid("erf", VAL, |a| special::erf(a[0]));
-}
-#[test]
-fn erfc_grid() {
-    check_grid("erfc", VAL, |a| special::erfc(a[0]));
-}
-#[test]
-fn ln_gamma_grid() {
-    check_grid("lgamma", VAL, |a| special::ln_gamma(a[0]));
-}
-#[test]
-fn gamma_grid() {
-    check_grid("gamma", VAL, |a| special::gamma(a[0]));
-}
-#[test]
-fn digamma_grid() {
-    check_grid("digamma", VAL, |a| special::digamma(a[0]));
-}
-#[test]
-fn gamma_p_grid() {
-    check_grid("gammp", VAL, |a| special::gamma_p(a[0], a[1]));
-}
-#[test]
-fn gamma_q_grid() {
-    check_grid("gammq", VAL, |a| special::gamma_q(a[0], a[1]));
-}
 #[test]
 fn gamma_incomplete_small_shape_full_precision() {
     // For a → 0, Q(a, x) ≈ a·E₁(x) while P rounds to 1, so Q must be formed
@@ -184,7 +150,10 @@ fn gamma_incomplete_huge_shape_near_mean() {
             7.574_199_211_747_679e-4,
             0.999_242_580_078_825_3,
         ),
-        // Just below the old x = a + 1 switch, where a fixed 200-term series cap made the cdf jump; and the prefactor exp(−x + a·ln x − ln Γ(a)), which lost ~a·ε. mpmath (60 dps) gammainc(a, 0, x) and gammainc(a, x, inf), regularized, at the exact f64 inputs.
+        // Just below x = a + 1, where a series capped at a fixed 200 terms makes
+        // the cdf jump, and where the prefactor exp(−x + a·ln x − ln Γ(a)) formed
+        // in f64 loses ~a·ε. mpmath (60 dps) gammainc(a, 0, x) and
+        // gammainc(a, x, inf), regularized, at the exact f64 inputs.
         (
             8_547.975,
             8_548.974,
@@ -308,8 +277,7 @@ fn beta_reg_small_shape_far_tails() {
     // |ln I|·ε (1e-13 at I ≈ 1e-227), and with one parameter large its
     // `s·ln S` cancelled against the other argument's power. (2.5, 1.5) is
     // FisherF(3, 5).sf(1e40) = I_z(5/2, 3/2), z = 5/(5 + 3e40); the
-    // (2.99, 7.82) and (6.3, 6.99) rows are the worst points of a random
-    // sweep (a, b in [1, 8), far tails) against the previous kernel. Truth:
+    // (2.99, 7.82) and (6.3, 6.99) rows are far tails with a, b in [1, 8). Truth:
     // mpmath (420 dps) continued fraction DLMF 8.17.22 at the exact f64
     // inputs, `y = 1 − x` exact.
     const TOL: Tol = Tol {
@@ -473,52 +441,6 @@ fn ln_beta_reg_tiny_shape_near_one() {
         },
     );
 }
-#[test]
-fn beta_reg_grid() {
-    check_grid("betai", VAL, |a| special::beta_reg(a[0], a[1], a[2]));
-}
-#[test]
-fn ln_beta_grid() {
-    check_grid("lbeta", VAL, |a| special::ln_beta(a[0], a[1]));
-}
-#[test]
-fn erfcinv_grid() {
-    check_grid("erfcinv", INV, |a| special::erfc_inv(a[0]));
-}
-#[test]
-fn erfinv_grid() {
-    check_grid("erfinv", INV, |a| special::erf_inv(a[0]));
-}
-#[test]
-fn invbetareg_grid() {
-    check_grid("invbetareg", INV, |a| {
-        special::inv_beta_reg(a[0], a[1], a[2])
-    });
-}
-
-/// Band calibration (spec §5). Run with `cargo test -- --ignored --nocapture`;
-/// the printed values (lightly padded) are curated by a human into the tail rows'
-/// `band` field. Tests never write fixtures.
-#[test]
-#[ignore]
-fn measure_tail_bands() {
-    let bands = [
-        (
-            "erfcinv",
-            measure_band("erfcinv", |a| special::erfc_inv(a[0])),
-        ),
-        (
-            "invbetareg",
-            measure_band("invbetareg", |a| special::inv_beta_reg(a[0], a[1], a[2])),
-        ),
-    ];
-    for (name, val) in bands {
-        match val {
-            Some(b) => println!("TAIL BAND  {name:>12} → {b:e}"),
-            None => println!("TAIL BAND  {name:>12} → (no tail rows)"),
-        }
-    }
-}
 
 #[test]
 fn logsumexp_grid() {
@@ -546,4 +468,289 @@ fn beta_known_values() {
         "B(2,3) {}",
         special::beta(2.0, 3.0)
     );
+}
+
+/// Shapes where `a + b`, `n·(b − n)`, `b/a` or `p·(p + b/a)` overflow. Values: the
+/// limit forms (Gamma, Poisson and χ² laws) at these shapes, `erf(√0.1)`,
+/// `1 − 5/e⁴`, `9/e⁸`, `Q(5, 5)`.
+#[test]
+fn beta_huge_shapes() {
+    let m = f64::MAX;
+    assert!((special::beta_reg(0.5, 1e307, 1e-308) - 0.345_279_153_981_423).abs() < 1e-12);
+    assert_eq!(special::beta_reg(m, m, 0.5), 0.5);
+    assert_eq!(special::inv_beta_reg(m, m, 0.5), 0.5);
+    #[cfg(feature = "dist")]
+    {
+        use commonstats::dist::{Beta, ContinuousCdf, DiscreteCdf, FisherF, NegBinomial, StudentT};
+        assert!(!Beta::new(1e300, m).unwrap().cdf(0.5).is_nan());
+        let nb = NegBinomial::from_mean_size(4.0, m / 2.0).unwrap().sf(1);
+        assert!((nb - 0.908_421_805_556_329_1).abs() < 1e-12);
+        let nb = NegBinomial::from_mean_size(8.0, m).unwrap().cdf(1);
+        assert!((nb - 0.003_019_163_651_122_607).abs() < 1e-12);
+        let f = FisherF::new(m, 10.0).unwrap().cdf(1.0);
+        assert!((f - 0.440_493_285_065_212_6).abs() < 1e-12);
+        assert!(StudentT::new(4e307).unwrap().cdf(1.0).is_finite());
+        // `b/a` overflows: the Gamma(½) limit, `x = erfinv(p)²/b` (mpmath).
+        let d = Beta::new(0.5, m).unwrap();
+        let q = d.quantile(0.5).unwrap();
+        assert!((q - 1.265_333_927_957_666e-309).abs() < 1e-12 * q);
+        let q = d.isf(0.1).unwrap();
+        assert!((q - 7.525_042_515_953_73e-309).abs() < 1e-12 * q);
+        // Subnormal: within two steps of the subnormal grid.
+        let q = d.quantile(0.1).unwrap();
+        assert!((q - 4.391_954_830_110_8e-311).abs() < 1e-323);
+    }
+    let i = special::beta_reg(0.5, m, 1e-310);
+    assert!((i - 0.150_389_197_751_159_2).abs() < 1e-12 * i);
+}
+
+/// A tail of the incomplete beta at shapes of 6e5 to 5e9, where an f64
+/// `a − (a + b)·x` costs `√a·ε`, and ψ next to a root, where its two parts
+/// cancel 400-fold. Truth: mpmath, 50 digits, on the same f64 inputs.
+#[test]
+fn large_arguments_keep_their_digits() {
+    for (a, b, x, want) in [
+        (6e5, 8e5, 0.4275, 0.005_200_677_990_506_775),
+        (8e7, 8e7, 0.49985, 7.390_113_150_293_381e-5),
+        (5e9, 3e9, 0.62498, 1.099_358_763_816_061_2e-4),
+    ] {
+        let got = special::beta_reg(a, b, x);
+        assert!((got / want - 1.0).abs() < 1e-14, "I_{x}({a}, {b}) = {got}");
+    }
+    let got = special::digamma(-11_644_948_764_490.967);
+    assert!(
+        (got / 0.077_559_781_960_849_84 - 1.0).abs() < 1e-15,
+        "{got}"
+    );
+}
+
+const INF: f64 = f64::INFINITY;
+const NINF: f64 = f64::NEG_INFINITY;
+const NAN: f64 = f64::NAN;
+
+/// Equal, or both NaN.
+fn assert_value(label: &str, got: f64, want: f64) {
+    assert!(
+        got == want || (got.is_nan() && want.is_nan()),
+        "{label} = {got}, want {want}"
+    );
+}
+
+/// Shapes at and past the ends of the domain: the limit at 0 and ∞ (NaN where
+/// it depends on the path), NaN for a negative or NaN shape. P agrees with
+/// `scipy.special.gammainc` at every row with `x ≥ 0`.
+#[test]
+fn incomplete_gamma_shape_limits() {
+    use special::incomplete::{ln_gamma_p, ln_gamma_q};
+    for (a, x, p) in [
+        (0.0, 1.0, 1.0),
+        (0.0, 1e-300, 1.0),
+        (0.0, INF, 1.0),
+        (0.0, 0.0, NAN),
+        (0.0, -1.0, 0.0),
+        (5.0, 0.0, 0.0),
+        (5.0, -1.0, 0.0),
+        (5.0, INF, 1.0),
+        (INF, 5.0, 0.0),
+        (INF, 0.0, 0.0),
+        (INF, INF, NAN),
+        (-1.0, 2.0, NAN),
+        (-0.5, 2.0, NAN),
+        (-1.0, 0.0, NAN),
+        (NINF, 2.0, NAN),
+        (NAN, 2.0, NAN),
+        (NAN, 0.0, NAN),
+        (2.0, NAN, NAN),
+        (0.0, NAN, NAN),
+    ] {
+        assert_value(&format!("P({a}, {x})"), special::gamma_p(a, x), p);
+        assert_value(&format!("Q({a}, {x})"), special::gamma_q(a, x), 1.0 - p);
+        assert_value(&format!("ln P({a}, {x})"), ln_gamma_p(a, x), p.ln());
+        assert_value(&format!("ln Q({a}, {x})"), ln_gamma_q(a, x), (1.0 - p).ln());
+    }
+}
+
+/// As above for the incomplete beta, its log and its inverse. I agrees with
+/// `scipy.special.betainc` at every row.
+#[test]
+fn incomplete_beta_shape_limits() {
+    use special::incomplete::ln_beta_reg;
+    // `(a, b, I inside (0, 1))`; the inverse of a step is the place of the step.
+    for (a, b, i) in [
+        (0.0, 3.0, 1.0),
+        (0.0, INF, 1.0),
+        (2.0, INF, 1.0),
+        (3.0, 0.0, 0.0),
+        (INF, 0.0, 0.0),
+        (INF, 2.0, 0.0),
+        (0.0, 0.0, NAN),
+        (INF, INF, NAN),
+        (-1.0, 3.0, NAN),
+        (2.0, -3.0, NAN),
+        (-0.5, 0.5, NAN),
+        (NAN, 3.0, NAN),
+        (3.0, NAN, NAN),
+        (0.0, -1.0, NAN),
+        (INF, NINF, NAN),
+    ] {
+        let bad = !(a >= 0.0 && b >= 0.0);
+        for (x, want) in [
+            (0.3, i),
+            (0.7, i),
+            (0.0, if bad { NAN } else { 0.0 }),
+            (-0.1, if bad { NAN } else { 0.0 }),
+            (1.0, if bad { NAN } else { 1.0 }),
+            (1.1, if bad { NAN } else { 1.0 }),
+            (NAN, NAN),
+        ] {
+            let label = format!("I_{x}({a}, {b})");
+            assert_value(&label, special::beta_reg(a, b, x), want);
+            assert_value(
+                &format!("ln {label}"),
+                ln_beta_reg(a, b, x, 1.0 - x),
+                want.ln(),
+            );
+        }
+        for (p, want) in [
+            (0.3, 1.0 - i),
+            (0.7, 1.0 - i),
+            (0.0, if bad { NAN } else { 0.0 }),
+            (1.0, if bad { NAN } else { 1.0 }),
+            (NAN, NAN),
+        ] {
+            let label = format!("inverse I({a}, {b}) at {p}");
+            assert_value(&label, special::inv_beta_reg(a, b, p), want);
+        }
+    }
+}
+
+/// B and ln|B| at arguments of 0, ∞ and the negative integers.
+#[test]
+fn beta_limits() {
+    for (a, b, value, ln) in [
+        (0.0, 2.0, INF, INF),
+        (0.0, 0.0, INF, INF),
+        (0.0, 1e300, INF, INF),
+        (0.0, -0.5, INF, INF),
+        (0.0, INF, NAN, NAN),
+        (3.0, INF, 0.0, NINF),
+        (7.0, INF, 0.0, NINF),
+        (8.0, INF, 0.0, NINF),
+        (INF, INF, 0.0, NINF),
+        (-0.5, INF, NINF, INF),
+        (-1.5, INF, INF, INF),
+        // Γ(a + b) at a pole: a zero of B.
+        (-0.5, -0.5, 0.0, NINF),
+        (-1000.5, 12.5, 0.0, NINF),
+        // Poles, whose sign depends on the side, and poles over poles.
+        (-1.0, 2.5, NAN, INF),
+        (-1.0, -0.5, NAN, INF),
+        (-1.0, INF, NAN, INF),
+        (-2.0, 1.0, NAN, NAN),
+        (-1.0, 0.0, NAN, NAN),
+        (-1.0, -1.0, NAN, NAN),
+        (NINF, 2.0, NAN, NAN),
+        (NINF, INF, NAN, NAN),
+        (NAN, 2.0, NAN, NAN),
+        (NAN, INF, NAN, NAN),
+        (NAN, -0.5, NAN, NAN),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            assert_value(&format!("B({a}, {b})"), special::beta(a, b), value);
+            assert_value(&format!("ln|B({a}, {b})|"), special::ln_beta(a, b), ln);
+        }
+    }
+}
+
+/// B at negative non-integer arguments, where it is real with either sign.
+/// Truth: mpmath (80 dps) `gamma(a)*gamma(b)*rgamma(a + b)` and the log of its
+/// absolute value at the exact f64 inputs; NaN marks a B past the f64 range.
+#[test]
+fn beta_negative_arguments() {
+    for (a, b, value, ln) in [
+        (-0.5, 2.0, -4.0, 1.386_294_361_119_890_6),
+        (-0.5, 10.0, -10.783_381_324_557_794, 2.378_006_182_768_846_3),
+        (-0.5, 1e6, -3_544.906_372_470_45, 8.173_267_027_466_657),
+        (
+            -2.5,
+            0.75,
+            -0.419_349_082_157_457_25,
+            -0.869_051_574_280_814_4,
+        ),
+        (-7.25, 3.5, 0.006_580_517_438_398_01, -5.023_641_898_682_312),
+        (
+            -30.5,
+            4.25,
+            3.648_711_957_579_697e-6,
+            -12.521_136_340_983_944,
+        ),
+        (-0.3, -0.4, -3.769_309_024_532_314, 1.326_891_702_044_184_6),
+        (-1.7, -2.6, 21.906_948_784_841_727, 3.086_803_882_606_184),
+        (
+            -20.5,
+            -33.25,
+            -1_152_423_775_538_012.8,
+            34.680_643_750_250_304,
+        ),
+        (-1e-200, 1e-150, -1e200, 460.517_018_598_809_16),
+        (-1e-10, 3.0, -10_000_000_001.5, 23.025_850_930_090_456),
+        // a + b rounds onto a, 10% off in its distance from −1.
+        (
+            -0.999_999_999_999_999_9,
+            -1e-17,
+            -9.099_280_074_525_9e16,
+            39.049_556_785_608_5,
+        ),
+        (
+            -1.000_000_1,
+            5.5,
+            45_000_004.321_116_39,
+            17.622_173_143_759_397,
+        ),
+        (
+            -100.5,
+            250.0,
+            -1.390_992_317_940_083e72,
+            166.116_144_085_808_68,
+        ),
+        (-3.5, 3.25, -0.140_467_368_979_935, -1.962_780_066_435_502_6),
+        (
+            -0.5,
+            0.499_999_9,
+            6.283_186_178_394_864e-7,
+            -14.280_218_445_890_766,
+        ),
+        (-1000.5, 2e5, NAN, 6_295.228_789_193_056),
+        (-100_000.5, 2e5, NAN, 138_623.558_858_268_95),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            const LN: Tol = Tol {
+                rel: 1e-14,
+                abs: 1e-14,
+            };
+            assert_close(&format!("ln|B({a}, {b})|"), special::ln_beta(a, b), ln, LN);
+            if !value.is_nan() {
+                const REL: Tol = Tol {
+                    rel: 1e-13,
+                    abs: 0.0,
+                };
+                assert_close(&format!("B({a}, {b})"), special::beta(a, b), value, REL);
+            }
+        }
+    }
+}
+
+/// 1e5 and 1e6 terms, whose plain sum is off by more than 1e-12. Truth: mpmath
+/// (80 dps) `log(1 + (n − 1)·exp(−0.1))` at the f64 −0.1.
+#[test]
+fn logsumexp_of_long_input() {
+    for (n, want) in [
+        (100_000, 11.412_926_516_678_857),
+        (1_000_000, 13.715_510_663_135_186),
+    ] {
+        let mut xs = vec![-0.1; n];
+        xs[0] = 0.0;
+        let got = special::logsumexp(&xs);
+        assert!((got - want).abs() <= 1e-14, "n = {n}: {got} vs {want}");
+    }
 }

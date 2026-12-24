@@ -1,48 +1,7 @@
-//! Probability-integral transform (PIT) family.
-//!
-//! Requires the `dist` feature — these functions are thin shims over
-//! [`crate::dist::ContinuousCdf`] and carry no math of their own.
-//! Built last (Task 5): depends on Area 1's `ContinuousCdf` trait in `crate::dist`.
+//! Quantile mapping through two distributions. Requires the `dist` feature.
 
 use crate::dist::ContinuousCdf;
 use crate::error::StatError;
-
-/// Probability-integral transform: maps `x` to its CDF probability under `dist`.
-///
-/// **Convention:** `pit(x, d) = d.cdf(x)`. Equivalent to converting a raw
-/// observation to a uniform(0,1) quantile under the assumed model.
-/// No error — `cdf` is total for continuous distributions.
-///
-/// **Matches** `dist.cdf(x)` from `crate::dist::ContinuousCdf`.
-///
-/// # Examples
-/// ```
-/// use commonstats::dist::continuous::Normal;
-/// use commonstats::transform::pit;
-/// let n = Normal::new(0.0, 1.0).unwrap();
-/// assert!((pit(0.0, &n) - 0.5).abs() < 1e-12);
-/// ```
-pub fn pit<D: ContinuousCdf>(x: f64, dist: &D) -> f64 {
-    dist.cdf(x)
-}
-
-/// Inverse PIT: maps a probability `u ∈ [0, 1]` back to a quantile under `dist`.
-///
-/// **Convention:** `inv_pit(u, d) = d.quantile(u)`.
-///
-/// # Errors
-/// - [`StatError::ProbabilityOutOfRange`] if `u ∉ [0, 1]`.
-///
-/// # Examples
-/// ```
-/// use commonstats::dist::continuous::Normal;
-/// use commonstats::transform::inv_pit;
-/// let n = Normal::new(0.0, 1.0).unwrap();
-/// assert!((inv_pit(0.5, &n).unwrap() - 0.0).abs() < 1e-10);
-/// ```
-pub fn inv_pit<D: ContinuousCdf>(u: f64, dist: &D) -> Result<f64, StatError> {
-    dist.quantile(u)
-}
 
 /// Quantile mapping: transport `x` from one distribution's scale to another's.
 ///
@@ -51,9 +10,15 @@ pub fn inv_pit<D: ContinuousCdf>(u: f64, dist: &D) -> Result<f64, StatError> {
 /// quantile under `to`. Useful for data-space rescaling when the source and
 /// target distributions are known.
 ///
+/// Above the median of `from` the same map is computed from the upper tail, as
+/// `to.isf(from.sf(x))`, so both tails keep their digits (`cdf` rounds to 1
+/// there) while the tail probability is a normal f64. Past that (about 38
+/// standard deviations of a normal `from`) digits are lost, and a tail
+/// probability of 0 maps to the end of `to`'s support. The upper half costs
+/// one `sf` more than the lower one.
+///
 /// # Errors
-/// - [`StatError::ProbabilityOutOfRange`] if `from.cdf(x)` falls outside [0, 1]
-///   (only possible if `cdf` is miscalibrated; should not occur for correct impls).
+/// - [`StatError::ProbabilityOutOfRange`] if `x` is NaN (its probability is NaN).
 ///
 /// # Examples
 /// ```
@@ -69,5 +34,10 @@ pub fn quantile_map<D1: ContinuousCdf, D2: ContinuousCdf>(
     from: &D1,
     to: &D2,
 ) -> Result<f64, StatError> {
-    to.quantile(from.cdf(x))
+    let p = from.cdf(x);
+    if p <= 0.5 {
+        to.quantile(p)
+    } else {
+        to.isf(from.sf(x))
+    }
 }

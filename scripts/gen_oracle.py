@@ -3,27 +3,28 @@
 
     python scripts/gen_oracle.py [area ...]        # default: all areas
 
-Areas: special htest dist density transform descriptives studentized_range
-htest_fits htest_perm multi linalg htest_ols (studentized_range runs for hours without its truth cache).
-mpmath/scipy/numpy/Rscript are *generation-time* tools only — never crate or CI dependencies (CI runs only
+Areas: special htest dist density transform descriptives dist_extreme htest_fits htest_perm htest_rank multi linalg
+linalg_scales htest_ols htest_ols_weird htest_ols_large htest_cor_near htest_logistic htest_logistic_skewed
+htest_rankcor.
+mpmath/scipy/numpy/statsmodels/Rscript are *generation-time* tools only — never crate or CI dependencies (CI runs only
 `cargo test` against the committed fixtures).
 
 Two validation axes:
   Layer 1 — Truth: mpmath at high precision is the `expected` value.
   Layer 2 — Cross-validation (one-shot, at generation): scipy AND R recompute
-            each bulk quantity; `mpmath ≈ scipy ≈ R` is asserted (`rel 1e-9`) and
+            each quantity; `mpmath ≈ scipy ≈ R` is asserted (`rel 1e-9`) and
             their values + achieved precision are stamped into the fixture as
             permanent provenance (`xcheck`). Disagreement fails generation loudly
             — it means the *definition* (ddof, sidedness, parameterization) is
-            wrong, not the precision. Tail rows skip the gate (scipy/R are only
-            ~1e-8 there); mpmath is the sole arbiter.
+            wrong, not the precision.
 
-Every area in `AREAS` (special, htest, dist, density, transform, descriptives,
-studentized_range, htest_fits) is on the three-source path; mpmath is the truth arbiter,
-scipy+R the one-shot convention cross-check (studentized_range gates each of them
-only where it is accurate; see `gen_studentized_range`).
+The values of the distributions and special functions themselves are checked by
+`tests/accuracy.rs`; `special` here covers only logsumexp, and `dist` /
+`dist_extreme` only the moments. `dist_extreme` is mpmath only.
 """
-import json, os, math, sys, subprocess, tempfile, time, multiprocessing
+import itertools, json, os, math, sys, subprocess, tempfile, warnings
+from bisect import bisect_right
+from fractions import Fraction
 import numpy as np
 from scipy import special as sp
 from scipy import stats as st
@@ -41,68 +42,8 @@ RSCRIPT = os.path.join(os.path.dirname(__file__), "gen_oracle.R")
 # ===========================================================================
 CONV_REL = 1e-9    # Layer-2 convention tolerance — trips on order-1 definition bugs
 CONV_ABS = 1e-12   # abs floor so near-zero truths don't blow up the rel check
-TAIL_LO, TAIL_HI = 1e-6, 1.0 - 1e-6  # bulk band for a probability arg
 
-# Reviewed tail-band ledger. One value per fixture, stamped onto its tail
-# rows; the Rust harness asserts each tail row within TAIL_SLACK(=4)× this. Sourced
-# from the `measure_tail_bands` calibration test (our impl's measured rel error vs
-# mpmath truth), lightly padded. CHANGE ONLY when an algorithm changes — re-run the
-# calibration and update here. Living in the generator keeps regeneration byte-stable
-# (a hand-edit into the fixtures would be wiped on regen) while tests never write files.
-TAIL_BANDS = {
-    "erfcinv":    1.0e-15,   # measured 0 @ p=1e-9 (truth at the exact complement 1 − p)
-    "invbetareg": 1.0e-15,   # measured 6.67e-16
-    # Continuous ppf/isf tail bands: the `measure_tail_bands` calibration (tests/
-    # dist_oracle.rs) on the current code, padded 15% and rounded up to two figures,
-    # with a 1e-15 floor so the slack·band assertion stays meaningful without
-    # demanding bit-exactness. Comments give the measured worst tail-row rel error.
-    "dist_normal_ppf":      1.0e-15,  # 3.59e-16
-    "dist_studentt_ppf":    1.0e-15,  # 5.35e-16 (Newton on the tail mass, both tails)
-    "dist_chisquared_ppf":  1.0e-15,  # 4.00e-16
-    "dist_fisherf_ppf":     1.0e-15,  # 4.15e-16
-    "dist_uniform_ppf":     1.0e-15,  # 0 (linear closed form)
-    "dist_exponential_ppf": 1.0e-15,  # 1.99e-16
-    "dist_cauchy_ppf":      1.0e-15,  # 1.87e-16
-    "dist_weibull_ppf":     1.0e-15,  # 1.43e-16
-    "dist_lognormal_ppf":   1.1e-15,  # 8.73e-16
-    "dist_gamma_ppf":       1.0e-15,  # 6.41e-16
-    "dist_inversegaussian_ppf": 1.0e-15,  # 1.89e-16
-    "dist_beta_ppf":        1.0e-15,  # 1.57e-16
-    "dist_studentizedrange_ppf": 1.1e-14,  # 9.33e-15
-    # isf tail bands. Each residual is formed on the smaller tail mass, never on
-    # `1 − near-1`; truth is taken at the exact f64 argument, so the argument itself
-    # is not a limit. The gamma worst row (lower tail, q = 1 − 1e-9) scores r = 0.77
-    # in the accuracy-sweep metric, within the backward-stable limit once the
-    # parameter sensitivity is counted.
-    "dist_normal_isf":      1.0e-15,  # 3.26e-16
-    "dist_studentt_isf":    1.0e-15,  # 5.35e-16
-    "dist_chisquared_isf":  1.3e-15,  # 1.07e-15
-    "dist_fisherf_isf":     1.0e-15,  # 1.46e-16
-    "dist_uniform_isf":     1.0e-15,  # 1.11e-16
-    "dist_exponential_isf": 1.0e-15,  # 1.99e-16
-    "dist_cauchy_isf":      1.0e-15,  # 1.87e-16
-    "dist_weibull_isf":     1.0e-15,  # 2.86e-16
-    "dist_lognormal_isf":   1.0e-15,  # 4.16e-16
-    "dist_gamma_isf":       1.5e-15,  # 1.28e-15
-    "dist_inversegaussian_isf": 1.0e-15,  # 2.77e-16
-    "dist_beta_isf":        1.0e-15,  # 0
-    "dist_studentizedrange_isf": 1.2e-14,  # 9.84e-15
-}
-
-# --- mpmath truth helpers (delimited section; split to oracle_mp.py if it grows) ---
-def mp_lgamma(a):    return mp.loggamma(a)                       # ln Γ(a), a>0
-def mp_lbeta(a, b):  return mp.loggamma(a) + mp.loggamma(b) - mp.loggamma(a + b)
-def mp_gammp(a, x):  return mp.gammainc(a, 0, x, regularized=True)   # P(a,x)
-def mp_gammq(a, x):  return mp.gammainc(a, x, mp.inf, regularized=True)  # Q(a,x)
-def mp_betai(a, b, x): return mp.betainc(a, b, 0, x, regularized=True)   # I_x(a,b)
-def mp_erfcinv(p):
-    """erfc⁻¹(p) at the exact f64 argument. 1 − p is formed in mpmath with enough
-    extra bits to be exact (53-bit significand plus the exponent span below 1), so
-    the truth is not taken at the f64-rounded complement."""
-    p = mp.mpf(p)
-    with mp.workprec(mp.mp.prec + 64 + max(0, -mp.mag(p))):
-        x = mp.erfinv(1 - p)
-    return +x
+# --- mpmath truth helpers ---
 
 def mp_invbetareg(a, b, p):
     """Inverse regularized incomplete beta by bisection (I_x is ↑ in x on (0,1));
@@ -139,25 +80,16 @@ def _rel_err(approx, truth_mpf):
 
 class Quantity:
     """One logical quantity declared with its three matched callables (the
-    identity map). `kind`: 'value' (cdf/density-like, bulk ladder everywhere) or
-    'quantile' (tail-tiered). `prob` = (arg_index, lo, hi) domain of the
-    probability argument for tier tagging, or None when every row is bulk."""
-    def __init__(self, name, kind, args_list, mp_fn, sp_fn, r_func, prob=None, r_argmap=None):
-        self.name, self.kind, self.args_list = name, kind, args_list
-        self.mp_fn, self.sp_fn, self.prob = mp_fn, sp_fn, prob
+    identity map)."""
+    def __init__(self, name, args_list, mp_fn, sp_fn, r_func, r_argmap=None):
+        self.name, self.args_list = name, args_list
+        self.mp_fn, self.sp_fn = mp_fn, sp_fn
         # r_func=None → R cannot compute this quantity ("R: n/a"); it
         # cross-checks on mpmath+scipy only. r_argmap maps row args → the R call's
         # args when they differ (e.g. a dist row carries only [x] but R d/p/q needs
         # [x, *params]); default identity.
         self.r_func = r_func
         self.r_argmap = r_argmap or (lambda a: a)
-
-    def tier(self, args):
-        if self.prob is None:
-            return "bulk"
-        i, lo, hi = self.prob
-        p = args[i]
-        return "tail" if (p < lo + TAIL_LO or p > hi - TAIL_LO) else "bulk"
 
 
 def _run_r(jobs):
@@ -174,8 +106,8 @@ def _run_r(jobs):
 
 def generate_three_source(quantities):
     """Compute mpmath truth + scipy + R for every quantity, run the cross-val gate
-    on bulk rows, and write fixtures with the xcheck provenance stamp. Exits
-    non-zero (no fixtures written) if any bulk row's definitions disagree."""
+    on every row, and write fixtures with the xcheck provenance stamp. Exits
+    non-zero (no fixtures written) if any row's definitions disagree."""
     # Pass 1: truth + scipy per row; accumulate one flat R manifest.
     built = []          # per quantity: list of row dicts (pre-R)
     r_jobs, r_index = [], []   # flat manifest + back-pointers (qi, ri)
@@ -194,7 +126,7 @@ def generate_three_source(quantities):
                     sval = None
             except Exception:
                 sval = None
-            rows.append({"args": args, "tier": q.tier(args),
+            rows.append({"args": args,
                          "truth_mpf": truth_mpf, "expected": expected, "scipy": sval, "r": None})
             if q.r_func is not None:
                 r_index.append((qi, len(rows) - 1))
@@ -205,12 +137,12 @@ def generate_three_source(quantities):
     for (qi, ri), rv in zip(r_index, r_vals):
         built[qi][ri]["r"] = rv
 
-    # Pass 2: cross-validation gate (bulk rows only; R skipped where R is n/a).
+    # Pass 2: cross-validation gate (R skipped where R is n/a).
     failures = []
     for q, rows in zip(quantities, built):
         sources = ("scipy", "r") if q.r_func is not None else ("scipy",)
         for row in rows:
-            if row["tier"] != "bulk" or row["truth_mpf"] is None:
+            if row["truth_mpf"] is None:
                 continue
             t = row["truth_mpf"]
             floor = max(CONV_ABS, CONV_REL * abs(float(t)) if math.isfinite(float(t)) else CONV_ABS)
@@ -232,27 +164,20 @@ def generate_three_source(quantities):
         recs = []
         for row in rows:
             t = row["truth_mpf"]
-            band = TAIL_BANDS.get(q.name) if row["tier"] == "tail" else None
-            rec = {"args": row["args"], "expected": row["expected"], "tier": row["tier"],
-                   "band": band,
+            rec = {"args": row["args"], "expected": row["expected"],
                    "xcheck": {
                        "scipy": {"val": row["scipy"], "rel": _rel_err(row["scipy"], t) if t is not None else None},
                        "r":     {"val": row["r"],     "rel": _rel_err(row["r"], t) if t is not None else None}}}
             recs.append(rec)
         with open(os.path.join(OUT, f"{q.name}.json"), "w") as f:
             json.dump(recs, f, indent=0)
-        n_tail = sum(1 for r in recs if r["tier"] == "tail")
-        print(f"wrote {q.name}.json ({len(recs)} rows, {n_tail} tail)")
+        print(f"wrote {q.name}.json ({len(recs)} rows)")
 
 
 # ===========================================================================
-# Area: special functions (Class A) — three-source path
+# Area: special functions — three-source path
 # ===========================================================================
 def gen_special():
-    xs = [-5, -2, -1, -0.3, 0, 0.3, 1, 2, 5, 8]
-    pos = [0.01, 0.1, 0.5, 1, 2, 5, 10, 50, 120]
-    probs = [1e-9, 1e-4, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1 - 1e-9]
-
     # logsumexp: each row is a 3-element input vector; R uses the stable form
     # m + log(sum(exp(x - m))). Cases cover ordinary magnitudes, large values
     # (overflow in a naive sum), mixed signs, all-negative, and large spread.
@@ -266,34 +191,38 @@ def gen_special():
     def mp_lse(*xs_):  return mp.log(sum(mp.exp(mp.mpf(x)) for x in xs_))
     def sp_lse(*xs_):  return float(sp.logsumexp(list(xs_)))
 
-    quantities = [
-        Quantity("erf",     "value", [(x,) for x in xs],  mp.erf,     sp.erf,      "erf"),
-        Quantity("erfc",    "value", [(x,) for x in xs],  mp.erfc,    sp.erfc,     "erfc"),
-        Quantity("lgamma",  "value", [(a,) for a in pos], mp_lgamma,  sp.gammaln,  "lgamma"),
-        Quantity("gamma",   "value", [(a,) for a in pos], mp.gamma,   sp.gamma,    "gamma"),
-        Quantity("digamma", "value", [(a,) for a in pos], mp.digamma, sp.digamma,  "digamma"),
-        Quantity("gammp",   "value", [(a, x) for a in pos for x in pos], mp_gammp, sp.gammainc,  "gammp"),
-        Quantity("gammq",   "value", [(a, x) for a in pos for x in pos], mp_gammq, sp.gammaincc, "gammq"),
-        Quantity("betai",   "value", [(a, b, x) for a in pos for b in pos for x in (0.05, 0.3, 0.7, 0.95)],
-                 mp_betai, sp.betainc, "betai"),
-        Quantity("lbeta",   "value", [(a, b) for a in pos for b in pos], mp_lbeta, sp.betaln, "lbeta"),
-        Quantity("logsumexp", "value", lse_cases, mp_lse, sp_lse, "logsumexp"),
-        # Inverses: quantile-kind, tail-tiered on the probability argument.
-        Quantity("erfcinv", "quantile", [(p,) for p in probs], mp_erfcinv, sp.erfcinv, "erfcinv",
-                 prob=(0, 0.0, 2.0)),
-        Quantity("erfinv",  "quantile", [(p,) for p in (-0.99, -0.5, -0.1, 0.1, 0.5, 0.9, 0.99)],
-                 mp.erfinv, sp.erfinv, "erfinv", prob=(0, -1.0, 1.0)),
-        Quantity("invbetareg", "quantile",
-                 [(a, b, p) for a in (0.5, 1, 5, 30) for b in (0.5, 1, 5, 30) for p in probs],
-                 mp_invbetareg, sp.betaincinv, "invbetareg", prob=(2, 0.0, 1.0)),
-    ]
-    generate_three_source(quantities)
+    generate_three_source([Quantity("logsumexp", lse_cases, mp_lse, sp_lse, "logsumexp")])
 
 
 # ===========================================================================
-# Area: hypothesis tests (Class C) — LEGACY single-oracle (migrated in Phase 5)
+# Area: hypothesis tests — three-source path (mpmath truth + scipy + R)
 # ===========================================================================
-# ---- htest mpmath-truth helpers (Class C: stat by HP algebra, p via Class-A fns) ----
+def _gate(area, rows):
+    """rows: (*label, truth_mpf, {src: value}). Asserts each present source matches
+    mpmath truth within CONV_REL (abs floor CONV_ABS); None = n/a, skipped. Exits 1
+    before any fixture is written."""
+    failures = []
+    for *label, truth, srcs in rows:
+        if truth is None:
+            continue
+        ft = float(truth)
+        floor = max(CONV_ABS, CONV_REL * abs(ft) if math.isfinite(ft) else CONV_ABS)
+        failures += [(label, src, v, ft) for src, v in srcs.items()
+                     if v is not None and abs(mp.mpf(v) - truth) > floor]
+    if failures:
+        print(f"\n*** {area} CROSS-VALIDATION GATE FAILED — no fixtures written ***")
+        for label, src, got, ft in failures:
+            print(f"  {label}: {src}={got} vs mpmath={ft!r}")
+        sys.exit(1)
+
+
+def _xc(truth_mpf, scipy_val, r_val):
+    """One-shot provenance stamp: each cross-source value + its rel error vs truth."""
+    return {"scipy": {"val": scipy_val, "rel": _rel_err(scipy_val, truth_mpf)},
+            "r":     {"val": r_val,     "rel": _rel_err(r_val, truth_mpf)}}
+
+
+# ---- htest mpmath-truth helpers: statistic by high-precision algebra, p via the incomplete beta and gamma ----
 def _h_mean(xs): return mp.fsum([mp.mpf(x) for x in xs]) / len(xs)
 def _h_var1(xs):                                    # sample variance, ddof=1
     m = _h_mean(xs)
@@ -308,32 +237,6 @@ def _h_t_crit(level, df):                           # two-sided t critical value
 
 
 def gen_htest():
-    def _htest_gate(rows_with_sources):
-        """rows_with_sources: (name, desc, truth_mpf, {src: value}). Asserts each
-        present source matches mpmath truth within CONV_REL (abs floor CONV_ABS);
-        None source = engine n/a. Exits 1 before any fixture is written."""
-        failures = []
-        for name, desc, truth_mpf, srcs in rows_with_sources:
-            if truth_mpf is None:
-                continue
-            ft = float(truth_mpf)
-            floor = max(CONV_ABS, CONV_REL * abs(ft) if math.isfinite(ft) else CONV_ABS)
-            for src, v in srcs.items():
-                if v is None:
-                    continue
-                if abs(mp.mpf(v) - truth_mpf) > floor:
-                    failures.append((name, desc, src, v, ft))
-        if failures:
-            print("\n*** HTEST CROSS-VALIDATION GATE FAILED — no fixtures written ***")
-            for nm, desc, src, got, truth in failures:
-                print(f"  {nm}[{desc}]: {src}={got} vs mpmath={truth!r}")
-            sys.exit(1)
-
-    def _xc(truth_mpf, scipy_val, r_val):
-        """One-shot provenance stamp: each cross-source value + its rel error vs truth."""
-        return {"scipy": {"val": scipy_val, "rel": _rel_err(scipy_val, truth_mpf)},
-                "r":     {"val": r_val,     "rel": _rel_err(r_val, truth_mpf)}}
-
     a = [5.1, 4.9, 6.2, 5.5, 5.8, 6.0, 4.7, 5.3]
     b = [6.1, 5.9, 7.0, 6.5, 6.8, 7.2, 5.7, 6.3, 6.6]
     na, nb = len(a), len(b)
@@ -483,7 +386,7 @@ def gen_htest():
         for i, (side, suffix) in enumerate([("ci lower", "_cilo"), ("ci upper", "_cihi")]):
             gate.append((f"ttest/{key}", side, ci_truth[key][i],
                          {"scipy": sci_ci[key][i], "r": R[rk + suffix]}))
-    _htest_gate(gate)
+    _gate("HTEST", gate)
 
     # --- write fixtures (mpmath truth as expected; xcheck provenance) ---
     def fl(xs): return [float(x) for x in xs]
@@ -527,405 +430,11 @@ def gen_htest():
 
 
 # ===========================================================================
-# Area: distribution suite (Class A) — three-source path (mpmath + scipy + R)
-# ===========================================================================
-# Continuous ppf probability grid: tail-tiered (rows below 1e-6 / above 1−1e-6
-# are tagged `tail`, where scipy/R are untrusted and a curated band governs).
-PPF_PROBS = [1e-9, 1e-7, 1e-6, 1e-3, 0.01, 0.05, 0.1, 0.25, 0.4, 0.5, 0.6,
-             0.75, 0.9, 0.95, 0.99, 0.999, 1 - 1e-6, 1 - 1e-7, 1 - 1e-9]
-# Discrete ppf grid: all rows are bulk (the ppf is an *exact* integer, so no tail
-# tier) and R is n/a (R's q* right-continuity convention differs from ours).
-PROBS_DISC = [1e-6, 1e-3, 0.01, 0.05, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75,
-              0.9, 0.95, 0.99, 0.999, 1 - 1e-3, 1 - 1e-6]
-
-
-def _mp_ppf_bisect(cdf_fn, p, lo, hi):
-    """Bisect cdf_fn(x)=p on a bracket already known to straddle the root; ~200
-    halvings ≫ the 60-dps truth target. Generalizes mp_invbetareg's pattern."""
-    for _ in range(200):
-        mid = (lo + hi) / 2
-        if cdf_fn(mid) < p:
-            lo = mid
-        else:
-            hi = mid
-    return (lo + hi) / 2
-
-
-def _mp_ppf_unbounded(cdf_fn, p):
-    """ppf for a two-sided unbounded support (normal/studentt/cauchy): grow the
-    bracket geometrically until it straddles, then bisect."""
-    p = mp.mpf(p)
-    lo, hi = mp.mpf(-1), mp.mpf(1)
-    while cdf_fn(lo) > p:
-        lo *= 2
-    while cdf_fn(hi) < p:
-        hi *= 2
-    return _mp_ppf_bisect(cdf_fn, p, lo, hi)
-
-
-def _mp_ppf_lo(cdf_fn, p, lo=mp.mpf('1e-30')):
-    """ppf for a support bounded below at 0 (chisq/exp/gamma/lognormal/weibull/F):
-    fixed low edge, grow the high edge until it straddles, then bisect."""
-    p = mp.mpf(p)
-    hi = mp.mpf(1)
-    while cdf_fn(hi) < p:
-        hi *= 2
-    return _mp_ppf_bisect(cdf_fn, p, lo, hi)
-
-
-def gen_dist():
-    quantities = []
-
-    def add_cont(name, params, mp_pdf, mp_cdf, mp_ppf, sp, xs, r_d, r_p):
-        """Append the 5 continuous quantities for one dist. `params` is prepended
-        to each row's [x] (or [p]) to build the R call. sf/isf use r_func=None (R's
-        survival via lower.tail=FALSE is skipped — mpmath+scipy gate them). isf
-        truth is ppf(1 − q) with `1 − q` formed at mpmath precision, so the
-        upper-tail rows carry the full truth the f64 argument `1 − q` could not."""
-        rmap = lambda a, params=params: [a[0], *params]
-        quantities.extend([
-            Quantity(f"dist_{name}_pdf", "value", [(x,) for x in xs],
-                     mp_pdf, sp.pdf, r_d, r_argmap=rmap),
-            Quantity(f"dist_{name}_cdf", "value", [(x,) for x in xs],
-                     mp_cdf, sp.cdf, r_p, r_argmap=rmap),
-            Quantity(f"dist_{name}_sf", "value", [(x,) for x in xs],
-                     lambda x, c=mp_cdf: 1 - c(x), sp.sf, None),
-            Quantity(f"dist_{name}_ppf", "quantile", [(p,) for p in PPF_PROBS],
-                     mp_ppf, sp.ppf, None, prob=(0, 0.0, 1.0)),
-            Quantity(f"dist_{name}_isf", "quantile", [(q,) for q in PPF_PROBS],
-                     lambda q, f=mp_ppf: f(1 - mp.mpf(q)), sp.isf, None, prob=(0, 0.0, 1.0)),
-        ])
-
-    def add_disc(name, mp_pmf, mp_cdf, mp_ppf, sp, ks, r_d, r_p, r_argmap):
-        """Append the 3 discrete quantities. pmf/cdf cross-check on R (params via
-        r_argmap); ppf is exact-integer, all-bulk, R n/a."""
-        quantities.extend([
-            Quantity(f"dist_{name}_pmf", "value", [(k,) for k in ks],
-                     mp_pmf, sp.pmf, r_d, r_argmap=r_argmap),
-            Quantity(f"dist_{name}_cdf", "value", [(k,) for k in ks],
-                     mp_cdf, sp.cdf, r_p, r_argmap=r_argmap),
-            Quantity(f"dist_{name}_ppf", "quantile", [(p,) for p in PROBS_DISC],
-                     mp_ppf, sp.ppf, None),
-        ])
-
-    SQ2 = mp.sqrt(2)
-
-    # ---- Normal(mu=0.5, sigma=2.0) -----------------------------------------
-    mu, sig = mp.mpf('0.5'), mp.mpf('2.0')
-    def n_pdf(x): x = mp.mpf(x); return mp.e**(-(x - mu)**2 / (2 * sig**2)) / (sig * mp.sqrt(2 * mp.pi))
-    def n_cdf(x): x = mp.mpf(x); return mp.mpf('0.5') * (1 + mp.erf((x - mu) / (sig * SQ2)))
-    def n_ppf(p): return _mp_ppf_unbounded(n_cdf, p)
-    add_cont("normal", [0.5, 2.0], n_pdf, n_cdf, n_ppf, st.norm(0.5, 2.0),
-             list(np.linspace(-8.0, 9.0, 40)), "dnorm", "pnorm")
-
-    # ---- StudentT(df=7) ----------------------------------------------------
-    nu = mp.mpf('7.0')
-    def t_pdf(x):
-        x = mp.mpf(x)
-        return mp.gamma((nu + 1) / 2) / (mp.sqrt(nu * mp.pi) * mp.gamma(nu / 2)) \
-            * (1 + x**2 / nu)**(-(nu + 1) / 2)
-    def t_cdf(x):
-        x = mp.mpf(x)
-        xt = nu / (nu + x**2)
-        ib = mp.betainc(nu / 2, mp.mpf('0.5'), 0, xt, regularized=True)
-        return 1 - mp.mpf('0.5') * ib if x > 0 else mp.mpf('0.5') * ib
-    def t_ppf(p): return _mp_ppf_unbounded(t_cdf, p)
-    add_cont("studentt", [7.0], t_pdf, t_cdf, t_ppf, st.t(7.0),
-             list(np.linspace(-10.0, 10.0, 40)), "dt", "pt")
-
-    # ---- ChiSquared(k=5) ---------------------------------------------------
-    kdf = mp.mpf('5.0')
-    def chi_pdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return x**(kdf / 2 - 1) * mp.e**(-x / 2) / (2**(kdf / 2) * mp.gamma(kdf / 2))
-    def chi_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.gammainc(kdf / 2, 0, x / 2, regularized=True)
-    def chi_ppf(p): return _mp_ppf_lo(chi_cdf, p)
-    add_cont("chisquared", [5.0], chi_pdf, chi_cdf, chi_ppf, st.chi2(5.0),
-             list(np.linspace(0.01, 25.0, 40)), "dchisq", "pchisq")
-
-    # ---- FisherF(d1=6, d2=12) ----------------------------------------------
-    d1, d2 = mp.mpf('6.0'), mp.mpf('12.0')
-    def f_pdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        num = (d1 * x)**d1 * d2**d2 / (d1 * x + d2)**(d1 + d2)
-        return mp.sqrt(num) / (x * mp.beta(d1 / 2, d2 / 2))
-    def f_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.betainc(d1 / 2, d2 / 2, 0, d1 * x / (d1 * x + d2), regularized=True)
-    def f_ppf(p): return _mp_ppf_lo(f_cdf, p)
-    add_cont("fisherf", [6.0, 12.0], f_pdf, f_cdf, f_ppf, st.f(6.0, 12.0),
-             list(np.linspace(0.01, 10.0, 40)), "df", "pf")
-
-    # ---- Uniform(a=-1, b=3) ; scipy uniform(loc=-1, scale=4) ----------------
-    ua, ub = mp.mpf('-1.0'), mp.mpf('3.0')
-    def u_pdf(x):
-        x = mp.mpf(x)
-        return 1 / (ub - ua) if ua <= x <= ub else mp.mpf(0)
-    def u_cdf(x):
-        x = mp.mpf(x)
-        if x < ua:
-            return mp.mpf(0)
-        if x > ub:
-            return mp.mpf(1)
-        return (x - ua) / (ub - ua)
-    def u_ppf(p):
-        p = mp.mpf(p)
-        return _mp_ppf_bisect(u_cdf, p, ua, ub)
-    add_cont("uniform", [-1.0, 3.0], u_pdf, u_cdf, u_ppf, st.uniform(-1.0, 4.0),
-             list(np.linspace(-2.0, 4.0, 40)), "dunif", "punif")
-
-    # ---- Exponential(rate=1.5) ---------------------------------------------
-    lam = mp.mpf('1.5')
-    def e_pdf(x):
-        x = mp.mpf(x)
-        return lam * mp.e**(-lam * x) if x >= 0 else mp.mpf(0)
-    def e_cdf(x):
-        x = mp.mpf(x)
-        return 1 - mp.e**(-lam * x) if x > 0 else mp.mpf(0)
-    def e_ppf(p): return _mp_ppf_lo(e_cdf, p)
-    add_cont("exponential", [1.5], e_pdf, e_cdf, e_ppf, st.expon(scale=1.0 / 1.5),
-             list(np.linspace(0.0, 8.0, 40)), "dexp", "pexp")
-
-    # ---- Cauchy(x0=1, gamma=2) ---------------------------------------------
-    x0, gam = mp.mpf('1.0'), mp.mpf('2.0')
-    def c_pdf(x):
-        x = mp.mpf(x)
-        return 1 / (mp.pi * gam * (1 + ((x - x0) / gam)**2))
-    def c_cdf(x):
-        x = mp.mpf(x)
-        return mp.mpf('0.5') + mp.atan((x - x0) / gam) / mp.pi
-    def c_ppf(p): return _mp_ppf_unbounded(c_cdf, p)
-    add_cont("cauchy", [1.0, 2.0], c_pdf, c_cdf, c_ppf, st.cauchy(1.0, 2.0),
-             list(np.linspace(-20.0, 22.0, 40)), "dcauchy", "pcauchy")
-
-    # ---- Weibull(shape=2, scale=1.5) ---------------------------------------
-    wk, wl = mp.mpf('2.0'), mp.mpf('1.5')
-    def w_pdf(x):
-        x = mp.mpf(x)
-        if x < 0:
-            return mp.mpf(0)
-        return (wk / wl) * (x / wl)**(wk - 1) * mp.e**(-(x / wl)**wk)
-    def w_cdf(x):
-        x = mp.mpf(x)
-        return 1 - mp.e**(-(x / wl)**wk) if x >= 0 else mp.mpf(0)
-    def w_ppf(p): return _mp_ppf_lo(w_cdf, p)
-    add_cont("weibull", [2.0, 1.5], w_pdf, w_cdf, w_ppf, st.weibull_min(2.0, scale=1.5),
-             list(np.linspace(0.0, 6.0, 40)), "dweibull", "pweibull")
-
-    # ---- LogNormal(mu=0.5, sigma=0.75) -------------------------------------
-    lm, ls = mp.mpf('0.5'), mp.mpf('0.75')
-    def l_pdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.e**(-(mp.log(x) - lm)**2 / (2 * ls**2)) / (x * ls * mp.sqrt(2 * mp.pi))
-    def l_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.mpf('0.5') * (1 + mp.erf((mp.log(x) - lm) / (ls * SQ2)))
-    def l_ppf(p): return _mp_ppf_lo(l_cdf, p)
-    add_cont("lognormal", [0.5, 0.75], l_pdf, l_cdf, l_ppf, st.lognorm(s=0.75, scale=np.exp(0.5)),
-             list(np.linspace(0.01, 12.0, 40)), "dlnorm", "plnorm")
-
-    # ---- Gamma(shape=3.5, rate=2.0) ----------------------------------------
-    ga, gb = mp.mpf('3.5'), mp.mpf('2.0')
-    def g_pdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return gb**ga * x**(ga - 1) * mp.e**(-gb * x) / mp.gamma(ga)
-    def g_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.gammainc(ga, 0, gb * x, regularized=True)
-    def g_ppf(p): return _mp_ppf_lo(g_cdf, p)
-    add_cont("gamma", [3.5, 2.0], g_pdf, g_cdf, g_ppf, st.gamma(3.5, scale=1.0 / 2.0),
-             list(np.linspace(0.01, 8.0, 40)), "dgamma", "pgamma_d")
-
-    # ---- InverseGaussian(mean=1.5, shape=2.0) ; scipy invgauss(mu/lam, scale=lam)
-    im, il = mp.mpf('1.5'), mp.mpf('2.0')
-    def ig_pdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        return mp.sqrt(il / (2 * mp.pi * x**3)) * mp.e**(-il * (x - im)**2 / (2 * im**2 * x))
-    def ig_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        r = mp.sqrt(il / x)
-        return mp.ncdf(r * (x / im - 1)) + mp.e**(2 * il / im) * mp.ncdf(-r * (x / im + 1))
-    def ig_ppf(p): return _mp_ppf_lo(ig_cdf, p)
-    add_cont("inversegaussian", [1.5, 2.0], ig_pdf, ig_cdf, ig_ppf,
-             st.invgauss(1.5 / 2.0, scale=2.0),
-             list(np.linspace(0.01, 8.0, 40)), "dinvgauss", "pinvgauss")
-
-    # ---- Beta(alpha=2.5, beta=4.0) -----------------------------------------
-    ba, bb = mp.mpf('2.5'), mp.mpf('4.0')
-    def b_pdf(x):
-        x = mp.mpf(x)
-        if x < 0 or x > 1:
-            return mp.mpf(0)
-        if x == 0:
-            return mp.mpf(0) if ba > 1 else mp.inf
-        if x == 1:
-            return mp.mpf(0) if bb > 1 else mp.inf
-        return x**(ba - 1) * (1 - x)**(bb - 1) / mp.beta(ba, bb)
-    def b_cdf(x):
-        x = mp.mpf(x)
-        if x <= 0:
-            return mp.mpf(0)
-        if x >= 1:
-            return mp.mpf(1)
-        return mp.betainc(ba, bb, 0, x, regularized=True)
-    def b_ppf(p):
-        p = mp.mpf(p)
-        return _mp_ppf_bisect(b_cdf, p, mp.mpf('1e-30'), 1 - mp.mpf('1e-30'))
-    add_cont("beta", [2.5, 4.0], b_pdf, b_cdf, b_ppf, st.beta(2.5, 4.0),
-             list(np.linspace(0.0, 1.0, 41)), "dbeta", "pbeta_d")
-
-    # === DISCRETE ===========================================================
-    def disc_cdf_from_pmf(pmf, support):
-        """cdf(k) = Σ pmf(j) for j in support, j ≤ k."""
-        def cdf(k):
-            k = mp.mpf(k)
-            s = mp.mpf(0)
-            for j in support:
-                if j <= k:
-                    s += pmf(j)
-            return s
-        return cdf
-
-    def disc_ppf_from_cdf(cdf, support):
-        """ppf(p) = smallest k in support with cdf(k) ≥ p (exact integer)."""
-        def ppf(p):
-            p = mp.mpf(p)
-            for j in support:
-                if cdf(j) >= p:
-                    return mp.mpf(j)
-            return mp.mpf(support[-1])
-        return ppf
-
-    # ---- Bernoulli(p=0.4) ; R via dbinom(size=1) ---------------------------
-    bp = mp.mpf('0.4')
-    bern_supp = list(range(0, 2))
-    def bern_pmf(k):
-        k = int(round(k))
-        return bp if k == 1 else (1 - bp) if k == 0 else mp.mpf(0)
-    bern_cdf = disc_cdf_from_pmf(bern_pmf, bern_supp)
-    add_disc("bernoulli", bern_pmf, bern_cdf, disc_ppf_from_cdf(bern_cdf, bern_supp),
-             st.bernoulli(0.4), list(range(-1, 3)),
-             "dbinom", "pbinom", r_argmap=lambda a: [a[0], 1.0, 0.4])
-
-    # ---- Binomial(n=20, p=0.35) --------------------------------------------
-    bn, bpp = 20, mp.mpf('0.35')
-    binom_supp = list(range(0, bn + 1))
-    def binom_pmf(k):
-        k = int(round(k))
-        if k < 0 or k > bn:
-            return mp.mpf(0)
-        return mp.binomial(bn, k) * bpp**k * (1 - bpp)**(bn - k)
-    binom_cdf = disc_cdf_from_pmf(binom_pmf, binom_supp)
-    add_disc("binomial", binom_pmf, binom_cdf, disc_ppf_from_cdf(binom_cdf, binom_supp),
-             st.binom(20, 0.35), list(range(-1, 22)),
-             "dbinom", "pbinom", r_argmap=lambda a: [a[0], 20.0, 0.35])
-
-    # ---- Poisson(lambda=4.5) -----------------------------------------------
-    plam = mp.mpf('4.5')
-    pois_supp = list(range(0, 60))  # cdf/ppf summation reach (p up to 1−1e-6)
-    def pois_pmf(k):
-        k = int(round(k))
-        if k < 0:
-            return mp.mpf(0)
-        return plam**k * mp.e**(-plam) / mp.factorial(k)
-    pois_cdf = disc_cdf_from_pmf(pois_pmf, pois_supp)
-    add_disc("poisson", pois_pmf, pois_cdf, disc_ppf_from_cdf(pois_cdf, pois_supp),
-             st.poisson(4.5), list(range(-1, 30)),
-             "dpois", "ppois", r_argmap=lambda a: [a[0], 4.5])
-
-    # ---- Geometric(p=0.4), 1-indexed ; R dgeom is 0-indexed (k-1) -----------
-    # Binary-float param (mp.mpf(0.4), not '0.4'): the discrete ppf is a step
-    # function whose breakpoints land exactly on cdf values; the impl/scipy
-    # evaluate cdf in binary f64, so truth must use the same 0.4 they see, else a
-    # row where p coincides with a cdf step (p=0.4, cdf(1)=0.4) tips the wrong way.
-    gp = mp.mpf(0.4)
-    geom_supp = list(range(1, 80))
-    def geom_pmf(k):
-        k = int(round(k))
-        return (1 - gp)**(k - 1) * gp if k >= 1 else mp.mpf(0)
-    geom_cdf = disc_cdf_from_pmf(geom_pmf, geom_supp)
-    add_disc("geometric", geom_pmf, geom_cdf, disc_ppf_from_cdf(geom_cdf, geom_supp),
-             st.geom(0.4), list(range(0, 25)),
-             "dgeom", "pgeom", r_argmap=lambda a: [a[0] - 1, 0.4])
-
-    # ---- NegBinomial(r=4, p_success=0.3) ; R prob=failure=0.7 --------------
-    nbr, nbp = mp.mpf('4.0'), mp.mpf('0.3')
-    nb_supp = list(range(0, 200))
-    def nb_pmf(k):
-        k = int(round(k))
-        if k < 0:
-            return mp.mpf(0)
-        return mp.binomial(k + nbr - 1, k) * (1 - nbp)**nbr * nbp**k
-    nb_cdf = disc_cdf_from_pmf(nb_pmf, nb_supp)
-    add_disc("negbinomial", nb_pmf, nb_cdf, disc_ppf_from_cdf(nb_cdf, nb_supp),
-             st.nbinom(4, 0.7), list(range(-1, 30)),
-             "dnbinom", "pnbinom", r_argmap=lambda a: [a[0], 4.0, 0.7])
-
-    # ---- Hypergeometric(N=30, K=12, n=10) ; R dhyper(k, m=K, n=N-K, k=draws) -
-    hN, hK, hn = 30, 12, 10
-    hyp_supp = list(range(max(0, hn + hK - hN), min(hn, hK) + 1))
-    def hyp_pmf(k):
-        k = int(round(k))
-        if k < max(0, hn + hK - hN) or k > min(hn, hK):
-            return mp.mpf(0)
-        return mp.binomial(hK, k) * mp.binomial(hN - hK, hn - k) / mp.binomial(hN, hn)
-    hyp_cdf = disc_cdf_from_pmf(hyp_pmf, hyp_supp)
-    add_disc("hypergeometric", hyp_pmf, hyp_cdf, disc_ppf_from_cdf(hyp_cdf, hyp_supp),
-             st.hypergeom(30, 12, 10), list(range(-1, 12)),
-             "dhyper", "phyper", r_argmap=lambda a: [a[0], 12.0, 18.0, 10.0])
-
-    generate_three_source(quantities)
-
-
-# ===========================================================================
-# Area: density (Class B) — three-source path (mpmath truth + scipy + R),
+# Area: density — three-source path (mpmath truth + scipy + R),
 # bespoke fixture shapes (NOT the generic Quantity/check_grid grid).
 # ===========================================================================
 def gen_density():
     import scipy.stats as st_stats
-
-    def _density_gate(label, cases):
-        """cases: list of (case_label, i, truth_mpf, {src: float_or_None}). Asserts
-        every present source matches truth within CONV_REL (abs floor CONV_ABS).
-        Exits 1 before any fixture is written."""
-        failures = []
-        for case_label, i, t, srcs in cases:
-            if t is None:
-                continue
-            ft = float(t)
-            floor = max(CONV_ABS, CONV_REL * abs(ft) if math.isfinite(ft) else CONV_ABS)
-            for src, v in srcs.items():
-                if v is None:
-                    continue
-                if abs(mp.mpf(v) - t) > floor:
-                    failures.append((label, case_label, i, src, v, ft))
-        if failures:
-            print(f"\n*** {label} CROSS-VALIDATION GATE FAILED — no fixtures written ***")
-            for lbl, cl, i, src, got, truth in failures:
-                print(f"  {lbl}[{cl}][{i}]: {src}={got} vs mpmath={truth!r}")
-            sys.exit(1)
 
     def mp_kde_pt(x, h, data, kernel="gaussian"):
         """KDE density at x: (1/(n·h))·Σ K((x−x_i)/h), K(z)=e^(−z²/2)/√(2π)
@@ -950,7 +459,7 @@ def gen_density():
     grid_large = np.linspace(-1.0, 12.0, 30).tolist()
 
     def kde_case(label, data, bw_method, fixed_h, grid, kernel="gaussian"):
-        """Resolve scipy's bandwidth (unchanged from legacy), then compute mpmath
+        """Resolve scipy's bandwidth, then compute mpmath
         truth at `h=resolved_h` plus scipy & R cross-checks. Returns a record with
         an `_r_jobs` slice (one kde_manual job per grid point) batched by the caller.
         scipy's gaussian_kde has only the Gaussian kernel, and R's density() bins
@@ -1028,7 +537,7 @@ def gen_density():
             "xcheck_density": xcheck,
         })
 
-    _density_gate("kde", gate_rows)
+    _gate("kde", gate_rows)
     with open(os.path.join(OUT, "kde.json"), "w") as f:
         json.dump(kde_records, f, indent=1)
     print(f"wrote kde.json ({len(kde_records)} cases)")
@@ -1071,40 +580,28 @@ def gen_density():
     # (sqrt n = 3, 3 bins).
     for rule_str, n in (("sturges", 16), ("rice", 8), ("sqrt", 9)):
         hist_records.append(hist_record(rule_str, [float(i) for i in range(n)]))
+    # Scott and Freedman-Diaconis where the constant and the ddof of the sd
+    # decide the count, and on random normal samples.
+    rng = np.random.default_rng(20261222)
+    for data in ([0.0, 0.0, 0.0, 4.0, 5.0], [0.0, 1.0, 1.0, 5.0], [0.0, 0.0, 1.0, 2.0, 2.0, 2.0]):
+        for rule_str in ("scott", "fd"):
+            hist_records.append(hist_record(rule_str, data))
+    for n in (5, 10, 10, 10, 10, 20, 50, 200):
+        data = np.round(rng.normal(size=n), 6).tolist()
+        for rule_str in ("scott", "fd"):
+            hist_records.append(hist_record(rule_str, data))
 
-    _density_gate("histogram_auto", hist_gate_rows)
+    _gate("histogram_auto", hist_gate_rows)
     with open(os.path.join(OUT, "histogram_auto.json"), "w") as f:
         json.dump(hist_records, f, indent=1)
     print(f"wrote histogram_auto.json ({len(hist_records)} cases)")
 
 
 # ===========================================================================
-# Area: transforms (Class A/B) — three-source path (mpmath truth + scipy + R),
+# Area: transforms — three-source path (mpmath truth + scipy + R),
 # bespoke per-quantity fixture shapes (NOT the generic Quantity/check_grid grid).
 # ===========================================================================
 def gen_transform():
-    def _transform_gate(rows_with_sources):
-        """rows_with_sources: list of (name, desc, truth_mpf, {src: value}). Asserts
-        every present source matches truth within CONV_REL (abs floor CONV_ABS).
-        `None` source = engine n/a, skipped. Exits 1 before any fixture is written."""
-        failures = []
-        for name, desc, truth_mpf, srcs in rows_with_sources:
-            if truth_mpf is None:
-                continue
-            t = truth_mpf
-            ft = float(t)
-            floor = max(CONV_ABS, CONV_REL * abs(ft) if math.isfinite(ft) else CONV_ABS)
-            for src, v in srcs.items():
-                if v is None:
-                    continue
-                if abs(mp.mpf(v) - t) > floor:
-                    failures.append((name, desc, src, v, ft))
-        if failures:
-            print("\n*** TRANSFORM CROSS-VALIDATION GATE FAILED — no fixtures written ***")
-            for nm, desc, src, got, truth in failures:
-                print(f"  {nm}[{desc}]: {src}={got} vs mpmath={truth!r}")
-            sys.exit(1)
-
     def write_rankdata():
         # Ranks are EXACT (integers / half-integers), so scipy `rankdata` stays the
         # `expected` truth — mpmath adds nothing. R cross-checks average/min/max only;
@@ -1150,7 +647,7 @@ def gen_transform():
             for i, (sp_val, r_val) in enumerate(zip(rec["expected"], rec["xcheck"]["r"])):
                 gate_rows.append((f"rankdata/{rec['method']}", f"{rec['input']}#{i}",
                                   mp.mpf(sp_val), {"r": r_val}))
-        _transform_gate(gate_rows)
+        _gate("TRANSFORM", gate_rows)
 
         # Finalize: replace bare R values with {val, rel} provenance.
         for rec in records:
@@ -1192,12 +689,24 @@ def gen_transform():
                 records.append({"lambda": lam, "x": x, "expected": expected,
                                 "xcheck": {"scipy": {"val": sval,
                                                      "rel": _rel_err(sval, truth_mpf)}}})
+        # λ next to 0 and 2, and results close to f64::MAX with x^λ past it, where
+        # scipy returns ±inf (no cross-check there).
+        for lam, x in [(1e-12, 2.0), (-1e-9, 100.0), (1e-17, 0.1), (2.0 + 2**-51, 3.0),
+                       (1025.0, 2.0), (-1025.0, 0.5), (1033.0, 2.0), (3.5, 1e88), (-3.5, 1e-88)]:
+            with mp.workdps(400):  # x^λ − 1 cancels for tiny λ
+                truth_mpf = mp_boxcox(lam, x)
+            sval = float(sp_boxcox([x], lmbda=lam)[0])
+            sval = sval if math.isfinite(sval) else None
+            gate_rows.append(("boxcox", f"lam={lam},x={x}", truth_mpf, {"scipy": sval}))
+            records.append({"lambda": lam, "x": x, "expected": _f64(truth_mpf),
+                            "xcheck": {"scipy": {"val": sval,
+                                                 "rel": _rel_err(sval, truth_mpf)}}})
         # x<=0 rows: DomainError expected (expected=null); no truth, no gate.
         for x in [-1.0, 0.0]:
             records.append({"lambda": 1.0, "x": x, "expected": None,
                             "xcheck": {"scipy": {"val": None, "rel": None}}})
 
-        _transform_gate(gate_rows)
+        _gate("TRANSFORM", gate_rows)
         with open(os.path.join(OUT, "boxcox.json"), "w") as f:
             json.dump(records, f, indent=0)
         print(f"wrote boxcox.json ({len(records)} rows)")
@@ -1228,7 +737,19 @@ def gen_transform():
                 records.append({"lambda": lam, "x": x, "expected": expected,
                                 "xcheck": {"scipy": {"val": sval,
                                                      "rel": _rel_err(sval, truth_mpf)}}})
-        _transform_gate(gate_rows)
+        # As in write_boxcox: λ next to 0 and 2, and results close to f64::MAX.
+        for lam, x in [(1e-12, 1.0), (2.0 - 1e-12, -3.0), (2.0 + 2**-51, -1.0), (2.0 - 2**-52, -1e10),
+                       (1025.0, 1.0), (-1023.0, -1.0), (1e-300, 1e300), (3.5, 1e88), (-1.5, -1e88),
+                       (0.0, -1e150), (-4.2e-7, -1e132)]:
+            with mp.workdps(400):  # x^λ − 1 cancels for tiny λ
+                truth_mpf = mp_yeojohnson(lam, x)
+            sval = float(sp_yj([x], lmbda=lam)[0])
+            sval = sval if math.isfinite(sval) else None
+            gate_rows.append(("yeojohnson", f"lam={lam},x={x}", truth_mpf, {"scipy": sval}))
+            records.append({"lambda": lam, "x": x, "expected": _f64(truth_mpf),
+                            "xcheck": {"scipy": {"val": sval,
+                                                 "rel": _rel_err(sval, truth_mpf)}}})
+        _gate("TRANSFORM", gate_rows)
         with open(os.path.join(OUT, "yeojohnson.json"), "w") as f:
             json.dump(records, f, indent=0)
         print(f"wrote yeojohnson.json ({len(records)} rows)")
@@ -1288,17 +809,33 @@ def gen_transform():
                               for rv, t in zip(r_slice, truth)]},
             })
 
-        _transform_gate(gate_rows)
+        _gate("TRANSFORM", gate_rows)
         with open(os.path.join(OUT, "normal_scores.json"), "w") as f:
             json.dump(records, f, indent=0)
         print(f"wrote normal_scores.json ({len(records)} rows)")
 
     write_normal_scores()
 
+    def write_normal_scores_large():
+        # Scores of single ranks in tie-free data of length n, from the exact
+        # rational p = (r − 3/8)/(n + 1/4): the tail mass of the top ranks is far
+        # below the spacing of f64 next to 1.
+        records = []
+        for n in (10**4, 10**6):
+            for r in (1, 2, 40, n // 3, n // 2, n // 2 + 1, n - 1000, n - 39, n - 1, n):
+                p = (mp.mpf(r) - mp.mpf(3) / 8) / (n + mp.mpf(1) / 4)
+                records.append({"n": n, "rank": r,
+                                "expected": _f64(mp.sqrt(2) * mp.erfinv(2 * p - 1))})
+        with open(os.path.join(OUT, "normal_scores_large.json"), "w") as f:
+            json.dump(records, f, indent=0)
+        print(f"wrote normal_scores_large.json ({len(records)} rows)")
+
+    write_normal_scores_large()
+
     def write_quantile_normalize():
         # Bolstad 2003 column-rank-averaging normalization (3 columns, 4 rows),
         # recomputed in mpmath. scipy/R have no matching built-in → single-source
-        # (mpmath only), allowed per spec; no xcheck block.
+        # (mpmath only); no xcheck block.
         # col0=[2,4,3,5] sorted=[2,3,4,5]; col1=[1,4,4,4] sorted=[1,4,4,4];
         # col2=[3,6,4,8] sorted=[3,4,6,8]
         #   ref[0]=(2+1+3)/3=2, ref[1]=(3+4+4)/3=11/3, ref[2]=(4+4+6)/3=14/3, ref[3]=(5+4+8)/3=17/3
@@ -1431,10 +968,24 @@ def gen_transform():
                             "expected": [[None if t is None else _f64(t) for t in col]
                                          for col in truth],
                             "xcheck": xcheck, "xcheck_skipped": reason})
-        _transform_gate(gate_rows)
+        _gate("TRANSFORM", gate_rows)
         with open(os.path.join(OUT, "quantile_normalize_missing.json"), "w") as f:
             json.dump(records, f, indent=1)
         print(f"wrote quantile_normalize_missing.json ({len(records)} cases)")
+
+        # Stretched columns whose neighbouring values differ by more than
+        # f64::MAX, in the column and in the target; preprocessCore overflows
+        # there, so mpmath only.
+        huge = []
+        for label, matrix in [
+                ("wide_column", [[-1.7e308, 1.7e308, N, N, N], [-1.7e308, -1.0, 0.0, 1.0, 1.7e308]]),
+                ("wide_target", [[-1.7e308, -1.6e308, 1.5e308, 1.7e308], [N, -1.0, 3.0, 5.0]])]:
+            huge.append({"label": label, "matrix": matrix,
+                         "expected": [[None if t is None else _f64(t) for t in col]
+                                      for col in qn_mp(matrix)]})
+        with open(os.path.join(OUT, "quantile_normalize_huge.json"), "w") as f:
+            json.dump(huge, f, indent=1)
+        print(f"wrote quantile_normalize_huge.json ({len(huge)} cases)")
 
     write_quantile_normalize_missing()
 
@@ -1450,43 +1001,12 @@ def gen_descriptives():
     `src/descriptive.rs`, the other four at the accumulator layer
     (`src/accum/simple.rs`).
     """
-    def _desc_gate(items):
-        """items: (label, truth_mpf, {src: val}). Same gate as _htest_gate."""
-        failures = []
-        for label, truth_mpf, srcs in items:
-            if truth_mpf is None:
-                continue
-            t = truth_mpf
-            ft = float(t)
-            floor = max(CONV_ABS, CONV_REL * abs(ft) if math.isfinite(ft) else CONV_ABS)
-            for src, v in srcs.items():
-                if v is None:
-                    continue
-                if abs(mp.mpf(v) - t) > floor:
-                    failures.append((label, src, v, ft))
-        if failures:
-            print("\n*** DESCRIPTIVES CROSS-VALIDATION GATE FAILED — no fixtures written ***")
-            for label, src, got, truth in failures:
-                print(f"  {label}: {src}={got} vs mpmath={truth!r}")
-            sys.exit(1)
-
-    def _xc2(truth_mpf, scipy_val, r_val):
-        return {"scipy": {"val": scipy_val, "rel": _rel_err(scipy_val, truth_mpf)},
-                "r":     {"val": r_val,     "rel": _rel_err(r_val, truth_mpf)}}
-
     def _xc1(truth_mpf, scipy_val):
         return {"scipy": {"val": scipy_val, "rel": _rel_err(scipy_val, truth_mpf)}}
 
     # --- mpmath truth helpers ---
-    def mp_mean(xs_):
-        return mp.fsum([mp.mpf(x) for x in xs_]) / len(xs_)
-
-    def mp_var_sample(xs_):
-        m = mp_mean(xs_)
-        return mp.fsum([(mp.mpf(x) - m)**2 for x in xs_]) / (len(xs_) - 1)
-
     def mp_var_pop(xs_):
-        m = mp_mean(xs_)
+        m = _h_mean(xs_)
         return mp.fsum([(mp.mpf(x) - m)**2 for x in xs_]) / len(xs_)
 
     def mp_median(xs_):
@@ -1498,7 +1018,7 @@ def gen_descriptives():
 
     def mp_skewness(xs_):
         # Fisher–Pearson g1: m3/m2^(3/2), biased (scipy skew default, bias=True)
-        m = mp_mean(xs_)
+        m = _h_mean(xs_)
         n = len(xs_)
         ds = [mp.mpf(x) - m for x in xs_]
         m2 = mp.fsum([d**2 for d in ds]) / n
@@ -1507,7 +1027,7 @@ def gen_descriptives():
 
     def mp_kurtosis(xs_):
         # Fisher excess: m4/m2^2 − 3, biased (scipy kurtosis default, bias=True)
-        m = mp_mean(xs_)
+        m = _h_mean(xs_)
         n = len(xs_)
         ds = [mp.mpf(x) - m for x in xs_]
         m2 = mp.fsum([d**2 for d in ds]) / n
@@ -1517,13 +1037,13 @@ def gen_descriptives():
     def mp_cov(xs_, ys_):
         # sample covariance, ddof=1
         n = len(xs_)
-        mx, my = mp_mean(xs_), mp_mean(ys_)
+        mx, my = _h_mean(xs_), _h_mean(ys_)
         dx = [mp.mpf(x) - mx for x in xs_]
         dy = [mp.mpf(y) - my for y in ys_]
         return mp.fsum([a * b for a, b in zip(dx, dy)]) / (n - 1)
 
     def mp_pearson(xs_, ys_):
-        mx, my = mp_mean(xs_), mp_mean(ys_)
+        mx, my = _h_mean(xs_), _h_mean(ys_)
         dx = [mp.mpf(x) - mx for x in xs_]
         dy = [mp.mpf(y) - my for y in ys_]
         sxy = mp.fsum([a * b for a, b in zip(dx, dy)])
@@ -1560,8 +1080,8 @@ def gen_descriptives():
     gate = []
     unary_records = []
     for tag, v in [("v1", v1), ("v2", v2), ("v3", v3)]:
-        t_mean  = mp_mean(v)
-        t_vs    = mp_var_sample(v)
+        t_mean  = _h_mean(v)
+        t_vs    = _h_var1(v)
         t_vp    = mp_var_pop(v)
         t_sds   = mp.sqrt(t_vs)
         t_sdp   = mp.sqrt(t_vp)
@@ -1599,12 +1119,12 @@ def gen_descriptives():
             "skewness":   _f64(t_skew),
             "kurtosis":   _f64(t_kurt),
             "xcheck": {
-                "mean":       _xc2(t_mean, sp_mean, R[f"{tag}_mean"]),
-                "var_sample": _xc2(t_vs,   sp_vs,   R[f"{tag}_var"]),
+                "mean":       _xc(t_mean, sp_mean, R[f"{tag}_mean"]),
+                "var_sample": _xc(t_vs,   sp_vs,   R[f"{tag}_var"]),
                 "var_pop":    _xc1(t_vp,   sp_vp),
-                "sd_sample":  _xc2(t_sds,  sp_sds,  R[f"{tag}_sd"]),
+                "sd_sample":  _xc(t_sds,  sp_sds,  R[f"{tag}_sd"]),
                 "sd_pop":     _xc1(t_sdp,  sp_sdp),
-                "median":     _xc2(t_med,  sp_med,  R[f"{tag}_median"]),
+                "median":     _xc(t_med,  sp_med,  R[f"{tag}_median"]),
                 "skewness":   _xc1(t_skew, sp_skew),
                 "kurtosis":   _xc1(t_kurt, sp_kurt),
             },
@@ -1623,12 +1143,12 @@ def gen_descriptives():
         "cov":     _f64(t_cov),
         "pearson": _f64(t_pea),
         "xcheck": {
-            "cov":     _xc2(t_cov, sp_cov, R["bin_cov"]),
-            "pearson": _xc2(t_pea, sp_pea, R["bin_pearson"]),
+            "cov":     _xc(t_cov, sp_cov, R["bin_cov"]),
+            "pearson": _xc(t_pea, sp_pea, R["bin_pearson"]),
         },
     }
 
-    _desc_gate(gate)
+    _gate("DESCRIPTIVES", gate)
 
     fixture = {"unary": unary_records, "binary": [binary_record]}
     with open(os.path.join(OUT, "descriptives.json"), "w") as f:
@@ -1637,181 +1157,9 @@ def gen_descriptives():
 
 
 # ===========================================================================
-# Area: studentized range — its own driver, not `generate_three_source`: one
-# truth value costs minutes (accuracy_sweep.StudentizedRangeT), so the truth
-# runs on SR_WORKERS processes and is cached per point, and the scipy/R gate
-# applies only where each of them is accurate (see `gen_studentized_range`).
-# ===========================================================================
-SR_K = [1.5, 2.0, 3.0, 20.0, 100.0]
-SR_DF = [0.5, 2.0, 30.0, 1e3, math.inf]
-SR_TARGETS = [1e-10, 1e-3, 0.5]  # nominal sf at the grid's q
-SR_WORKERS = 4
-# R `ptukey` gates only from df = 30 on, at this relative tolerance: there its
-# worst error on the grid is 7e-7 (k = 100, df = ∞), while at df = 2 it is off
-# by orders of magnitude (k = 100, sf 2.1e-13 for a true 1e-3).
-SR_R_DF = 30
-SR_R_REL = 1e-5
-SR_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".accuracy_cache",
-                        "studentized_range_oracle.json")
-
-
-def _sr_df_json(df):
-    """df as a fixture row carries it: ∞ as 0.0 (JSON has no ∞, and df = 0 is
-    invalid, so it is unambiguous). Mirrors `sr` in tests/dist_oracle.rs —
-    change together."""
-    return 0.0 if df == math.inf else df
-
-
-def _sr_df_r(df):
-    """df as R gets it: ∞ as 1e300, where `ptukey` uses its df = ∞ formula (it
-    does above 25000). Mirrors the `ptukey` entries of gen_oracle.R — change
-    together."""
-    return 1e300 if df == math.inf else df
-
-
-def _sr_job(job):
-    """One truth job in a worker: ("full", k, df, q) → cdf, sf, pdf at q;
-    ("step", k, df, q) → sf, pdf. Values as mpf strings, exact in the cache."""
-    from accuracy_sweep import StudentizedRangeT
-    kind, k, df, q = job
-    T = StudentizedRangeT()
-    P = [k, mp.inf if df == math.inf else df]
-    t0 = time.time()
-    names = ("cdf", "sf", "pdf") if kind == "full" else ("sf", "pdf")
-    return job, {n: str(getattr(T, n)(P, q)) for n in names}, time.time() - t0
-
-
-def _sr_truth(jobs, cache):
-    """Compute the `jobs` not in `cache`; each result is saved to SR_CACHE as it
-    arrives, so an interrupted run resumes."""
-    todo = [j for j in jobs if repr(j) not in cache]
-    print(f"  truth: {len(jobs) - len(todo)} cached, {len(todo)} to compute", flush=True)
-    t0 = time.time()
-    with multiprocessing.Pool(SR_WORKERS) as pool:
-        for i, (job, vals, dt) in enumerate(pool.imap_unordered(_sr_job, todo), 1):
-            cache[repr(job)] = vals
-            tmp = SR_CACHE + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(cache, f, indent=0)
-            os.replace(tmp, SR_CACHE)
-            print(f"  [{i}/{len(todo)}] {job}: {dt:.0f} s (elapsed {time.time() - t0:.0f} s)", flush=True)
-
-
-def gen_studentized_range():
-    """Fixtures dist_studentizedrange_{pdf,cdf,sf,ppf,isf}: rows [k, df, x] over
-    SR_K × SR_DF × SR_TARGETS. q is scipy's isf at the target, except the upper
-    tail (target ≤ 0.05) at df < 2, where scipy's deep tail is off by orders of
-    magnitude (k = 2, df = 1: its isf(1e-10) has true sf 1.2e-4) and q is the
-    Bonferroni bound √2·t_df.isf(t/(k(k−1))). Truth: mpmath cdf, sf and pdf at
-    q, and the point is labelled with those, not the target. ppf and isf rows
-    take the f64 truth cdf and sf as input; their expected q is one Newton step
-    from q on the mpmath sf and pdf, since rounding the probability moves the
-    root. At target 1e-10 the ppf input `p ≈ 1 − 1e-10` moves the sf by up to
-    5.5e-7 relative, and those rows take a second step on a new mpmath sf and
-    pdf. The gate, where both tails ≥ 1e-3: scipy (CONV_REL) where df < 1e5 or
-    df = ∞, except at a Bonferroni q, and its pdf only for k ≥ 2 (NaN below);
-    R `ptukey` (lower and upper tail, SR_R_REL) where k ≥ 2 and
-    SR_R_DF ≤ df ≤ 25000 or df = ∞ (scipy and R use their df = ∞ formula past
-    those df). The quantile
-    rows carry the cdf and sf rows' xcheck: the quantile is checked through
-    `ptukey` at the truth quantile, never through `qtukey`."""
-    t_start = time.time()
-    cache = {}
-    if os.path.exists(SR_CACHE):
-        with open(SR_CACHE) as f:
-            cache = json.load(f)
-    points = []
-    for k in SR_K:
-        for df in SR_DF:
-            for t in SR_TARGETS:
-                if df < 2 and t <= 0.05:
-                    q = math.sqrt(2) * float(st.t(df).isf(t / (k * (k - 1))))
-                else:
-                    q = float(st.studentized_range(k, df).isf(t))
-                if not (math.isfinite(q) and q > 0):
-                    sys.exit(f"studentized_range: no q for k={k}, df={df}, target={t}: {q}")
-                points.append((k, df, t, q))
-    _sr_truth([("full", k, df, q) for k, df, _, q in points], cache)
-    truth = {}
-    for k, df, t, q in points:
-        v = {n: mp.mpf(s) for n, s in cache[repr(("full", k, df, q))].items()}
-        p = _f64(v["cdf"])
-        v["q_ppf"] = q + (v["sf"] - (1 - mp.mpf(p))) / v["pdf"]
-        v["q_isf"] = q + (v["sf"] - mp.mpf(_f64(v["sf"]))) / v["pdf"]
-        truth[(k, df, q)] = v
-    second = [("step", k, df, float(truth[(k, df, q)]["q_ppf"])) for k, df, t, q in points if t == 1e-10]
-    _sr_truth(second, cache)
-    for _, k, df, q1 in second:
-        q = next(pq for pk, pdf_, pt, pq in points if (pk, pdf_, pt) == (k, df, 1e-10))
-        v = truth[(k, df, q)]
-        s = {n: mp.mpf(x) for n, x in cache[repr(("step", k, df, q1))].items()}
-        v["q_ppf"] = q1 + (s["sf"] - (1 - mp.mpf(_f64(v["cdf"])))) / s["pdf"]
-
-    # Cross-check values: scipy at every point, R where it applies.
-    r_jobs, r_index = [], []
-    xc = {}
-    for k, df, t, q in points:
-        d = st.studentized_range(k, df)
-        xc[(k, df, q)] = {"scipy": {n: _f64(getattr(d, n)(q)) for n in ("cdf", "sf", "pdf")},
-                          "r": {"cdf": None, "sf": None, "pdf": None}}
-        if k >= 2 and (SR_R_DF <= df <= 25000 or df == math.inf):
-            for n, fn in (("cdf", "ptukey"), ("sf", "ptukey_upper")):
-                r_jobs.append({"func": fn, "args": [q, k, _sr_df_r(df)]})
-                r_index.append(((k, df, q), n))
-    for (key, n), rv in zip(r_index, _run_r(r_jobs)):
-        xc[key]["r"][n] = rv
-
-    failures = []
-    for k, df, t, q in points:
-        v = truth[(k, df, q)]
-        if abs(v["cdf"] + v["sf"] - 1) > 1e-17:
-            failures.append(((k, df, q), "cdf + sf − 1", float(v["cdf"] + v["sf"] - 1), 0.0))
-        if min(v["cdf"], v["sf"]) < 1e-3 * (1 - 1e-6):
-            continue
-        srcs = []
-        if (df < 1e5 or df == math.inf) and not (df < 2 and t <= 0.05):
-            srcs.append("scipy")
-        if k >= 2 and (SR_R_DF <= df <= 25000 or df == math.inf):
-            srcs.append("r")
-        for src in srcs:
-            for n in ("cdf", "sf", "pdf"):
-                got = xc[(k, df, q)][src][n]
-                if n == "pdf" and (src == "r" or k < 2):
-                    continue
-                tol = SR_R_REL if src == "r" else CONV_REL
-                if got is None or abs(mp.mpf(got) - v[n]) > max(CONV_ABS, tol * abs(float(v[n]))):
-                    failures.append(((k, df, q), f"{src} {n}", got, float(v[n])))
-    if failures:
-        print("\n*** CROSS-VALIDATION GATE FAILED — no fixtures written ***")
-        for key, what, got, want in failures:
-            print(f"  (k, df, q) = {key}: {what} = {got} vs mpmath {want!r}")
-        sys.exit(1)
-
-    rows = {n: [] for n in ("pdf", "cdf", "sf", "ppf", "isf")}
-    for k, df, t, q in points:
-        v, x = truth[(k, df, q)], xc[(k, df, q)]
-        stamp = lambda n: {s: {"val": x[s][n], "rel": _rel_err(x[s][n], v[n])} for s in ("scipy", "r")}
-        dfj = _sr_df_json(df)
-        for n in ("pdf", "cdf", "sf"):
-            rows[n].append({"args": [k, dfj, q], "expected": _f64(v[n]), "tier": "bulk", "band": None,
-                            "xcheck": stamp(n)})
-        for n, src, prob in (("ppf", "cdf", _f64(v["cdf"])), ("isf", "sf", _f64(v["sf"]))):
-            tier = "tail" if (prob < TAIL_LO or prob > 1 - TAIL_LO) else "bulk"
-            rows[n].append({"args": [k, dfj, prob], "expected": _f64(v["q_" + n]), "tier": tier,
-                            "band": TAIL_BANDS.get(f"dist_studentizedrange_{n}") if tier == "tail" else None,
-                            "xcheck": stamp(src)})
-    for n, recs in rows.items():
-        with open(os.path.join(OUT, f"dist_studentizedrange_{n}.json"), "w") as f:
-            json.dump(recs, f, indent=0)
-        n_tail = sum(1 for r in recs if r["tier"] == "tail")
-        print(f"wrote dist_studentizedrange_{n}.json ({len(recs)} rows, {n_tail} tail)")
-    print(f"studentized_range: total {time.time() - t_start:.0f} s")
-
-
-# ===========================================================================
-# Area: htest fits — one-sided p-values, the exact binomial test and the new
-# effect sizes of the fit types. Writes only htest_sides.json,
-# htest_binom.json and htest_effects.json.
+# Area: htest fits — one-sided p-values, the exact binomial test, the new
+# effect sizes of the fit types and the Wald interval. Writes only
+# htest_sides.json, htest_binom.json, htest_effects.json and htest_prop_ci.json.
 # ===========================================================================
 SIDES = ["less", "greater", "two_sided"]   # list index = the R `ALT` code in gen_oracle.R
 
@@ -1898,9 +1246,6 @@ def _binom_truth(x, n, p0, side):
 
 
 def gen_htest_fits():
-    def _xc(truth_mpf, scipy_val, r_val):
-        return {"scipy": {"val": scipy_val, "rel": _rel_err(scipy_val, truth_mpf)},
-                "r":     {"val": r_val,     "rel": _rel_err(r_val, truth_mpf)}}
     def fsp(v):
         try:
             v = float(v)
@@ -2084,6 +1429,27 @@ def gen_htest_fits():
         print(f"wrote {name}.json ({len(rr)} rows)")
 
 
+def gen_htest_prop_ci():
+    """Wald interval p̂ ∓ z·√(p̂(1 − p̂)/n), clipped to [0, 1]: the definition in
+    mpmath, statsmodels as the cross-check."""
+    from statsmodels.stats.proportion import proportion_confint
+    cases = []
+    for x, n in [(0, 20), (1, 20), (19, 20), (20, 20), (7, 20), (40, 100), (1, 1), (3, 10**6)]:
+        for level in (0.5, 0.95, 0.99):
+            p, z = mp.mpf(x) / n, mp.sqrt(2) * mp.erfinv(mp.mpf(level))
+            half = z * mp.sqrt(p * (1 - p) / n)
+            lo, hi = max(mp.mpf(0), p - half), min(mp.mpf(1), p + half)
+            sm = proportion_confint(x, n, alpha=1 - level, method="normal")
+            for t, v in zip((lo, hi), sm):
+                if abs(mp.mpf(float(v)) - t) > CONV_REL * abs(t):
+                    sys.exit(f"HTEST_PROP_CI GATE FAILED — no fixture written: {x}/{n} {level} {sm} {lo} {hi}")
+            cases.append({"x": x, "n": n, "level": level, "lower": float(lo), "upper": float(hi),
+                          "statsmodels": [float(v) for v in sm]})
+    with open(os.path.join(OUT, "htest_prop_ci.json"), "w") as f:
+        json.dump({"cases": cases}, f, indent=0)
+    print(f"wrote htest_prop_ci.json ({len(cases)} rows)")
+
+
 # ===========================================================================
 # Area: htest_perm — permutation p-values of the htest fits. Writes only
 # htest_perm.json. The published draw stream (Philox4x32-10 keyed by
@@ -2237,8 +1603,12 @@ def _perm_p(stats, side):
     ts = [o(t) for t in stats]
     t0 = ts[0]
     tol = 0 if not isinstance(t0, mp.mpf) else mp.mpf("1e-40") * max(1, abs(t0))
-    count = sum(1 for t in ts if t >= t0 - tol)
-    return count / len(ts), (float(max(ts[1:])) if len(ts) > 1 else -math.inf)
+    # A NaN draw (no spread) counts as extreme and makes the largest +inf.
+    count = sum(1 for t in ts if t != t or t >= t0 - tol)
+    rest = ts[1:]
+    if any(t != t for t in rest):
+        return count / len(ts), math.inf
+    return count / len(ts), (float(max(rest)) if rest else -math.inf)
 
 
 def gen_htest_perm():
@@ -2285,7 +1655,9 @@ def gen_htest_perm():
         for side in sides:
             p, null_max = _perm_p(stats, side)
             cases.append({"test": test, **data, "side": side, "n_perm": n_perm, "seed": seed,
-                          "n_draws": B, "exact": False, "expected": p, "null_max": null_max,
+                          "n_draws": B, "exact": False, "expected": p,
+                          "null_max": None if null_max == math.inf else null_max,
+                          "failed": sum(1 for t in stats[1:] if t != t),
                           "scipy": None, **(extra or {})})
 
     # Data are full-precision normal draws: short decimals make distinct draws
@@ -2352,6 +1724,60 @@ def gen_htest_perm():
     table_case([[3, 1, 4], [1, 5, 2]], 2000, 9)
     table_case([[5, 1], [2, 6]], 2000, 10)
 
+    def ranksum_case(a, b, n_perm, seed):
+        pool = a + b
+        # Midranks as exact rationals; U_A − nA·nB/2 of each draw.
+        ranks = [Fraction(sum(1 for y in pool if y < x) * 2 + sum(1 for y in pool if y == x) + 1, 2)
+                 for x in pool]
+        na, nb = len(a), len(b)
+        shift = Fraction(na * (na + 1) + na * nb, 2)
+        def stat(idx):
+            return sum(ranks[i] for i in idx[:na]) - shift
+        shuffle_case("ranksum", len(pool), n_perm, seed, stat, {"a": a, "b": b})
+    ranksum_case(normals(5), normals(7, 0.8), 999, 7)
+    ranksum_case([float(v) for v in rng.integers(0, 40, 300)],
+                 [float(v) for v in rng.integers(2, 45, 400)], 999, 7)
+
+    def bm_case(a, b, n_perm, seed):
+        pool = a + b
+        def stat(idx):
+            s = [pool[i] for i in idx]
+            t = _bm_truth(s[:len(a)], s[len(a):])[0]
+            return mp.nan if t is None else t
+        shuffle_case("bm", len(pool), n_perm, seed, stat, {"a": a, "b": b})
+    bm_case(normals(8), normals(9, 0.4), 999, 11)
+    # Some splits are all tied, some separated: those draws are NaN.
+    bm_case([1.0, 1.0, 2.0], [1.0, 2.0, 2.0], 20, 3)
+
+    def ks2_case(a, b, n_perm, seed):
+        # The null holds the side's own statistic (exact rationals), tested upward.
+        pool, na = a + b, len(a)
+        draws = [_draw_permutation(len(pool), d, seed) for d in range(n_perm)]
+        for side in SIDES:
+            stats = [Fraction(_ks2_dmn([pool[i] for i in idx[:na]], [pool[i] for i in idx[na:]], side),
+                              na * len(b)) for idx in draws]
+            p, null_max = _perm_p(stats, "greater")
+            cases.append({"test": "ks2", "a": a, "b": b, "side": side, "n_perm": n_perm,
+                          "seed": seed, "n_draws": n_perm, "exact": False, "expected": p,
+                          "null_max": null_max, "failed": 0, "scipy": None})
+    ks2_case([float(v) for v in rng.integers(0, 6, 10)], [float(v) for v in rng.integers(1, 8, 12)], 999, 5)
+
+    def rank_cor_cases(a, b, n_perm, seed):
+        # Doubled midranks; S over all pairs of the re-paired sample.
+        ra, rb = ([2 * sum(y < x for y in v) + sum(y == x for y in v) for x in v] for v in (a, b))
+        n = len(a)
+        def s_stat(idx):
+            y = [rb[i] for i in idx]
+            return sum(((ra[i] > ra[k]) - (ra[i] < ra[k])) * ((y[i] > y[k]) - (y[i] < y[k]))
+                       for i in range(n) for k in range(i))
+        shuffle_case("spearman", n, n_perm, seed, lambda idx: _p_t_cor(ra, [rb[i] for i in idx]), {"a": a, "b": b})
+        shuffle_case("kendall", n, n_perm, seed, s_stat, {"a": a, "b": b})
+    xr = normals(11)
+    rank_cor_cases(xr, [0.5 * u + v for u, v in zip(xr, normals(11))], 999, 13)
+    # Ties within both samples and joint ones.
+    xt = [float(v) for v in rng.integers(0, 6, 20)]
+    rank_cor_cases(xt, [float(u + v) for u, v in zip(xt, rng.integers(0, 9, 20))], 999, 14)
+
     failures = [(c["test"], c["side"], c["expected"], c["scipy"]) for c in cases
                 if c["scipy"] is not None and abs(c["scipy"] - c["expected"]) > 1e-12]
     if failures:
@@ -2365,10 +1791,782 @@ def gen_htest_perm():
 
 
 # ===========================================================================
+# Area: htest_rank — the rank tests. One section per test; each writes its own
+# fixture. Truth is from the definition: exact counts in Python integers (the
+# Gaussian binomial), the normal p at 50 digits in mpmath. R and scipy are
+# cross-checks at CONV_REL.
+# ===========================================================================
+def _qbinom_counts(m, n):
+    """Counts of each value of U for sizes m, n: coefficients of the Gaussian
+    binomial [m+n choose m]_q, in exact integers."""
+    k, lo = max(m, n), min(m, n)
+    c = [1] + [0] * (m * n)
+    for i in range(1, lo + 1):
+        for j in range(m * n, k + i - 1, -1):
+            c[j] -= c[j - k - i]
+        for j in range(i, m * n + 1):
+            c[j] += c[j - i]
+    return c
+
+
+def _u_pairs(a, b):
+    """2·U of A from the definition: 2·#{a > b} + #{a = b}."""
+    return sum(2 * (x > y) + (x == y) for x in a for y in b)
+
+
+def _ranksum_truth(a, b, side):
+    na, nb = len(a), len(b)
+    u2 = _u_pairs(a, b)
+    u = mp.mpf(u2) / 2
+    pooled = a + b
+    tie = sum(t ** 3 - t for t in (pooled.count(v) for v in set(pooled)))
+    exact = tie == 0 and na * nb * min(na, nb) <= 125_000   # EXACT_MAX_WORK of src/htest/rank.rs
+    if exact:
+        c = _qbinom_counts(na, nb)
+        tot = sum(c)
+        lo, hi = mp.mpf(sum(c[:u2 // 2 + 1])) / tot, mp.mpf(sum(c[u2 // 2:])) / tot
+        p = {"less": lo, "greater": hi, "two_sided": min(1, 2 * min(lo, hi))}[side]
+        return u2, float(u), exact, p
+    N = na + nb
+    if tie == N ** 3 - N:
+        return u2, float(u), exact, mp.mpf("nan")
+    z = u - mp.mpf(na * nb) / 2
+    var = mp.mpf(na * nb) / 12 * ((N + 1) - mp.mpf(tie) / (N * (N - 1)))
+    cc = {"two_sided": (z > 0) - (z < 0), "greater": 1, "less": -1}[side] * mp.mpf("0.5")
+    zs = (z - cc) / mp.sqrt(var)
+    hi, lo = mp.erfc(zs / mp.sqrt(2)) / 2, mp.erfc(-zs / mp.sqrt(2)) / 2
+    p = {"less": lo, "greater": hi, "two_sided": min(1, 2 * min(lo, hi))}[side]
+    return u2, float(u), exact, p
+
+
+def gen_htest_rank():
+    mp.mp.dps = 50
+    rng = np.random.default_rng(20261214)
+    def normals(n, mean=0.0):
+        return [float(v) for v in rng.normal(mean, 1.0, n)]
+    def ties(n, hi):
+        return [float(v) for v in rng.integers(0, hi, n)]
+
+    a49, b30 = normals(49), normals(30, 0.3)
+    b30_tie = list(b30); b30_tie[0] = a49[0]
+    cases = [
+        (normals(5), normals(7, 0.8)),
+        (a49, b30),
+        (normals(50), normals(30, 0.3)),
+        (a49, b30_tie),
+        ([1.0] * 8, [1.0] * 8),
+        ([float(v) for v in range(100, 120)], [float(v) for v in range(20)]),
+        ([float(v) for v in range(50, 99)], [float(v) for v in range(1, 50)]),
+        (ties(300, 40), [float(v) + 0.0 for v in rng.integers(2, 45, 400)]),
+        (normals(100), normals(5, 1.0)),
+        (normals(60), normals(55, 0.5)),
+    ]
+
+    jobs, rows = [], []
+    for a, b in cases:
+        for side in SIDES:
+            u2, u, exact, p = _ranksum_truth(a, b, side)
+            alt = SIDES.index(side)
+            jobs.append({"func": "wilcox_alt", "args": [alt, int(exact), len(a)] + a + b})
+            sm = "exact" if exact else "asymptotic"
+            alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}[side]
+            sp = float(st.mannwhitneyu(a, b, alternative=alts, method=sm, use_continuity=True).pvalue)
+            rows.append({"a": a, "b": b, "side": side, "u": u, "exact": exact,
+                         "p": float(p), "scipy_p": None if math.isnan(sp) else sp, "_truth": p})
+    # The R statistic is W = U of A.
+    stat_jobs = [{"func": "wilcox_stat", "args": [len(a), *a, *b]} for a, b in cases]
+    rv = _run_r(jobs + stat_jobs)
+    for row, r in zip(rows, rv):
+        row["r_p"] = r
+    stat_r = rv[len(jobs):]
+
+    effects, ejobs = [], []
+    for idx in (0, 3, 7):
+        a, b = cases[idx]
+        u2 = _u_pairs(a, b)
+        pairs = len(a) * len(b)
+        effects.append({"a": a, "b": b, "ps": float(Fraction(u2, 2 * pairs)),
+                        "rb": float(Fraction(u2 - pairs, pairs))})
+        ejobs.append({"func": "p_superiority", "args": [len(a), *a, *b]})
+        ejobs.append({"func": "rank_biserial", "args": [len(a), *a, *b]})
+    ev = _run_r(ejobs)
+    for i, e in enumerate(effects):
+        e["r_ps"], e["r_rb"] = ev[2 * i], ev[2 * i + 1]
+
+    failures = []
+    for row in rows:
+        t = row["_truth"]
+        all_tied = math.isnan(float(t))
+        for src in ("scipy_p", "r_p"):
+            v = row[src]
+            if all_tied:
+                if row["side"] == "two_sided" and v is not None:
+                    failures.append((row["side"], src, v, "expected NaN"))
+                continue
+            if v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t):
+                failures.append((len(row["a"]), len(row["b"]), row["side"], src, v, float(t)))
+    for (a, b), r in zip(cases, stat_r):
+        if abs(r - _u_pairs(a, b) / 2) > 0:
+            failures.append(("U", len(a), len(b), r))
+    for e in effects:
+        for k, rk in (("ps", "r_ps"), ("rb", "r_rb")):
+            if e[rk] is None or abs(e[rk] - e[k]) > 1e-12 * max(1.0, abs(e[k])):
+                failures.append(("effect", k, e[k], e[rk]))
+    if failures:
+        print("\n*** HTEST_RANK GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    # The exact two-sided p is the exact null, checked in tests/accuracy.rs
+    # (mannwhitney.sf); the one-sided rows stay, for the side mapping.
+    rows = [row for row in rows if not (row["exact"] and row["side"] == "two_sided")]
+    for row in rows:
+        row.pop("_truth")
+        if math.isnan(row["p"]):
+            row["p"] = None
+    with open(os.path.join(OUT, "htest_ranksum.json"), "w") as f:
+        json.dump({"rows": rows, "effects": effects}, f, indent=0)
+    print(f"wrote htest_ranksum.json ({len(rows)} rows, {len(effects)} effects)")
+
+
+def _bm_truth(a, b):
+    """Brunner–Munzel (2000) from the definition with exact midranks: (stat, df,
+    p_hat, se) in mpmath, the first, second and fourth None where both rank
+    variances are 0."""
+    na, nb = len(a), len(b)
+    def mid(x, pool):
+        return Fraction(2 * sum(1 for y in pool if y < x) + sum(1 for y in pool if y == x) + 1, 2)
+    pool = a + b
+    xa = [mid(x, pool) - mid(x, a) for x in a]
+    xb = [mid(x, pool) - mid(x, b) for x in b]
+    ma, mb = sum(xa) / na, sum(xb) / nb
+    p_hat = mp.mpf(ma.numerator) / ma.denominator / nb
+    if len(set(xa)) == 1 and len(set(xb)) == 1:
+        return None, None, p_hat, None
+    sa = mp.mpf(sum((v - ma) ** 2 for v in xa).numerator) / sum((v - ma) ** 2 for v in xa).denominator / (na - 1)
+    sb = mp.mpf(sum((v - mb) ** 2 for v in xb).numerator) / sum((v - mb) ** 2 for v in xb).denominator / (nb - 1)
+    N = na + nb
+    diff = (ma + Fraction(na + 1, 2)) - (mb + Fraction(nb + 1, 2))
+    va, vb = na * sa, nb * sb
+    stat = na * nb * mp.mpf(diff.numerator) / diff.denominator / (N * mp.sqrt(va + vb))
+    df = (va + vb) ** 2 / (va ** 2 / (na - 1) + vb ** 2 / (nb - 1))
+    se = mp.sqrt(sa / (na * nb ** 2) + sb / (na ** 2 * nb))
+    return stat, df, p_hat, se
+
+
+def gen_htest_bm():
+    mp.mp.dps = 50
+    rng = np.random.default_rng(20261215)
+    def normals(n, mean=0.0):
+        return [float(v) for v in rng.normal(mean, 1.0, n)]
+    cases = [
+        (normals(8), normals(9, 0.4)),
+        ([float(v) for v in rng.integers(0, 12, 15)], [float(v) for v in rng.integers(2, 14, 12)]),
+        (normals(30), normals(40, 0.3)),
+        (normals(1000), normals(800, 0.1)),
+        ([float(v) for v in range(6, 11)], [float(v) for v in range(1, 6)]),
+        ([float(v) for v in range(1, 6)], [float(v) for v in range(6, 11)]),
+        ([2.0] * 6, [2.0] * 6),
+    ]
+    # R's side codes: its less/greater are this crate's greater/less.
+    r_side = {"less": "greater", "greater": "less", "two_sided": "two_sided"}
+    jobs, rows = [], []
+    for a, b in cases:
+        stat, df, p_hat, se = _bm_truth(a, b)
+        if stat is None:
+            ci = (None, None)
+        else:
+            h = _h_t_crit(0.95, df) * se
+            ci = (max(mp.mpf(0), p_hat - h), min(mp.mpf(1), p_hat + h))
+        for side in SIDES:
+            p = None if stat is None else _h_t_side(stat, df, side)
+            jobs.append({"func": "bm_alt", "args": [SIDES.index(r_side[side]), len(a)] + a + b})
+            sp = None
+            if stat is not None:
+                alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}[side]
+                sp = float(st.brunnermunzel(a, b, alternative=alts).pvalue)
+            rows.append({"a": a, "b": b, "side": side,
+                         "stat": None if stat is None else float(stat),
+                         "df": None if df is None else float(df),
+                         "p": None if p is None else float(p), "p_hat": float(p_hat),
+                         "ci_lo": None if ci[0] is None else float(ci[0]),
+                         "ci_hi": None if ci[1] is None else float(ci[1]),
+                         "scipy_p": None if sp is None or math.isnan(sp) else sp, "_p": p, "_ci": ci})
+    ci_jobs = [{"func": f, "args": [len(a)] + a + b} for a, b in cases for f in ("bm_ci_lo", "bm_ci_hi")]
+    rv = _run_r(jobs + ci_jobs)
+    for row, r in zip(rows, rv):
+        row["r_p"] = r
+    rci = rv[len(jobs):]
+    for i, row in enumerate(rows):
+        row["r_ci_lo"], row["r_ci_hi"] = rci[2 * (i // 3)], rci[2 * (i // 3) + 1]
+    failures = []
+    def bad(v, t):
+        return v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t)
+    for row in rows:
+        t = row["_p"]
+        if t is None:
+            continue
+        for src in ("scipy_p", "r_p"):
+            if bad(row[src], t):
+                failures.append((len(row["a"]), len(row["b"]), row["side"], src, row[src], float(t)))
+        # R's CI is unclipped: gated where the truth is strictly inside [0, 1].
+        for src, k in (("r_ci_lo", 0), ("r_ci_hi", 1)):
+            tc = row["_ci"][k]
+            if 0 < tc < 1 and bad(row[src], tc):
+                failures.append((len(row["a"]), len(row["b"]), src, row[src], float(tc)))
+    if failures:
+        print("\n*** HTEST_BM GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    for row in rows:
+        row.pop("_p"); row.pop("_ci")
+        for k in ("r_p", "r_ci_lo", "r_ci_hi"):
+            if row["stat"] is None:
+                row[k] = None
+    with open(os.path.join(OUT, "htest_bm.json"), "w") as f:
+        json.dump({"rows": rows}, f, indent=0)
+    print(f"wrote htest_bm.json ({len(rows)} rows)")
+
+
+def _ks2_dmn(a, b, side):
+    """m·n times D⁺, D⁻ or D from the ECDF definition, compared at every
+    distinct pooled value (exact integers)."""
+    m, n = len(a), len(b)
+    sa, sb = sorted(a), sorted(b)
+    diffs = [n * bisect_right(sa, v) - m * bisect_right(sb, v) for v in set(a + b)]
+    return {"greater": max(diffs), "less": max(-d for d in diffs),
+            "two_sided": max(abs(d) for d in diffs)}[side]
+
+
+def _ks2_exact(a, b, side, dmn):
+    """P(m·n·D ≥ dmn) exactly: the share of the C(m+n, m) lattice paths that touch
+    a violating point at a tie-group end, counted in Python integers."""
+    m, n = len(a), len(b)
+    pool = sorted(a + b)
+    ends = {k + 1 for k in range(len(pool)) if k + 1 == len(pool) or pool[k] != pool[k + 1]}
+    def hit(i, j):
+        d = i * n - j * m
+        return (i + j) in ends and {"greater": d, "less": -d, "two_sided": abs(d)}[side] >= dmn
+    c = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        for j in range(n + 1):
+            if hit(i, j):
+                c[i][j] = math.comb(i + j, i)
+            elif i + j:
+                c[i][j] = (c[i - 1][j] if i else 0) + (c[i][j - 1] if j else 0)
+    return Fraction(c[m][n], math.comb(m + n, m))
+
+
+def _ks2_large_rows():
+    """Large samples without ties, a = step_a·i and b = step_b·j + ½ + shift, p from
+    R's exact count: a smaller sample below `ROUGH_SIZE` of src/htest/ks/two_sample.rs,
+    a cost below `WALK_MAX`, and one above it, where the crate takes its large-sample
+    form."""
+    rows, jobs = [], []
+    for m, n, step_a, step_b, shift, side, exact in [
+        (300, 40_000, 400, 3, 9000, "two_sided", True),
+        (300, 40_000, 400, 3, 7500, "greater", True),
+        (40_000, 300, 3, 400, -7500, "less", True),
+        (3000, 200_000, 200, 3, 15_000, "two_sided", True),
+        (3000, 200_000, 200, 3, 12_000, "greater", True),
+        (20_000, 30_000, 3, 2, 800, "two_sided", True),
+        (20_000, 30_000, 3, 2, -700, "less", True),
+        (60_000, 90_000, 3, 2, 1300, "two_sided", False),
+    ]:
+        a = [float(step_a * i) for i in range(m)]
+        b = [step_b * j + 0.5 + shift for j in range(n)]
+        d = float(Fraction(_ks2_dmn(a, b, side), m * n))
+        rows.append({"m": m, "n": n, "step_a": step_a, "step_b": step_b, "shift": shift,
+                     "side": side, "d": d, "exact": exact})
+        jobs += [{"func": "ks2_steps", "args": [SIDES.index(side), what, m, n, step_a, step_b, shift]} for what in (0, 1)]
+    rv = _run_r(jobs)
+    for row, r_d, p in zip(rows, rv[::2], rv[1::2]):
+        if p is None or r_d is None or abs(r_d - row["d"]) > 1e-12:
+            sys.exit(f"htest_ks2, large: R gives D = {r_d}, p = {p} for D = {row['d']}")
+        row["p"] = p
+    return rows
+
+
+def _ks2_tied_rows():
+    """Large samples with ties as counts per level, p from R's exact count: six
+    pairs below `WALK_MAX` of src/htest/ks/two_sample.rs, where the crate is exact
+    too, and one side each of two pairs above it, where it takes its large-sample
+    form."""
+    def pair(m, n, shares, c):
+        # B's shares against A's go up, down and up again: D⁺ and D⁻ are both near c/(3π).
+        k, total = len(shares), math.fsum(shares)
+        at = [(math.fsum(shares[:i]) + shares[i] / 2) / total for i in range(k)]
+        tilt = [s * (1 + c * math.cos(3 * math.pi * x)) for s, x in zip(shares, at)]
+        def counts(size, w):
+            ends = [round(size * math.fsum(w[:i + 1]) / math.fsum(w)) for i in range(k)]
+            return [b - a for a, b in zip([0] + ends, ends)]
+        return counts(m, shares), counts(n, tilt)
+    lopsided = [1.0] * 100 + [1600.0] + [1.0] * 300
+    pairs = [
+        (SIDES, True, *pair(10_000, 8000, [1.0] * 5, 0.2)),
+        (SIDES, True, *pair(3000, 5000, [1.0] * 100, 0.25)),
+        (SIDES, True, *pair(300, 5000, [1.0, 1.0, 36.0, 1.0, 1.0], 0.5)),
+        (SIDES, True, *pair(30_000, 30_000, [1.0] * 100, 0.1)),
+        (SIDES, True, *pair(25_000, 40_000, [1.0] * 300, 0.1)),
+        # D⁺ is 0 here and R's comes out just above it, so its p is that of the next value.
+        (["less", "two_sided"], True, *pair(100_000, 20_000, lopsided, 0.11)),
+        (["less"], False, *pair(90_000, 90_000, [1.0] * 300, 0.06)),
+        (["two_sided"], False, *pair(1_000_000, 6000, [1.0] * 400, 0.17)),
+    ]
+    rows, jobs = [], []
+    for sides, exact, ca, cb in pairs:
+        a = [float(i) for i, c in enumerate(ca) for _ in range(c)]
+        b = [float(i) for i, c in enumerate(cb) for _ in range(c)]
+        for side in sides:
+            d = float(Fraction(_ks2_dmn(a, b, side), len(a) * len(b)))
+            rows.append({"ca": ca, "cb": cb, "side": side, "d": d, "exact": exact})
+            jobs += [{"func": "ks2_counts", "args": [SIDES.index(side), what, len(ca)] + ca + cb} for what in (0, 1)]
+    rv = _run_r(jobs)
+    for row, r_d, p in zip(rows, rv[::2], rv[1::2]):
+        if p is None or r_d is None or abs(r_d - row["d"]) > 1e-12:
+            sys.exit(f"htest_ks2, tied: R gives D = {r_d}, p = {p} for D = {row['d']}")
+        row["p"] = p
+    return rows
+
+
+def gen_htest_ks2():
+    mp.mp.dps = 50
+    rng = np.random.default_rng(20261217)
+    def normals(n, mean=0.0):
+        return [float(v) for v in rng.normal(mean, 1.0, n)]
+    def ints(n, lo, hi):
+        return [float(v) for v in rng.integers(lo, hi, n)]
+    cases = [
+        (normals(5), normals(6, 0.8)),
+        (ints(10, 0, 6), ints(12, 1, 8)),
+        (normals(99), normals(101, 0.3)),
+        (ints(99, 0, 25), ints(101, 2, 28)),
+        (normals(100), normals(100, 0.25)),
+        (ints(100, 0, 30), ints(100, 1, 32)),
+        (normals(500), normals(700, 0.1)),
+        ([1.0] * 8, [1.0] * 8),
+        # Ties with B shifted below A, so the exact `less` side has p well below 1.
+        (ints(10, 1, 8), ints(12, 0, 6)),
+        (ints(99, 2, 28), ints(101, 0, 25)),
+    ]
+    # B = 0, 1, …, nB − 1, stored as nB alone: a small or medium A on both sides
+    # of the exact rule, half of them tied with B.
+    def among(n, size, lo, hi, tied):
+        v = rng.uniform(lo * n, hi * n, size)
+        return [float(math.floor(x)) + (0.0 if tied else 0.5) for x in v]
+    grids = [
+        ([4801.5, 4900.5], 4999),
+        ([4801.5, 4900.5], 5000),
+        (among(2000, 5, 0.5, 1.0, False), 2000),
+        (among(50001, 20, 0.0, 0.8, True), 50001),
+        (among(25000, 40, 0.2, 1.0, False), 25000),
+        (among(47620, 21, 0.3, 1.0, False), 47620),
+        (among(25001, 40, 0.0, 0.85, True), 25001),
+        # nA·nB·N just below and just above 6.25e10, without ties.
+        (among(39508, 40, 0.2, 1.0, False), 39508),
+        (among(39509, 40, 0.2, 1.0, False), 39509),
+    ]
+    cases = [(a, b, None) for a, b in cases]
+    cases += [(a, [float(v) for v in range(nb)], nb) for a, nb in grids]
+    jobs, rows = [], []
+    for a, b, nb in cases:
+        m, n = len(a), len(b)
+        tied = len(set(a + b)) < m + n
+        for side in SIDES:
+            dmn = _ks2_dmn(a, b, side)
+            alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}[side]
+            fr = _ks2_exact(a, b, side, dmn)
+            p = mp.mpf(fr.numerator) / fr.denominator
+            alt = SIDES.index(side)
+            jobs.append({"func": "ks2_alt", "args": [alt, 1, m] + a + b})
+            jobs.append({"func": "ks2_stat", "args": [alt, m] + a + b})
+            sp = None
+            if not tied:
+                # One-sided at 500 × 700 SciPy's path counts overflow and it warns
+                # and returns the limit instead: no cross-check there.
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    try:
+                        sp = float(st.ks_2samp(a, b, alternative=alts, method="exact").pvalue)
+                    except RuntimeWarning:
+                        pass
+            row = {"a": a, "b": b} if nb is None else {"a": a, "nb": nb}
+            rows.append({**row, "side": side, "d": float(Fraction(dmn, m * n)),
+                         "p": float(p), "scipy_p": sp, "_p": p, "_n": n})
+    rv = _run_r(jobs)
+    failures = []
+    for i, row in enumerate(rows):
+        row["r_p"], r_d = rv[2 * i], rv[2 * i + 1]
+        t = row.pop("_p")
+        m, n = len(row["a"]), row.pop("_n")
+        for src in ("r_p", "scipy_p"):
+            v = row[src]
+            if (src == "r_p" or v is not None) and (v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t)):
+                failures.append((m, n, row["side"], src, v, float(t)))
+        if r_d is None or abs(r_d - row["d"]) > 1e-12:
+            failures.append((m, n, row["side"], "r_d", r_d, row["d"]))
+    if failures:
+        print("\n*** HTEST_KS2 GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    tied_rows, large_rows = _ks2_tied_rows(), _ks2_large_rows()
+    with open(os.path.join(OUT, "htest_ks2.json"), "w") as f:
+        json.dump({"rows": [r for r in rows if "b" in r], "grid": [r for r in rows if "nb" in r],
+                   "tied": tied_rows, "large": large_rows}, f, indent=0)
+    print(f"wrote htest_ks2.json ({len(rows) + len(tied_rows) + len(large_rows)} rows)")
+
+
+def _skew_truth(x):
+    n = len(x)
+    xs = [mp.mpf(v) for v in x]
+    m = sum(xs) / n
+    m2 = sum((v - m) ** 2 for v in xs) / n
+    m3 = sum((v - m) ** 3 for v in xs) / n
+    g1 = m3 / m2 ** mp.mpf(1.5)
+    N = mp.mpf(n)
+    y = g1 * mp.sqrt((N + 1) * (N + 3) / (6 * (N - 2)))
+    b2 = 3 * (N * N + 27 * N - 70) * (N + 1) * (N + 3) / ((N - 2) * (N + 5) * (N + 7) * (N + 9))
+    w2 = -1 + mp.sqrt(2 * (b2 - 1))
+    delta = 1 / mp.sqrt(mp.log(w2) / 2)
+    alpha = mp.sqrt(2 / (w2 - 1))
+    return delta * mp.asinh(y / alpha)
+
+
+def gen_htest_skew():
+    mp.mp.dps = 50
+    rng = np.random.default_rng(20261218)
+    r10 = lambda a: [round(float(v), 10) for v in a]
+    xs = []
+    for n in (8, 20, 100, 10000):
+        xs += [r10(rng.normal(0, 1, n)), r10(rng.exponential(1, n)), r10(-rng.exponential(1, n))]
+    xs.append([float(v) for v in range(1, 9)])
+    alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}
+    rows, failures = [], []
+    for x in xs:
+        z = _skew_truth(x)
+        sym = len(x) == 8 and x == [float(v) for v in range(1, 9)]
+        for side, alt in alts.items():
+            zs = z if not sym else mp.mpf(0)
+            hi, lo = mp.erfc(zs / mp.sqrt(2)) / 2, mp.erfc(-zs / mp.sqrt(2)) / 2
+            p = {"greater": hi, "less": lo, "two_sided": min(1, 2 * min(hi, lo))}[side]
+            r = st.skewtest(x, alternative=alt)
+            sz, spv = float(r.statistic), float(r.pvalue)
+            dev = sym
+            if not dev:
+                for name, got, want in (("z", sz, zs), ("p", spv, p)):
+                    if abs(got - float(want)) > 1e-9 * abs(float(want)):
+                        failures.append((len(x), side, name, got, float(want)))
+            rows.append({"x": x, "side": side, "z": float(zs), "p": float(p),
+                         "scipy_z": sz, "scipy_p": spv, "scipy_deviates": dev})
+    if failures:
+        print("\n*** HTEST_SKEW GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "htest_skew.json"), "w") as f:
+        json.dump({"rows": rows}, f, indent=0)
+    print(f"wrote htest_skew.json ({len(rows)} rows)")
+
+
+def _smirnov_truth(n, d):
+    """P(D⁺_n ≥ d) by the Birnbaum–Tingey sum, d·Σ_j C(n, j)(d + j/n)^(j−1)
+    (1 − d − j/n)^(n−j) over d + j/n < 1, at the working precision."""
+    d = mp.mpf(d)
+    if d <= 0:
+        return mp.mpf(1)
+    if d >= 1:
+        return mp.mpf(0)
+    s, c = mp.mpf(0), mp.mpf(1)  # c = C(n, j)
+    for j in range(n + 1):
+        p = d + mp.mpf(j) / n
+        if p >= 1:
+            break
+        s += c * p ** (j - 1) * (1 - p) ** (n - j)
+        c = c * (n - j) / (j + 1)
+    return d * s
+
+
+def _durbin_cdf(n, d, bits=640):
+    """P(D_n < d) by Durbin's matrix (Marsaglia, Tsang & Wang 2003):
+    n!/n^n·(H^n)[k−1, k−1] with k = ⌈n·d⌉, h = k − n·d, m = 2k − 1. H is built
+    in mpmath and powered in block floating point: a Python-int matrix with
+    `bits` significant bits times one power of two (every entry is ≥ 0, so
+    truncation cannot cancel)."""
+    nd = Fraction(d) * n
+    k = math.ceil(nd)
+    m = 2 * k - 1
+    with mp.workdps(bits // 3 + 20):
+        hf = Fraction(k) - nd
+        h = mp.mpf(hf.numerator) / hf.denominator
+        fac = [1 / mp.factorial(j) for j in range(m + 1)]
+        H = [[fac[i - j + 1] if i - j + 1 >= 0 else mp.mpf(0) for j in range(m)] for i in range(m)]
+        for i in range(m):
+            H[i][0] = (1 - h ** (i + 1)) * fac[i + 1]
+            H[m - 1][i] = (1 - h ** (m - i)) * fac[m - i]
+        H[m - 1][0] = (1 - 2 * h ** m + max(0, 2 * h - 1) ** m) * fac[m]
+        M = np.empty((m, m), dtype=object)
+        for i in range(m):
+            for j in range(m):
+                M[i, j] = int(mp.floor(mp.ldexp(H[i][j], bits)))
+
+        def norm(A, e):
+            s = max(int(x).bit_length() for x in A.flat) - bits
+            return (A >> s, e + s) if s > 0 else (A, e)
+
+        e, R, er, nn = -bits, None, 0, n
+        while nn:
+            if nn & 1:
+                R, er = (M.copy(), e) if R is None else norm(R.dot(M), er + e)
+            nn >>= 1
+            if nn:
+                M, e = norm(M.dot(M), 2 * e)
+        x = mp.ldexp(mp.mpf(int(R[k - 1, k - 1])), er)
+        return x * mp.factorial(n) / mp.mpf(n) ** n
+
+
+def _kolmogorov_truth(n, d):
+    """P(D_n ≥ d), or None where no exact method here applies: the exact edges
+    (Ruben & Gambino 1982), 2·P(D⁺ ≥ d) for d ≥ ½ (D⁺ and D⁻ cannot both reach
+    d), and Durbin's matrix up to order 2⌈n·d⌉ − 1 ≤ 399."""
+    D = mp.mpf(d)
+    if n * D <= mp.mpf(0.5):
+        return mp.mpf(1)
+    if D >= 1:
+        return mp.mpf(0)
+    if D >= mp.mpf(0.5):
+        return 2 * _smirnov_truth(n, d)
+    if n * D <= 1:
+        return 1 - mp.factorial(n) / mp.mpf(n) ** n * (2 * n * D - 1) ** n
+    k = math.ceil(Fraction(d) * n)
+    if k > 200:
+        return None
+    c = _durbin_cdf(n, d)
+    if k <= 51:
+        c2 = _durbin_cdf(n, d, bits=512)
+        assert abs(c - c2) <= mp.mpf("1e-45") * (1 - c), (n, d, c, c2)
+    return 1 - c
+
+
+def gen_htest_ks1():
+    mp.mp.dps = 60
+    alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}
+    rows, failures = [], []
+
+    def add(n, c, x, cdf, scipy_dist):
+        F = [cdf(v) for v in x]
+        dp = max((i + 1) / n - f for i, f in enumerate(F))
+        dm = max(f - i / n for i, f in enumerate(F))
+        for side, alt in alts.items():
+            d = {"greater": dp, "less": dm, "two_sided": max(dp, dm)}[side]
+            t = _kolmogorov_truth(n, d) if side == "two_sided" else _smirnov_truth(n, d)
+            sp_p = float(st.kstest(x, scipy_dist, alternative=alt, method="exact").pvalue)
+            rows.append({"n": n, "c": c, "side": side, "d": d,
+                         "p": None if t is None else float(t), "scipy_p": sp_p,
+                         "truth": t is not None, "_t": t})
+
+    ws = (0.1, 0.3, 0.5, 0.754, 2, 2.6, 2.7, 4, 5.9, 10, 18)
+    # n = 3000 and 1e4: one point each side of ⌈n·d⌉ = 100, where the
+    # two-sided test switches from Durbin's matrix to the approximation.
+    plan = [(n, ws, True) for n in (1, 2, 5, 50, 140, 141, 1000, 100000)]
+    plan += [(3000, (2, 4), False), (10000, (0.3, 1.5), False)]
+    for n, ws_n, edges in plan:
+        cs = []
+        # x_i = c·(i − ½)/n against Uniform(0, 1): D⁺ = 1 − c·(1 − 1/(2n)).
+        for w in ws_n:
+            d = math.sqrt(w / n)
+            c = (1 - d) / (1 - 1 / (2 * n))
+            if 0 < c <= 1:
+                cs.append(c)
+        if edges:
+            cs += [1.0, 1.0 / n]  # D⁺ = 1/(2n), the lower edge; D⁺ ≈ 1 − 1/n, the upper
+        for c in dict.fromkeys(cs):
+            x = [c * (i - 0.5) / n for i in range(1, n + 1)]
+            add(n, c, x, lambda v: v, "uniform")
+    # Normal(0, 1) against 20 normal scores (Blom), to check the dist call.
+    z = [float(st.norm.ppf((i - 0.375) / 20.25)) for i in range(1, 21)]
+    add(20, None, z, lambda v: float(mp.ncdf(v)), "norm")
+    for r in rows:
+        r["normal_x"] = z if r["c"] is None else None
+    for r in rows:
+        t = r.pop("_t")
+        if t is None:
+            continue
+        # SciPy uses Pelz–Good or 2·smirnov in place of the exact value for
+        # n > 140, d < ½: there it is a coarse cross-check.
+        coarse = r["side"] == "two_sided" and r["n"] > 140 and r["d"] < 0.5
+        tol = 1e-3 if coarse else 1e-11
+        # Below the smallest subnormal both are 0.
+        if float(t) == 0 and r["scipy_p"] == 0:
+            continue
+        if abs(mp.mpf(r["scipy_p"]) - t) > tol * abs(t):
+            failures.append((r["n"], r["c"], r["side"], r["scipy_p"], float(t)))
+    if failures:
+        print("\n*** HTEST_KS1 GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "htest_ks1.json"), "w") as f:
+        json.dump({"rows": rows}, f, indent=0)
+    print(f"wrote htest_ks1.json ({len(rows)} rows)")
+
+
+# ===========================================================================
 # Area: multi — p-values across many tests. Writes multi.json: BH-adjusted p
 # from R `p.adjust(p, "BH")` (expected), gated against
 # `scipy.stats.false_discovery_control` at rel 1e-12; and `null_z` from numpy.
 # ===========================================================================
+def _fisher_weights(a, b, c, d):
+    """(lo, x, weights, exact): the central hypergeometric weights of the
+    top-left count over its support, exact integers C(m, j)·C(n, k − j) for a
+    small table; for a large one mpf masses from `loggamma` at the mode and the
+    pmf ratio outward, cut where they fall below 1e-80 of the mode's."""
+    m, n, k = a + c, b + d, a + b
+    lo, hi = max(0, k - n), min(k, m)
+    if m + n <= 10000:
+        return lo, a, [math.comb(m, j) * math.comb(n, k - j) for j in range(lo, hi + 1)], True
+    def lnc(p, q):
+        return mp.loggamma(p + 1) - mp.loggamma(q + 1) - mp.loggamma(p - q + 1)
+    mode = min(hi, max(lo, (k + 1) * (m + 1) // (m + n + 2)))
+    w0 = mp.exp(lnc(m, mode) + lnc(n, k - mode) - lnc(m + n, k))
+    cut = w0 * mp.mpf("1e-80")
+    up, j, w = [], mode, w0
+    while j < hi:
+        w = w * (m - j) * (k - j) / ((j + 1) * (n - k + j + 1)); j += 1
+        if w < cut: break
+        up.append(w)
+    down, j, w = [], mode, w0
+    while j > lo:
+        w = w * j * (n - k + j) / ((m - j + 1) * (k - j + 1)); j -= 1
+        if w < cut: break
+        down.append(w)
+    return mode - len(down), a, down[::-1] + [w0] + up, False
+
+
+def _fisher_truth(a, b, c, d, level, guess):
+    """p for each side, the conditional MLE and the CI of the odds ratio from
+    the definition: R's two-sided rule (masses at most d_obs·(1 + 1e-7)), the
+    MLE where the noncentral mean is x, the CI ends where the upper / lower
+    noncentral tail is α = (1 − level)/2; roots by `mp.findroot` on ln ψ from
+    `guess` (SciPy's values). +∞ is returned as None."""
+    lo, x, w, exact = _fisher_weights(a, b, c, d)
+    hi = lo + len(w) - 1
+    i = x - lo
+    if exact:
+        tot = sum(w)
+        two = sum(v for v in w if v <= w[i] * (1 + Fraction(1, 10 ** 7)))
+        ps = {"less": Fraction(sum(w[:i + 1]), tot), "greater": Fraction(sum(w[i:]), tot),
+              "two_sided": Fraction(two, tot)}
+        ps = {s: mp.mpf(v.numerator) / v.denominator for s, v in ps.items()}
+        w = [mp.mpf(v) for v in w]
+    else:
+        tot = mp.fsum(w)
+        ps = {"less": mp.fsum(w[:i + 1]) / tot, "greater": mp.fsum(w[i:]) / tot,
+              "two_sided": mp.fsum(v for v in w if v <= w[i] * (1 + mp.mpf("1e-7"))) / tot}
+    def nc(t):
+        e = [v * mp.exp(t * (j - i)) for j, v in enumerate(w)]
+        z = mp.fsum(e)
+        return (mp.fsum(v * (j - i) for j, v in enumerate(e)) / z,
+                mp.fsum(e[i:]) / z, mp.fsum(e[:i + 1]) / z)
+    def root(f, g):
+        # f is monotone in t: grow a bracket about the guess, then Illinois.
+        sgn = 1 if f(g + 1) > f(g - 1) else -1
+        lo, hi, step = g - 1, g + 1, mp.mpf(1)
+        while sgn * f(lo) > 0:
+            lo, step = lo - step, 2 * step
+        while sgn * f(hi) < 0:
+            hi, step = hi + step, 2 * step
+        t = mp.findroot(f, (lo, hi), solver="illinois", maxsteps=400)
+        assert abs(f(t)) < mp.mpf("1e-40"), (a, b, c, d, f(t))
+        return mp.exp(t)
+    alpha = (1 - mp.mpf(level)) / 2
+    lg = lambda v: mp.log(v) if v and math.isfinite(v) and v > 0 else mp.mpf(0)
+    est = (mp.mpf(0) if x == lo else None if x == hi
+           else root(lambda t: nc(t)[0], lg(guess[0])))
+    ci_lo = mp.mpf(0) if x == lo else root(lambda t: nc(t)[1] - alpha, lg(guess[1]))
+    ci_hi = None if x == hi else root(lambda t: nc(t)[2] - alpha, lg(guess[2]))
+    return ps, est, ci_lo, ci_hi
+
+
+def gen_htest_fisher():
+    mp.mp.dps = 60
+    tables = [(3, 1, 1, 3), (10, 2, 3, 15), (0, 5, 6, 2), (5, 0, 0, 4), (0, 0, 3, 4),
+              (500, 0, 0, 500), (1000000, 999000, 998000, 1001000)]
+    alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}
+    jobs, rows = [], []
+    for a, b, c, d in tables:
+        tab = [[a, b], [c, d]]
+        o = st.contingency.odds_ratio(tab, kind="conditional")
+        if a + b + c + d < 1e5:
+            ci = o.confidence_interval(0.95)
+            sci = (float(ci.low), float(ci.high))
+            guess = (float(o.statistic),) + sci
+        else:
+            # SciPy's CI takes hours at counts of 1e6 (no SciPy CI leg there);
+            # the roots start from Woolf's interval.
+            sci = (None, None)
+            h = 1.96 * math.sqrt(1 / a + 1 / b + 1 / c + 1 / d)
+            guess = (float(o.statistic), float(o.statistic) * math.exp(-h), float(o.statistic) * math.exp(h))
+        ps, est, ci_lo, ci_hi = _fisher_truth(a, b, c, d, 0.95, guess)
+        for side in SIDES:
+            jobs.append({"func": "fisher_alt", "args": [SIDES.index(side), a, b, c, d]})
+            rows.append({"table": tab, "side": side, "p": float(ps[side]),
+                         "or": None if est is None else float(est),
+                         "ci_lo": float(ci_lo), "ci_hi": None if ci_hi is None else float(ci_hi),
+                         "scipy_p": float(st.fisher_exact(tab, alternative=alts[side]).pvalue),
+                         "scipy_or": guess[0], "scipy_ci_lo": sci[0], "scipy_ci_hi": sci[1],
+                         "_t": (ps[side], est, ci_lo, ci_hi)})
+    est_jobs = [{"func": f, "args": [a, b, c, d]} for a, b, c, d in tables
+                for f in ("fisher_or", "fisher_ci_lo", "fisher_ci_hi")]
+    rv = _run_r(jobs + est_jobs)
+    for i, row in enumerate(rows):
+        row["r_p"] = rv[i]
+        row["r_or"], row["r_ci_lo"], row["r_ci_hi"] = rv[len(jobs) + 3 * (i // 3): len(jobs) + 3 * (i // 3) + 3]
+    failures = []
+    def bad(v, t, tol):
+        # None stands for +∞ in the truth, and R and SciPy give null or inf there.
+        if t is None:
+            return not (v is None or v == math.inf)
+        return v is None or math.isnan(v) or abs(mp.mpf(v) - t) > tol * abs(t)
+    def r_bad(v, t):
+        # R's uniroot searches ψ on [0, 1] or 1/ψ on [ε, 1] to an absolute tol of
+        # about 1.2e-4, so a large ψ (1/ψ near that tol) is off by more than 1e-2.
+        if t is None or v is None or t == 0 or v == 0:
+            return bad(v, t, 1e-2)
+        u = (lambda z: z) if t < 1 else (lambda z: 1 / z)
+        return bad(v, t, 1e-2) and abs(u(mp.mpf(v)) - u(t)) > 2.5e-4
+    for row in rows:
+        tp, te, tlo, thi = row.pop("_t")
+        lab = (row["table"], row["side"])
+        for src in ("scipy_p", "r_p"):
+            if bad(row[src], tp, CONV_REL):
+                failures.append((lab, src, row[src], float(tp)))
+        big = sum(map(sum, row["table"])) >= 1e5
+        skip = {"scipy_ci_lo", "scipy_ci_hi"} if big else set()
+        (a_, b_), (c_, d_) = row["table"]
+        if 0 in (a_ + b_, c_ + d_, a_ + c_, b_ + d_):
+            # Known SciPy deviation: its conditional odds ratio is NaN for a
+            # zero margin, where R and the definition give 0 (x = lo = hi).
+            skip.add("scipy_or")
+        for pre, chk in (("scipy_", lambda v, t: bad(v, t, CONV_REL)), ("r_", r_bad)):
+            for k, t in (("or", te), ("ci_lo", tlo), ("ci_hi", thi)):
+                if pre + k not in skip and chk(row[pre + k], t):
+                    failures.append((lab, pre + k, row[pre + k], None if t is None else float(t)))
+    if failures:
+        print("\n*** HTEST_FISHER GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    for row in rows:
+        for k in ("scipy_or", "scipy_ci_lo", "scipy_ci_hi"):
+            if row[k] is not None and not math.isfinite(row[k]):
+                row[k] = None
+    with open(os.path.join(OUT, "htest_fisher.json"), "w") as f:
+        json.dump({"rows": rows}, f, indent=0)
+    print(f"wrote htest_fisher.json ({len(rows)} rows)")
+
+
 def gen_multi():
     rng = np.random.default_rng(20261205)
     pvecs = [
@@ -2513,6 +2711,51 @@ def gen_linalg():
           f"linalg_nist.json ({len(nist)} sets)")
 
 
+def gen_linalg_scales():
+    """linalg_scales.json: least squares with columns from the smallest
+    subnormals to 1e300. Coefficients, residuals and standard errors from exact
+    rational arithmetic on the f64 inputs."""
+    q = 5e-324
+    base = [1.0, 2.0, 4.0, 3.0, 7.0, 5.0]
+    wave = [0.5, -1.0, 2.0, 0.25, -0.75, 1.5]
+    y = [1.0, 3.0, 2.5, 6.0, 4.0, 5.5]
+    scaled = lambda v, s: [a * s for a in v]
+    cases = [
+        ("one_subnormal_column", [[1e-310, 1e-310]], [1e-310, 1e-310]),
+        ("subnormal_x", [scaled(base, 1e-309)], scaled(y, 1e-3)),
+        ("smallest_subnormals", [scaled(base, q)], scaled(y, 1e-300)),
+        ("two_subnormal_columns", [scaled(base, 1e-312), scaled(wave, 1e-316)], scaled(y, 1e-10)),
+        ("subnormal_slope", [[1.0] * 6, scaled(base, 1e-308)], scaled(y, 1e-3)),
+        ("mixed_scales", [[1.0] * 6, scaled(base, 1e-308), scaled(wave, 1e300)], scaled(y, 1e-3)),
+        ("scale_step", [scaled(base, 2.0**-901), scaled(wave, 2.0**-899)], y),
+        ("huge_columns", [scaled(base, 1e306), scaled(wave, 1e306)], scaled(y, 1e306)),
+    ]
+    out = []
+    for label, cols, yv in cases:
+        X = [[Fraction(v) for v in c] for c in cols]
+        Y = [Fraction(v) for v in yv]
+        n, p = len(Y), len(X)
+        # [X'X | X'y, I] by Gauss-Jordan.
+        m = [[sum(a * b for a, b in zip(X[i], X[j])) for j in range(p)]
+             + [sum(a * b for a, b in zip(X[i], Y))]
+             + [Fraction(int(i == j)) for j in range(p)] for i in range(p)]
+        for i in range(p):
+            m[i] = [v / m[i][i] for v in m[i]]
+            for k in range(p):
+                if k != i:
+                    m[k] = [a - m[k][i] * b for a, b in zip(m[k], m[i])]
+        coef = [m[i][p] for i in range(p)]
+        resid = [Y[r] - sum(coef[j] * X[j][r] for j in range(p)) for r in range(n)]
+        rss = sum(v * v for v in resid)
+        to_mp = lambda f: mp.mpf(f.numerator) / f.denominator
+        out.append({"label": label, "n": n, "p": p, "x": [v for c in cols for v in c], "y": yv,
+                    "coef": [float(c) for c in coef], "resid": [float(v) for v in resid],
+                    "se": [_f64(mp.sqrt(to_mp(rss / (n - p) * m[i][p + 1 + i]))) for i in range(p)]})
+    with open(os.path.join(OUT, "linalg_scales.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"wrote linalg_scales.json ({len(out)} cases)")
+
+
 # ===========================================================================
 # Area: htest_ols — the Ols fit. Writes htest_ols.json: R `lm(y ~ 0 + x)`
 # values (coefficients, SEs, t, p, one-sided p, R², confint, the partial F of
@@ -2653,19 +2896,705 @@ def gen_htest_ols():
     print(f"wrote htest_ols.json ({len(out)} cases + dummy trap, NA column {trap['na_column']})")
 
 
+def gen_htest_ols_weird():
+    """Odd OLS designs (htest_ols_weird.json) with the exact least-squares answer of
+    the same f64 inputs, in rational arithmetic: `coef`, `se` (σ² = RSS/(n − p)) and
+    `r2` (centred when a column is constant). "singular" when XᵀX is singular,
+    "nonfinite" for a NaN or ±∞ input. n = 20 rows unless named, an intercept and
+    two N(0, 1) columns x1, x2, y = 2 + x1 − 0.5·x2 + e. Inputs are stored as f64
+    bit patterns, column-major."""
+    rng = np.random.default_rng(20261221)
+    n = 20
+    x1, x2, e = (rng.standard_normal(n) for _ in range(3))
+    one = np.ones(n)
+    y0 = 2.0 + x1 - 0.5 * x2 + e
+    cs = [("plain", [one, x1, x2], y0)]
+    for k in [4, 6, 8, 10, 12, 14]:
+        cs.append((f"near-collinear 1e-{k}", [one, x1, x1 + 10.0 ** -k * rng.standard_normal(n)], y0))
+    cs.append(("exact collinear x2=2x1", [one, x1, 2.0 * x1], y0))
+    cs.append(("duplicate column", [one, x1, x1.copy()], y0))
+    cs.append(("zero column", [one, x1, np.zeros(n)], y0))
+    cs.append(("two constant columns", [one, x1, np.full(n, 2.5)], y0))
+    for s in [1e10, 1e100, 1e160, 1e200, 1e300, 1e-10, 1e-100, 1e-160, 1e-200, 1e-300]:
+        cs.append((f"column x{s:g}", [one, x1 * s, x2], y0))
+    cs.append(("columns x1e10 and x1e-10", [one, x1 * 1e10, x2 * 1e-10], y0))
+    for off in [1e6, 1e10, 1e14]:
+        cs.append((f"offset {off:g}", [one, off + x1, x2], y0))
+    cs.append(("near-constant 1+1e-9 x", [one, 1.0 + 1e-9 * x1, x2], y0))
+    cs.append(("y x1e300", [one, x1, x2], y0 * 1e300))
+    cs.append(("y x1e-300", [one, x1, x2], y0 * 1e-300))
+    cs.append(("constant y", [one, x1, x2], np.full(n, 3.0)))
+    xr = np.round(x1 * 2.0 ** 30) / 2.0 ** 30          # 2 + 4·xr is exact in f64
+    cs.append(("perfect fit", [one, xr, x2], 2.0 + 4.0 * xr))
+    cs.append(("n = p", [one[:3], x1[:3], x2[:3]], y0[:3]))
+    cs.append(("n = p + 1", [one[:4], x1[:4], x2[:4]], y0[:4]))
+    cs.append(("intercept last, value 2.5", [x1, x2, np.full(n, 2.5)], y0))
+    cs.append(("no intercept", [x1, x2], y0))
+    yn = y0.copy(); yn[3] = np.nan
+    cs.append(("NaN in y", [one, x1, x2], yn))
+    xi = x1.copy(); xi[5] = np.inf
+    cs.append(("inf in x", [one, xi, x2], y0))
+    yi = y0.copy(); yi[5] = -np.inf
+    cs.append(("-inf in y", [one, x1, x2], yi))
+    cs.append(("constant column of 0", [np.zeros(n), x1, x2], y0))
+    part = x1 * 1e-120; part[::4] = x1[::4] * 1e-170   # squares of these underflow
+    cs.append(("squares partly underflow", [one, part, x2], y0))
+    cs.append(("intercept only", [one], y0))
+    cs.append(("constant y 0.1, n = 3", [np.ones(3), x1[:3]], np.full(3, 0.1)))
+    # T = Σy'² − n e_y² comes out 0 while the residuals do not: RSS ≈ 4e-95.
+    xt = np.array([0.5, -0.295, 0.856, 0.055, -0.22, -0.6, 0.817, 0.124, 0.654, -0.493, 0.402])
+    cs.append(("constant y 1.1, n = 11", [np.ones(11), xt], np.full(11, 1.1)))
+    cs.append(("constant column 2^995", [np.full(n, 2.0 ** 995), x1, x2], y0))
+    cs.append(("near-perfect fit, y near 1e-120", [one, x1, x2], 1e-120 * (2.0 + x1 - 0.5 * x2) + 1e-160 * e))
+    # Centred norm 1.5e-7 of the full norm: inside the QR rank rule (1e-7), inside
+    # the fast path's margin (2e-7).
+    z = rng.standard_normal(n); z = (z - z.mean()) / z.std()
+    cs.append(("rank-rule margin 1+1.5e-7 z", [one, x1, 1.0 + 1.5e-7 * z], y0))
+    # Residuals only from rounding y, with correlated columns: RSS below (κ₁ε)²·T.
+    x3 = x1 + 0.3 * x2
+    cs.append(("near-perfect fit, correlated columns", [one, x1, x3], 2.0 + x1 + 3.0 * x3))
+    bits = lambda v: [int(b) for b in np.asarray(v, dtype="<f8").view("<u8")]
+    num = lambda q: float(mp.mpf(q.numerator) / q.denominator)
+
+    def exact(cols, y):
+        p, m = len(cols), len(y)
+        if not all(math.isfinite(v) for c in cols for v in c) or not all(math.isfinite(v) for v in y):
+            return "nonfinite"
+        X = [[Fraction(float(v)) for v in c] for c in cols]; Y = [Fraction(float(v)) for v in y]
+        A = [[sum(a * b for a, b in zip(X[i], X[j])) for j in range(p)] for i in range(p)]
+        M = [row[:] + [Fraction(int(i == j)) for j in range(p)] for i, row in enumerate(A)]
+        for c in range(p):                      # Gauss–Jordan inverse of XᵀX
+            r = next((r for r in range(c, p) if M[r][c] != 0), None)
+            if r is None:
+                return "singular"
+            M[c], M[r] = M[r], M[c]
+            M[c] = [v / M[c][c] for v in M[c]]
+            for r in range(p):
+                if r != c and M[r][c] != 0:
+                    M[r] = [a - M[r][c] * b for a, b in zip(M[r], M[c])]
+        Ai = [row[p:] for row in M]
+        xty = [sum(a * b for a, b in zip(X[i], Y)) for i in range(p)]
+        beta = [sum(Ai[i][j] * xty[j] for j in range(p)) for i in range(p)]
+        yty = sum(v * v for v in Y)
+        rss = yty - sum(b * c for b, c in zip(beta, xty))   # yᵀy − βᵀXᵀy at the LS solution
+        konst = any(all(v == c[0] for v in c) for c in X)
+        tss = yty - sum(Y) ** 2 / m if konst else yty
+        df = m - p
+        se = None if df == 0 else [float(mp.sqrt(mp.mpf((rss / df * Ai[j][j]).numerator) / (rss / df * Ai[j][j]).denominator)) for j in range(p)]
+        return {"coef": [num(b) for b in beta], "se": se, "r2": None if tss == 0 else num(1 - rss / tss)}
+
+    with mp.workdps(60):
+        out = [{"name": name, "n": len(y), "p": len(cols), "x": bits(np.concatenate(cols)), "y": bits(y), "exact": exact(cols, y)}
+               for name, cols, y in cs]
+    with open(os.path.join(OUT, "htest_ols_weird.json"), "w") as f:
+        json.dump(out, f)
+    print(f"wrote htest_ols_weird.json ({len(out)} designs)")
+
+
+def _lcg_ints(seed, count):
+    """`count` integers in [−2¹⁹, 2¹⁹), the top 20 bits of a 64-bit linear
+    congruential generator. `columns` in tests/htest_ols_oracle.rs draws the same
+    stream; change together."""
+    out, s = [], seed
+    for _ in range(count):
+        s = (s * 6364136223846793005 + 1442695040888963407) % 2**64
+        out.append((s >> 44) - 2**19)
+    return out
+
+
+def gen_htest_ols_large():
+    """The partial F, partial R² and R² of Ols at n = 1e3, 1e4 and 1e5
+    (htest_ols_large.json), exact from integer sums and rational elimination. The
+    data are not stored: `columns` in tests/htest_ols_oracle.rs builds them from
+    `seed`. Columns 1, x1..x4 and y = Σ beta_j x_j + shift + e, every x and e an
+    `_lcg_ints` integer over 2¹⁷, x1 moved by `x1_shift`; `tested` is [3, 4]."""
+    unit = 2**17
+
+    def rss(gram, xty, yty, cols):
+        m = [[Fraction(gram[i][j]) for j in cols] + [Fraction(xty[i])] for i in cols]
+        k = len(cols)
+        for c in range(k):                           # positive definite: no pivoting
+            for r in range(k):
+                if r != c:
+                    q = m[r][c] / m[c][c]
+                    m[r] = [a - q * b for a, b in zip(m[r], m[c])]
+        return yty - sum(m[i][k] / m[i][i] * xty[j] for i, j in enumerate(cols))
+
+    out = []
+    for name, beta, x1_shift, shift in (("null", [0, 0, 0, 0], 0, 0),
+                                        ("covariates", [5, 3, 0, 0], 0, 0),
+                                        ("shifted", [5, 3, 0, 0], 2000, 1000000)):
+        for n, seed in ((1000, 3), (1000, 4), (10000, 5), (10000, 6), (100000, 7), (100000, 8)):
+            v = _lcg_ints(seed, 5 * n)
+            x = [v[j * n:(j + 1) * n] for j in range(4)]
+            x[0] = [a + x1_shift * unit for a in x[0]]
+            y = [sum(b * c[i] for b, c in zip(beta, x)) + shift * unit + v[4 * n + i] for i in range(n)]
+            cols = [[unit] * n] + x
+            dot = lambda a, b: sum(map(int.__mul__, a, b))
+            gram = [[dot(a, b) for b in cols] for a in cols]
+            xty, yty = [dot(a, y) for a in cols], dot(y, y)
+            full, z, tss = (rss(gram, xty, yty, c) for c in ([0, 1, 2, 3, 4], [0, 1, 2], [0]))
+            out.append({"kind": name, "n": n, "seed": seed, "beta": beta, "x1_shift": x1_shift,
+                        "shift": shift, "f": float((z - full) / 2 / (full / (n - 5))),
+                        "partial_r2": float((z - full) / z), "r_squared": float((tss - full) / tss)})
+    with open(os.path.join(OUT, "htest_ols_large.json"), "w") as f:
+        json.dump(out, f, indent=0)
+    print(f"wrote htest_ols_large.json ({len(out)} designs)")
+
+
+def gen_htest_cor_near():
+    """The correlation test and its Fisher-z CI for |r| from 0.7 up to 1
+    (htest_cor_near.json): `u` = 1 − r² exact from the stored f64 pairs, then t,
+    p and the CI ends at 60 digits; for n ≤ 8 also the permutation p and largest
+    t of 2000 draws of the published stream, from the exact t of each draw."""
+    rng = np.random.default_rng(20261222)
+    a4 = np.arange(1.0, 5.0)
+    data = [(f"one point off by {d:g}", a4, a4 + [0, d, 0, 0]) for d in (0.5, 1e-1, 1e-3, 1e-5, 1e-7, 1e-8, 1e-10, 1e-13)]
+    data.append(("first pair off", a4, a4 + [1e-8, 0, 0, 0]))
+    data.append(("far first x", np.array([1e6, 1, 2, 3, 4, 5]), np.array([3e6, 3, 6.0001, 9, 12, 15])))
+    for n in (6, 30, 200):
+        for s in (0.7, 0.3, 1e-2, 1e-4, 1e-7, 1e-10):
+            a = rng.normal(size=n)
+            data.append((f"n {n}, noise {s:g}", a, -0.7 * a + s * rng.normal(size=n)))
+    a = rng.normal(size=20)
+    data.append(("far from 0", 1000 + a, 1e6 + 3 * a + 1e-3 * rng.normal(size=20)))
+    out = []
+    for name, a, b in data:
+        n = len(a)
+        fa, fb = ([Fraction(float(v)) for v in w] for w in (a, b))
+        ma, mb = sum(fa) / n, sum(fb) / n
+        da, db = [v - ma for v in fa], [v - mb for v in fb]
+        saa, sbb = sum(v * v for v in da), sum(v * v for v in db)
+
+        def u_t(db):
+            sab = sum(v * w for v, w in zip(da, db))
+            u = 1 - sab * sab / (saa * sbb)
+            q = sab * sab / (saa * sbb) * (n - 2) / u if u else None
+            t = mp.inf if q is None else mp.sqrt(mp.mpf(q.numerator) / q.denominator)
+            return u, t if sab >= 0 else -t
+
+        u, t = u_t(db)
+        um = mp.mpf(u.numerator) / u.denominator
+        z = mp.sign(t) * mp.log((1 + mp.sqrt(1 - um)) / mp.sqrt(um))
+        row = {"name": name, "a": list(map(float, a)), "b": list(map(float, b)), "u": float(um), "t": float(t),
+               "p_greater": float(_h_t_side(t, n - 2, "greater")), "p_less": float(_h_t_side(t, n - 2, "less")),
+               "p_two_sided": float(_h_t_p(t, n - 2)), "ci": []}
+        for level in (0.95, 0.999999):
+            half = mp.sqrt(2) * mp.erfinv(mp.mpf(level)) / mp.sqrt(n - 3)
+            row["ci"].append([level, float(mp.tanh(z - half)), float(mp.tanh(z + half))])
+        if n <= 8:
+            seen = {}
+            stats = []
+            for d in range(2000):
+                perm = tuple(_draw_permutation(n, d, 11))
+                if perm not in seen:
+                    seen[perm] = u_t([db[i] for i in perm])[1]
+                stats.append(seen[perm])
+            row["perm"] = _perm_p(stats, "two_sided")
+        out.append(row)
+    with open(os.path.join(OUT, "htest_cor_near.json"), "w") as f:
+        json.dump(out, f)
+    print(f"wrote htest_cor_near.json ({len(out)} samples)")
+
+
+# ===========================================================================
+# Area: htest_logistic — logistic regression on 0/1 data and the score test of
+# one added column. Writes htest_logistic.json. Coefficients and fitted
+# probabilities from R glm, the signed score z from statmod::glm.scoretest,
+# its normal p-values from R pnorm.
+# ===========================================================================
+def gen_htest_logistic():
+    rng = np.random.default_rng(20261222)
+    data = []
+    for n, events in ((20, 10), (100, 50), (200, 10)):
+        v = np.round(rng.normal(size=n), 6)
+        data.append((np.ones((n, 1)), rng.permutation(np.arange(n) < events).astype(float), v))
+    for n, beta in ((50, [0.1, 0.8, -0.5]), (120, [0.0, 0.6, -0.4, 0.3]), (200, [-2.5, 0.7, 0.4])):
+        x = np.round(np.column_stack([np.ones(n), rng.normal(size=(n, len(beta) - 1))]), 6)
+        v = np.round(0.6 * x[:, 1] + rng.normal(size=n), 6)
+        eta = x @ np.array(beta) + 0.4 * v
+        data.append((x, (rng.random(n) < 1 / (1 + np.exp(-eta))).astype(float), v))
+
+    out = []
+    for x, y, v in data:
+        n, p = x.shape
+        xl, yl, vl = (list(map(float, a)) for a in (x.T.ravel(), y, v))
+        jobs = [{"func": "logit_coef", "args": [n, p, j + 1] + yl + xl} for j in range(p)]
+        jobs += [{"func": "logit_mu", "args": [n, p, i + 1] + yl + xl} for i in range(n)]
+        jobs.append({"func": "logit_z", "args": [n, p] + vl + yl + xl})
+        r = _run_r(jobs)
+        z = r[-1]
+        pr = _run_r([{"func": "pnorm", "args": [q, 0, 1]} for q in (z, -z, -abs(z))])
+        out.append({"n": n, "p": p, "x": xl, "y": yl, "v": vl, "coef": r[:p], "mu": r[p:-1],
+                    "z": z, "p_less": pr[0], "p_greater": pr[1], "p_two_sided": 2 * pr[2]})
+    with open(os.path.join(OUT, "htest_logistic.json"), "w") as f:
+        json.dump({"cases": out}, f)
+    print(f"wrote htest_logistic.json ({len(out)} cases)")
+
+
+def gen_htest_logistic_skewed():
+    """htest_logistic_skewed.json: skewed columns on which full Newton steps
+    diverge (R's glm reports coefficients near 1e15 as converged on the first
+    set), and one where rounding of a large linear predictor looks like
+    separation. Damped Newton in mpmath, to a gradient below 1e-40."""
+    data = [
+        ([8, 2497, 2, 40, 5, 2048, 11026, 32, 1131, 4, 2, 10, 64, 9],
+         [142, 8192, 142, 16, 6, 1, 191, 256, 53, 10, 14840, 29, 690, 464],
+         [1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 1]),
+        ([53, 15, 421, 8, 36, 8, 8, 5, 4, 27, 9, 1522, 116, 6721, 6, 48, 12, 1, 48],
+         [32, 9045, 7420, 512, 22, 381, 4523, 2, 6, 690, 2497, 18090, 11026, 256, 32, 64, 2, 256, 191],
+         [0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0]),
+        ([4194304, 20, 1449, 5931642, 55109, 19484, 16777216, 11863284, 2965821, 27, 19484, 725, 431, 23726567],
+         [3, 10, 3, 14, 7053951, 6, 1246975, 2493949, 27, 4, 2, 77936, 3, 8192],
+         [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0]),
+    ]
+    out = []
+    for a, b, y in data:
+        n, p = len(y), 3
+        v = [i * 7 % 11 for i in range(n)]
+        X = mp.matrix([[1, a[i], b[i]] for i in range(n)])
+        fit = lambda c: X * c
+        dev = lambda e: 2 * mp.fsum(mp.log1p(mp.exp(-t if yy else t)) for t, yy in zip(e, y))
+        c = mp.matrix(p, 1)
+        for _ in range(200):
+            e = fit(c)
+            mu = [1 / (1 + mp.exp(-t)) for t in e]
+            w = [m / (1 + mp.exp(t)) for m, t in zip(mu, e)]
+            r = mp.matrix([1 / (1 + mp.exp(t)) if yy else -m for t, m, yy in zip(e, mu, y)])
+            g = X.T * r
+            if mp.norm(g) < mp.mpf(10) ** -40:
+                break
+            H = X.T * mp.matrix([[w[i] * X[i, j] for j in range(p)] for i in range(n)])
+            s = mp.lu_solve(H, g)
+            while dev(fit(c + s)) > dev(e):
+                s /= 2
+            c += s
+        else:
+            raise AssertionError("no convergence")
+        V = mp.matrix(v)
+        H = X.T * mp.matrix([[w[i] * X[i, j] for j in range(p)] for i in range(n)])
+        u = V - X * mp.lu_solve(H, X.T * mp.matrix([w[i] * V[i] for i in range(n)]))
+        z = (u.T * r)[0] / mp.sqrt(mp.fsum(w[i] * u[i] ** 2 for i in range(n)))
+        out.append({"n": n, "p": p, "x": [1.0] * n + [float(t) for t in a + b], "y": [float(t) for t in y],
+                    "v": [float(t) for t in v], "coef": [float(t) for t in c],
+                    "mu": [float(t) for t in mu], "z": float(z)})
+    with open(os.path.join(OUT, "htest_logistic_skewed.json"), "w") as f:
+        json.dump(out, f)
+    print(f"wrote htest_logistic_skewed.json ({len(out)} cases)")
+
+
+# ===========================================================================
+# Area: htest_rankcor — Spearman's and Kendall's tests. Writes rankcor_null.json
+# (the null distributions by size) and htest_rankcor.json (samples). Truth is
+# from the definitions: orders counted in Python integers, midranks and pairs in
+# rationals, the t and normal tails and the corrected Spearman tail in mpmath.
+# SciPy and R are cross-checks where they compute the same p. They do not for an
+# exact Spearman p (R's is 0 for a perfect order from n = 10, SciPy's is the t
+# tail) nor for R's upper Kendall tail near 0 (a difference from 1).
+# ===========================================================================
+def _spearman_counts(n):
+    """Permutations of n by Σ(i − π(i))²/2 = 0, 1, …, as one polynomial in z held
+    in one integer with 62 bits a coefficient (20! < 2^62). Rows are added one at a
+    time over the sets of columns used, up to half of them, with z^d for the excess
+    d over the ascending order of the same columns; the other half is the same with
+    rows and columns reversed. Checked in gen_htest_rankcor: by enumeration, by
+    the 4th and 6th moments, and against pspearman."""
+    w, half, full = 62, n // 2, (1 << n) - 1
+    keep, layer = {}, {0: 1}
+    for row in range(n - half + 1):
+        if row in (half, n - half):
+            keep[row] = layer
+        nxt = {}
+        if row < n - half:
+            for used, poly in layer.items():
+                add = 0          # Σ (a − j) over the used columns a > j
+                above = 0
+                for j in range(n - 1, -1, -1):
+                    add += above
+                    if used >> j & 1:
+                        above += 1
+                    else:
+                        k = used | 1 << j
+                        nxt[k] = nxt.get(k, 0) + (poly << w * add)
+        layer = nxt
+    total = 0
+    for used, poly in keep[half].items():
+        rest = full & ~used
+        cols = [j for j in range(n) if used >> j & 1] + [j for j in range(n) if rest >> j & 1]
+        least = sum((i - j) ** 2 for i, j in enumerate(cols)) // 2
+        total += (poly * keep[n - half][int(format(rest, f"0{n}b")[::-1], 2)]) << w * least
+    return [(total >> w * e) & ((1 << w) - 1) for e in range((n ** 3 - n) // 6 + 1)]
+
+
+def _spearman_upper(q, n):
+    """The corrected t tail of Spearman's r_s, from its definition: the density of
+    the beta on (−1, 1) with the variance 1/(n−1), times 1 plus the degree 4 and 6
+    terms of its orthogonal polynomials (Gegenbauer, λ = (n−3)/2) that make the 4th
+    and 6th moments those of r_s; integrated from x, half a step below
+    r_s = 1 − 12q/(n³−n). Not below 1/n!, the tail of the one perfect order."""
+    x = 1 - mp.mpf(12 * q + 6) / (n ** 3 - n)
+    m4, m6 = (mp.mpf(m.numerator) / m.denominator for m in _spearman_moments(n))
+    d4 = m4 - mp.mpf(3) / ((n - 1) * (n + 1))
+    d6 = m6 - mp.mpf(15) / ((n - 1) * (n + 1) * (n + 3))
+    lam = mp.mpf(n - 3) / 2
+    # E[P_k²] of the monic polynomial under the beta density.
+    h = lambda k: mp.factorial(k) * mp.rf(2 * lam, k) / (4 ** k * mp.rf(lam, k) * mp.rf(lam + 1, k))
+    # ∫_x f·P_k = f(x)(1 − x²)·P_k'(x)/(k(k + n − 3)), with E[P_4] = δ4 and
+    # E[P_6] = δ6 − 15·δ4/(n + 7).
+    e4 = d4 / (h(4) * 4 * (n + 1))
+    e6 = (d6 - 15 * d4 / (n + 7)) / (h(6) * 6 * (n + 3))
+    dp4 = 4 * x * (x * x - mp.mpf(3) / (n + 3))
+    dp6 = 6 * x * (x ** 4 - 10 * x * x / (n + 7) + mp.mpf(15) / ((n + 5) * (n + 7)))
+    f = mp.gamma(mp.mpf(n - 1) / 2) / (mp.sqrt(mp.pi) * mp.gamma(mp.mpf(n - 2) / 2)) * (1 - x * x) ** (mp.mpf(n - 2) / 2)
+    tail = mp.betainc(mp.mpf(n - 2) / 2, 0.5, 0, 1 - x * x, regularized=True) / 2 + f * (e4 * dp4 + e6 * dp6)
+    return max(tail, 1 / mp.factorial(n))
+
+
+def _spearman_moments(n):
+    """E r_s⁴ and E r_s⁶ without ties, as fractions."""
+    m4 = Fraction(3 * (25 * n ** 3 - 38 * n ** 2 - 35 * n + 72), 25 * n * (n + 1) * (n - 1) ** 3)
+    m6 = Fraction(3675 * n ** 8 - 13083 * n ** 7 - 534 * n ** 6 + 71454 * n ** 5 - 68349 * n ** 4
+                  - 150243 * n ** 3 + 162840 * n ** 2 + 132480 * n - 86400,
+                  245 * n ** 3 * (n + 1) ** 3 * (n - 1) ** 5)
+    return m4, m6
+
+
+def _kendall_counts(n):
+    """Permutations of n by their number of inversions, in Python integers."""
+    c = [1]
+    for j in range(2, n + 1):
+        c = [sum(c[max(0, i - j + 1):i + 1]) for i in range(len(c) + j - 1)]
+    return c
+
+
+def _lattice_p(q, le, top, side):
+    """p from `le(q)` = P(Q ≤ q), Q symmetric on 0..top and small for a positive
+    correlation."""
+    p = {"greater": lambda: le(q), "less": lambda: le(top - q),
+         "two_sided": lambda: min(1, 2 * le(min(q, top - q)))}[side]()
+    return mp.mpf(p.numerator) / p.denominator if isinstance(p, Fraction) else mp.mpf(p)
+
+
+def gen_htest_rankcor():
+    mp.mp.dps = 60
+    failures = []
+    counts = {n: _spearman_counts(n) for n in range(3, 21)}
+    r_jobs, r_want = [], []
+    for n, c in counts.items():
+        assert sum(c) == math.factorial(n) and c == c[::-1], n
+        if n <= 7:
+            brute = [0] * len(c)
+            for p in itertools.permutations(range(n)):
+                brute[sum((i - v) ** 2 for i, v in enumerate(p)) // 2] += 1
+            assert brute == c, n
+        if n >= 5:
+            r = [1 - Fraction(12 * q, n ** 3 - n) for q in range(len(c))]
+            m = tuple(sum(w * v ** k for w, v in zip(c, r)) / math.factorial(n) for k in (4, 6))
+            assert m == _spearman_moments(n), n
+        for q in (len(c) // 20, len(c) // 5, len(c) // 3):
+            r_jobs.append({"func": "spearman_exact", "args": [2 * q, n]})
+            r_want.append(sum(c[:q + 1]) / math.factorial(n))
+    for j, r, w in zip(r_jobs, _run_r(r_jobs), r_want):
+        if r is None or abs(r - w) > CONV_REL * w:
+            failures.append((j, r, w))
+
+    # The corrected tail over the upper half, down to p about 1e-280.
+    approx = []
+    for n in (15, 16, 17, 20, 25, 33, 50, 100, 301, 1000, 10_000, 100_000, 1_000_000):
+        top = (n ** 3 - n) // 6
+        for z in (0, 0.01, 0.3, 1, 1.7, 2.5, 3.2, 4, 5, 7, 12, 25, 35):
+            r = z / math.sqrt(n - 1)
+            if r < 1:
+                q = min(int(top / 2 * (1 - r)), (top - 1) // 2)
+                approx.append([n, q, float(_spearman_upper(q, n))])
+        if n <= 50:
+            approx += [[n, q, float(_spearman_upper(q, n))] for q in (0, 1, top // 20)]
+
+    kendall = []
+    for n in range(3, 101):
+        c = _kendall_counts(n)
+        cum = list(itertools.accumulate(c))
+        assert cum[-1] == math.factorial(n)
+        top = len(c) - 1
+        sd = math.sqrt(n * (n - 1) * (2 * n + 5) / 72)
+        ds = {0, 1, 2, top // 2 - 1, top // 2, top // 2 + 1, top - 1, top}
+        ds |= {int(top / 2 + z * sd) for z in (-9, -5, -3.3, -2.6, -2, -1, 1, 2.6)}
+        for d in sorted(d for d in ds if 0 <= d <= top):
+            kendall.append([n, d, cum[d] / cum[-1]])
+        if n in (3, 10, 33, 60, 100):
+            for d in (0, top // 3):
+                a = list(range(n))
+                sp = float(st.kendalltau(a, _with_inversions(n, d), method="exact", alternative="greater").pvalue)
+                if abs(sp - cum[d] / cum[-1]) > CONV_REL * sp:
+                    failures.append(("kendall exact", n, d, sp))
+
+    rng = np.random.default_rng(20261223)
+    def normals(n):
+        return [float(v) for v in rng.normal(size=n)]
+    def related(a, k):
+        return [k * u + v for u, v in zip(a, normals(len(a)))]
+    def levels(n, k):
+        return [float(v) for v in rng.integers(0, k, n)]
+    cases = []
+    for n, k in ((3, 1), (4, 0), (7, 1), (12, 0.8), (14, -0.7), (15, 0.8), (20, 0.9), (30, -0.5), (49, 0.3), (100, 0.4),
+                 (101, 0.4), (250, 0.3)):
+        a = normals(n)
+        cases.append((f"no ties, n {n}", a, related(a, k)))
+    for n in (5, 14, 15, 40):
+        a, b = list(map(float, range(n))), sorted(normals(n))
+        cases += [(f"ascending, n {n}", a, b), (f"descending, n {n}", a, b[::-1])]
+    for n, k in ((8, 3), (10, 3), (12, 5), (30, 4), (60, 10), (200, 5), (300, 40)):
+        a = levels(n, k)
+        cases.append((f"ties, n {n}, {k} levels", a, [v + w for v, w in zip(a, levels(n, k))]))
+    a = normals(25)
+    cases.append(("ties in b only", a, [float(round(v)) for v in a]))
+    cases.append(("ties in a only", [float(round(v)) for v in a], related(a, 0.5)))
+    cases.append(("one tie, n 14", [1.0] + [float(v) for v in range(1, 14)], normals(14)))
+    cases.append(("ascending with ties", [1.0, 1, 2, 3, 3, 4], [2.0, 2, 5, 6, 6, 9]))
+    cases.append(("two levels", levels(50, 2), levels(50, 2)))
+    # All but one and all but three values equal, the odd ones in the same places.
+    cases.append(("heavy ties, n 1000", [0.0] * 999 + [1.0], [0.0] * 997 + [1.0, 2.0, 3.0]))
+    # The documented example of R statpsych::ci.spear: 0.5841, 0.9638.
+    cases.append(("statpsych", [21.0, 4, 9, 12, 35, 18, 10, 22, 24, 1, 6, 8, 13, 16, 19],
+                  [67.0, 28, 30, 28, 52, 40, 25, 37, 44, 10, 14, 20, 28, 40, 51]))
+
+    rows, jobs, wants = [], [], []
+    def gate(label, want, func_args=None, scipy=None):
+        want = float(want)
+        if func_args is not None:
+            jobs.append({"func": "rankcor", "args": func_args}); wants.append((label, want))
+        if scipy is not None and not abs(scipy - want) <= CONV_REL * abs(want) + 1e-15 * (abs(want) > 1e-3):
+            failures.append((label, "scipy", scipy, want))
+    alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}
+    for name, a, b in cases:
+        n = len(a)
+        ra, rb = ([2 * sum(y < x for y in v) + sum(y == x for y in v) - n for x in v] for v in (a, b))  # 2·rank − n − 1
+        sab, saa, sbb = (sum(x * y for x, y in zip(u, v)) for u, v in ((ra, rb), (ra, ra), (rb, rb)))
+        r2 = Fraction(sab * sab, saa * sbb)
+        sign = (sab > 0) - (sab < 0)
+        rho = sign * mp.sqrt(mp.mpf(r2.numerator) / r2.denominator)
+        t = sign * mp.inf if r2 == 1 else sign * mp.sqrt((n - 2) * mp.mpf(r2.numerator) / (r2.denominator - r2.numerator))
+        s, pa, pb = 0, 0, 0
+        for i in range(n):
+            for k in range(i):
+                u, v = (a[i] > a[k]) - (a[i] < a[k]), (b[i] > b[k]) - (b[i] < b[k])
+                s, pa, pb = s + u * v, pa + abs(u), pb + abs(v)
+        pairs = n * (n - 1) // 2
+        untied = pa == pairs and pb == pairs
+        tau = s / mp.sqrt(pa * pb)
+        a3, b3 = saa - 2 * pa, sbb - 2 * pb
+        var = Fraction(a3 * b3, n * (n - 1) * (n - 2)) + Fraction(4 * pa * pb, 2 * n * (n - 1))
+        if untied:
+            assert var == Fraction(n * (n - 1) * (2 * n + 5), 18)
+        z = s / mp.sqrt(mp.mpf(var.numerator) / var.denominator)
+        row = {"name": name, "a": a, "b": b, "rho": float(rho), "t": None if r2 == 1 else float(t),
+               "s": s, "tau": float(tau), "spearman_p": [], "kendall_p": [], "ci": []}
+        args = [float(v) for v in a + b]
+        heavy = name.startswith("heavy")
+        gate(name + " rho", rho, [1, 0] + args, float(st.spearmanr(a, b).statistic))
+        gate(name + " tau", tau, [2, 0] + args, float(st.kendalltau(a, b).statistic))
+        for i, side in enumerate(SIDES):
+            if untied and n <= 14:
+                c, f = counts[n], math.factorial(n)
+                p = _lattice_p((saa - sab) // 4, lambda q: Fraction(sum(c[:q + 1]), f), len(c) - 1, side)
+            elif untied:
+                top = (n ** 3 - n) // 6
+                up = lambda q: (_spearman_upper(q, n) if 2 * q < top else
+                                1 - _spearman_upper(top - 1 - q, n) if q < top else 1)
+                p = _lattice_p((saa - sab) // 4, up, top, side)
+            else:
+                if r2 == 1:   # the limit of the t tail
+                    p = mp.mpf(1 if side == ("less" if t > 0 else "greater") else 0)
+                else:
+                    p = _h_t_side(t, n - 2, side)
+                    gate(f"{name} spearman {side}", p, [1, 1, i, 0] + args,
+                         float(st.spearmanr(a, b, alternative=alts[side]).pvalue))
+            row["spearman_p"].append(float(p))
+            if untied and n <= 100:
+                c = _kendall_counts(n)
+                f = math.factorial(n)
+                p = _lattice_p((pairs - s) // 2, lambda q: Fraction(sum(c[:q + 1]), f), len(c) - 1, side)
+                r_ok = n < 50 and p > 1e-6
+                gate(f"{name} kendall {side}", p, [2, 1, i, 1] + args if r_ok else None,
+                     float(st.kendalltau(a, b, method="exact", alternative=alts[side]).pvalue))
+            else:
+                p = {"less": mp.erfc(-z / mp.sqrt(2)) / 2, "greater": mp.erfc(z / mp.sqrt(2)) / 2,
+                     "two_sided": mp.erfc(abs(z) / mp.sqrt(2))}[side]
+                # R's variance is a difference of large terms: too coarse at heavy ties.
+                gate(f"{name} kendall {side}", p, None if heavy else [2, 1, i, 0] + args,
+                     None if heavy else float(st.kendalltau(a, b, method="asymptotic", alternative=alts[side]).pvalue))
+            row["kendall_p"].append(float(p))
+        if n >= 4:
+            for level in (0.95, 0.999):
+                half = mp.sqrt(2) * mp.erfinv(mp.mpf(level)) * mp.sqrt((1 + rho * rho / 2) / (n - 3))
+                ends = [rho, rho] if r2 == 1 else [mp.tanh(mp.atanh(rho) + e * half) for e in (-1, 1)]
+                row["ci"].append([level, *map(float, ends)])
+        if name == "statpsych":
+            assert [round(v, 4) for v in row["ci"][0][1:]] == [0.5841, 0.9638], row["ci"]
+        rows.append(row)
+    for (label, want), r in zip(wants, _run_r(jobs)):
+        if r is None or abs(r - want) > CONV_REL * abs(want) + 1e-15 * (abs(want) > 1e-3):
+            failures.append((label, "R", r, want))
+    if failures:
+        print("\n*** HTEST_RANKCOR GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "rankcor_null.json"), "w") as f:
+        half = [[n, c[:len(c) // 2 + 1]] for n, c in counts.items()]
+        json.dump({"spearman_counts": half, "spearman_approx": approx, "kendall": kendall}, f)
+    with open(os.path.join(OUT, "htest_rankcor.json"), "w") as f:
+        json.dump(rows, f)
+    print(f"wrote rankcor_null.json and htest_rankcor.json ({len(rows)} samples, {len(jobs)} R checks)")
+
+
+def _with_inversions(n, d):
+    """A permutation of 0..n−1 with d inversions."""
+    out, left = [], list(range(n))
+    while left:
+        k = min(d, len(left) - 1)
+        out.append(left.pop(k)); d -= k
+    return out
+
+
+# ===========================================================================
+# Area: dist extreme — parameters at the ends of the f64 range, where scipy and
+# R overflow or underflow in an intermediate: mpmath only, at the exact f64
+# parameters.
+# ===========================================================================
+def _moment(name, a, m):
+    """Moment `m` of distribution `name` at the mpf parameters `a` (the crate's
+    parameterisation), from the textbook closed form."""
+    var = lambda: _moment(name, a, "variance")
+    if m == "sd":
+        return mp.sqrt(var())
+    if name == "FisherF":
+        d, n = a
+        return {"variance": lambda: 2 * n**2 * (d + n - 2) / (d * (n - 2)**2 * (n - 4))}[m]()
+    if name == "Weibull":
+        g = lambda i: mp.gamma(1 + i / a[0])
+        return {"mean": lambda: a[1] * g(1), "variance": lambda: a[1]**2 * (g(2) - g(1)**2)}[m]()
+    if name == "LogNormal":
+        mu, s2 = a[0], a[1]**2
+        return {"variance": lambda: mp.expm1(s2) * mp.exp(2 * mu + s2)}[m]()
+    return {
+        ("Normal", "variance"): lambda: a[1]**2,
+        ("Uniform", "variance"): lambda: (a[1] - a[0])**2 / 12,
+        ("Exponential", "variance"): lambda: a[0]**-2,
+        ("ChiSquared", "variance"): lambda: 2 * a[0],
+        ("ChiSquared", "skewness"): lambda: mp.sqrt(8 / a[0]),
+        ("Cauchy", "entropy"): lambda: mp.log(4 * mp.pi * a[1]),
+        ("Gamma", "variance"): lambda: a[0] / a[1]**2,
+        ("Beta", "mean"): lambda: a[0] / (a[0] + a[1]),
+        ("Beta", "variance"): lambda: a[0] * a[1] / ((a[0] + a[1])**2 * (a[0] + a[1] + 1)),
+        ("InverseGaussian", "variance"): lambda: a[0]**3 / a[1],
+        ("InverseGaussian", "skewness"): lambda: 3 * mp.sqrt(a[0] / a[1]),
+        ("InverseGaussian", "kurtosis"): lambda: 15 * a[0] / a[1],
+        ("Geometric", "variance"): lambda: (1 - a[0]) / a[0]**2,
+        ("NegBinomial", "mean"): lambda: a[0] * a[1] / (1 - a[1]),
+        ("NegBinomial", "variance"): lambda: a[0] * a[1] / (1 - a[1])**2,
+    }[name, m]()
+
+
+def gen_dist_moments_extreme():
+    """dist_moments_extreme.json: [distribution, parameters, moment, value]
+    where the moment is a normal f64 but its textbook formula leaves the f64
+    range on the way."""
+    points = [
+        ("Normal", [0.0, 1e200], "sd"), ("Normal", [0.0, 1e-170], "sd"),
+        ("ChiSquared", [1.5e308], "sd"), ("ChiSquared", [2.3e-308], "skewness"),
+        ("FisherF", [5.0, 1e110], "variance"), ("FisherF", [1e100, 1e100], "variance"),
+        ("FisherF", [1e-300, 1e10], "variance"), ("FisherF", [1e-305, 4.000000000000001], "sd"),
+        ("Uniform", [-1e308, 1.5e308], "sd"), ("Uniform", [0.0, 1e-200], "sd"),
+        ("Exponential", [1e200], "sd"), ("Exponential", [1e-200], "sd"),
+        ("Cauchy", [0.0, 1e308], "entropy"), ("Cauchy", [0.0, 0.08], "entropy"),
+        ("Weibull", [0.005, 1e-300], "mean"), ("Weibull", [0.008, 1e-200], "sd"),
+        ("Weibull", [0.02, 1e-158], "variance"), ("Weibull", [30.0, 1e-170], "sd"),
+        ("Weibull", [1.5, 1e200], "sd"),
+        ("LogNormal", [-670.0, 24.5], "variance"), ("LogNormal", [0.0, 1e-170], "sd"),
+        ("LogNormal", [600.0, 1.0], "sd"), ("LogNormal", [-700.0, 30.0], "sd"),
+        ("Gamma", [1e200, 1e160], "variance"), ("Gamma", [1e-100, 1e-165], "variance"),
+        ("Gamma", [1e10, 1e200], "sd"),
+        ("Beta", [1e308, 1.2e308], "mean"), ("Beta", [1e-200, 1e200], "sd"),
+        ("Beta", [1e308, 1.2e308], "sd"),
+        ("InverseGaussian", [1e120, 1e120], "variance"), ("InverseGaussian", [1e-120, 1e-100], "variance"),
+        ("InverseGaussian", [1e200, 1e300], "sd"), ("InverseGaussian", [1e-160, 1e200], "skewness"),
+        ("InverseGaussian", [1e308, 1e10], "kurtosis"),
+        ("Geometric", [8e-155], "variance"), ("Geometric", [1e-200], "sd"),
+        ("NegBinomial", [1e-320, 0.9999999999999999], "mean"), ("NegBinomial", [1e-320, 0.9999999999999999], "variance"),
+        ("NegBinomial", [1e-200, 1e-200], "sd"), ("NegBinomial", [1e300, 0.9999999999], "sd"),
+    ]
+    rows = []
+    for name, a, m in points:
+        # The Weibull differences and expm1 cancel by up to about 340 digits.
+        with mp.workdps(400):
+            v = _f64(_moment(name, [mp.mpf(x) for x in a], m))
+        assert v is not None and abs(v) > 2.3e-308, (name, a, m, v)
+        rows.append([name, a, m, v])
+    with open(os.path.join(OUT, "dist_moments_extreme.json"), "w") as f:
+        json.dump(rows, f, indent=0)
+    print(f"wrote dist_moments_extreme.json ({len(rows)} rows)")
+
+
+def gen_dist_moments():
+    """dist_moments.json: [distribution, parameters (the crate's), moment, value]
+    for every skewness, excess kurtosis, entropy, mean, variance and sd the crate
+    provides, from SciPy's own formulas; null where SciPy has nan or ∞."""
+    m2, m4 = ["mean", "variance", "sd"], ["mean", "variance", "sd", "skewness", "kurtosis"]
+    types = [
+        ("Normal", lambda m, s: st.norm(m, s), m4 + ["entropy"], [[1.5, 2.5], [-3.0, 0.2]]),
+        ("StudentT", st.t, m4, [[0.8], [1.5], [2.5], [3.5], [5.0], [30.0]]),
+        ("ChiSquared", st.chi2, m4, [[0.7], [3.0], [50.0]]),
+        ("FisherF", st.f, m2, [[3.0, 1.5], [3.0, 3.5], [3.0, 7.0], [12.0, 30.0]]),
+        ("Uniform", lambda a, b: st.uniform(a, b - a), m4 + ["entropy"], [[-1.0, 4.0], [0.0, 0.3]]),
+        ("Exponential", lambda r: st.expon(scale=1 / r), m4 + ["entropy"], [[0.4], [7.0]]),
+        ("Cauchy", st.cauchy, m4 + ["entropy"], [[1.0, 2.5]]),
+        ("Weibull", lambda k, s: st.weibull_min(k, scale=s), m2, [[0.8, 2.0], [3.5, 0.6]]),
+        ("LogNormal", lambda m, s: st.lognorm(s, scale=math.exp(m)), m2, [[0.5, 0.3], [-1.0, 1.4]]),
+        ("Gamma", lambda a, r: st.gamma(a, scale=1 / r), m4, [[0.6, 3.0], [9.0, 0.5]]),
+        ("Beta", st.beta, m2, [[0.5, 0.7], [2.0, 5.0], [40.0, 3.0]]),
+        ("InverseGaussian", lambda m, l: st.invgauss(m / l, scale=l), m4, [[1.5, 4.0], [3.0, 0.8]]),
+        ("Bernoulli", st.bernoulli, m2, [[0.25], [0.9]]),
+        ("Binomial", st.binom, m2, [[12, 0.3], [400, 0.85]]),
+        ("Poisson", st.poisson, m4, [[0.4], [30.0]]),
+        ("Geometric", st.geom, m2, [[0.2], [0.75]]),
+        ("NegBinomial", lambda r, p: st.nbinom(r, 1 - p), m2, [[2.5, 0.4], [20.0, 0.75]]),
+        ("Hypergeometric", st.hypergeom, m2, [[50, 12, 9], [1000, 400, 30]]),
+    ]
+    rows = []
+    for name, make, moments, params in types:
+        for a in params:
+            d = make(*a)
+            mvsk = [float(v) for v in d.stats(moments="mvsk")]
+            val = {"mean": mvsk[0], "variance": mvsk[1], "sd": float(d.std()),
+                   "skewness": mvsk[2], "kurtosis": mvsk[3], "entropy": float(d.entropy())}
+            rows += [[name, a, m, val[m] if math.isfinite(val[m]) else None] for m in moments]
+    with open(os.path.join(OUT, "dist_moments.json"), "w") as f:
+        json.dump(rows, f, indent=0)
+    print(f"wrote dist_moments.json ({len(rows)} rows)")
+
+
 AREAS = {
     "special":      gen_special,
     "htest":        gen_htest,
-    "dist":         gen_dist,
+    "dist":         gen_dist_moments,
     "density":      gen_density,
     "transform":    gen_transform,
     "descriptives": gen_descriptives,
-    "studentized_range": gen_studentized_range,
-    "htest_fits":   gen_htest_fits,
+    "dist_extreme": gen_dist_moments_extreme,
+    "htest_fits":   lambda: (gen_htest_fits(), gen_htest_prop_ci()),
     "htest_perm":   gen_htest_perm,
+    "htest_rank":   lambda: (gen_htest_rank(), gen_htest_bm(), gen_htest_ks2(), gen_htest_skew(), gen_htest_ks1(), gen_htest_fisher()),
     "multi":        gen_multi,
     "linalg":       gen_linalg,
+    "linalg_scales": gen_linalg_scales,
     "htest_ols":    gen_htest_ols,
+    "htest_ols_weird": gen_htest_ols_weird,
+    "htest_ols_large": gen_htest_ols_large,
+    "htest_cor_near": gen_htest_cor_near,
+    "htest_logistic": gen_htest_logistic,
+    "htest_logistic_skewed": gen_htest_logistic_skewed,
+    "htest_rankcor": gen_htest_rankcor,
 }
 
 

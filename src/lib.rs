@@ -11,8 +11,10 @@
 //! generation, sign-flip generation, the permutation-test draws, p-values
 //! from stored nulls (`p_fwe`, `min_p_value`, `null_z`), the
 //! `NullDist`/`BootDist` distribution accumulators, and a serial reference
-//! driver). Feature-gated: `dist` (continuous + discrete distribution objects
-//! with CDF/SF/PDF/quantile).
+//! driver), and the traits a continuous distribution implements
+//! (`dist::ContinuousCdf`, `dist::Distribution`). Feature-gated: `dist`
+//! (continuous + discrete distribution objects with CDF/SF/PDF/quantile, and
+//! the multivariate normal).
 //!
 //! ## Float math
 //!
@@ -26,30 +28,33 @@
 //!
 //! ## Accuracy policy
 //!
-//! Every function in `special::incomplete`, `dist::continuous`, and
-//! `dist::discrete` is checked against mpmath by `scripts/accuracy_sweep.py`
-//! and scored by an error ratio r = observed relative error / (max(κ, 1) · ε),
-//! where κ is the function's condition number over its real inputs and
-//! ε = 2⁻⁵² ≈ 2.2e-16. κ·ε is the error of a backward-stable algorithm, so r
-//! counts how many times worse than that this implementation is: r ≤ 10 is
-//! `limit` (at the accuracy the problem allows), 10 to 1000 is `review` (fixed
-//! when cheap), and above 1000 is `bug` (a structural error such as
-//! cancellation, a subnormal intermediate, or a coarse grid).
+//! The functions in `special` and the `dist` types are checked against
+//! reference values correct to about 1 ulp of f64; `tests/accuracy.rs` replays
+//! a fixed sample of them on every test run. A row passes when its relative error, taken against at least 2⁻¹⁰²², is at
+//! most 1e-14, or at most 1e-12 with r ≤ 10 or as a speed exception, where r is
+//! the error in units of ε · max(K, |truth|, 2⁻¹⁰²²), ε = 2⁻⁵², and K is |truth|
+//! times the summed relative sensitivities to the inputs, leaving out shape
+//! parameters with an integer value. K·ε is the error of a backward-stable
+//! algorithm, so r counts how many times worse than that this implementation is.
+//! A speed exception is a region where a more accurate method exists but costs
+//! too much time or is too complicated; the module tables list each one with its
+//! inputs and the speed gained or what is too complicated.
 //!
-//! Also a bug regardless of r: a probability outside [0, 1]; a NaN or error
-//! for a valid input (a discrete quantile past `i64::MAX` is an error by
-//! contract, not a bug); a quantile outside its support; and `quantile(1)` on
-//! a bounded support other than its largest point of positive mass. A cdf
-//! that decreases (an sf that increases) between two points of one parameter
-//! set is a bug once the drop exceeds 10 · max(κ, 1) · ε relative; smaller
-//! drops are reported as seam steps, where two branches each accurate to
-//! about ε meet, not as violations.
+//! A log-valued output (`ln_cdf`, `ln_sf`, `log_density`, `log_mass`, `ln_gamma`,
+//! `ln_beta`, the log incomplete gamma and beta) whose exp(truth) is a normal f64
+//! and with |truth| > 1 must also have an absolute error at most 1e-12, with
+//! r ≤ 10 or a speed exception when it is above 1e-14. An absolute error δ in
+//! ln f is a relative error δ in f, so the cap makes each log row as strict as
+//! its exp twin.
 //!
-//! Where κ is huge because the function is near a zero of its own (a
-//! location-family quantile landing near 0), r hides errors; the harness
-//! also reports the absolute error there. Per-function results are in the
-//! accuracy tables at the top of `special::incomplete`, `dist::continuous`,
-//! and `dist::discrete`. They describe the `bit-parity` build.
+//! A NaN, an error for a valid input, a hang, and a wrong discrete quantile
+//! always fail. Symmetries must hold bit for bit and complements (`cdf` and
+//! `sf`) within 5 ulps of the exact sum.
+//!
+//! Per-function results are in the accuracy tables at the top of
+//! `special::incomplete`, `dist::continuous`, `dist::discrete`,
+//! `dist::multivariate` and `special`.
+//! They describe the `bit-parity` build.
 //!
 //! ```
 //! use commonstats::htest::*;
@@ -62,9 +67,8 @@
 //! ```
 #![no_std]
 #![forbid(unsafe_code)]
-// Public statistical items must be documented per the convention standard.
-// `warn` for now; promote to `deny` once the backlog is filled.
-#![warn(missing_docs)]
+#![deny(non_ascii_idents)]
+#![warn(missing_docs, clippy::too_many_lines)]
 
 extern crate alloc;
 // `#[cfg(test)] mod tests` blocks in `src/` compile inside this crate and need `std`
@@ -73,9 +77,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod accum;
+mod dd;
 pub mod density;
 pub mod descriptive;
-#[cfg(feature = "dist")]
 pub mod dist;
 pub mod error;
 pub mod htest;
@@ -92,11 +96,12 @@ pub use error::StatError;
 pub use sidedness::Sidedness;
 
 pub use descriptive::{
-    Ddof, Describe, count, cov, describe, kurtosis_excess, max, mean, median, min, pearson, range,
-    sd, skewness, sum, var,
+    Ddof, Describe, count, cov, describe, kendall_tau, kurtosis_excess, max, mean, median, min,
+    pearson, range, sd, skewness, spearman, sum, var,
 };
 pub use htest::{
-    Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Group, Groups,
-    GroupsH, Method, Ols, OlsH, OneSample, OneSampleH, PermInfo, Proportion, ProportionH, Table,
-    TableH, TestResult, TwoSample, TwoSampleH, VarAssumption, p_adjust_bh,
+    Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Gof, GofH,
+    Group, Groups, GroupsH, KsExact, Logistic, LogisticH, Method, Ols, OlsH, OneSample, OneSampleH,
+    PermInfo, Proportion, ProportionH, Table, TableH, TestResult, TwoSample, TwoSampleH,
+    VarAssumption, p_adjust_bh,
 };

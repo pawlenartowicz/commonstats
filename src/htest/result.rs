@@ -20,9 +20,10 @@ use alloc::vec::Vec;
 /// assert_eq!(r.statistic, f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap().statistic);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Method {
     /// The analytic reference distribution of the statistic (t, F, χ², exact
-    /// binomial).
+    /// binomial, a rank statistic's exact counts or its approximation).
     Analytic,
     /// Permutation null with `n_perm` draws in total, the identity included:
     /// draw 0 is the observed data, draws `1..n_perm` are random, drawn from
@@ -30,14 +31,22 @@ pub enum Method {
     /// [`crate::resample::draw_sign_flips`]). Sign flips enumerate all `2ⁿ` patterns
     /// instead when `n < 64` and `2ⁿ ≤ n_perm`. With `B` the draw count and
     /// `T` the statistic oriented by the side (itself for `Greater`, negated
-    /// for `Less`, absolute for `TwoSided`), p = `#{d in 0..B : T_d ≥ T_0} / B`,
-    /// so p ≥ 1/B. The same data, seed and `n_perm` give the same draws and the
-    /// same p as neurostats. `statistic` and `df` of the result stay the
-    /// analytic test's; only `p_value` comes from the draws. Each fit's `test`
+    /// for `Less`, absolute for `TwoSided`; for `TwoSampleH::Ks` the side's own
+    /// D, never negated), p = `#{d in 0..B : T_d ≥ T_0} / B`,
+    /// so p ≥ 1/B; a NaN draw counts as at least as extreme, and a NaN
+    /// observed statistic gives p = NaN. A draw that ties a finite `T_0` up to
+    /// rounding (the tie rule in [`crate::resample`]) counts, and
+    /// `PermInfo::null` holds it as `T_0`. Draws that rearrange the data into a mirror image of the
+    /// observed arrangement have the same statistic, and only rounding sets
+    /// them apart. The same data, seed and `n_perm` give the same draws.
+    /// `statistic` and `df` of the result stay the
+    /// analytic test's; only `p_value` comes from the draws (the Mann–Whitney
+    /// draw statistic is U − nA·nB/2, so `PermInfo::null` and `null_max` are on
+    /// that centred scale while `statistic` is U). Each fit's `test`
     /// names its draw rule; a hypothesis without one returns
     /// [`StatError::DomainError`], as does `n_perm` of 0 or above `u32::MAX`,
-    /// or more draws than memory can hold (8 bytes each, kept in
-    /// [`PermInfo::null`]).
+    /// or more draws than memory can hold (16 bytes each during the call, 8 of
+    /// them kept in [`PermInfo::null`]).
     Permutation {
         /// Total draw count `B`, the identity included; `1 ≤ n_perm ≤ u32::MAX`.
         n_perm: u64,
@@ -51,13 +60,17 @@ pub enum Method {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct TestResult {
-    /// Test statistic (t, F, χ², or the success count of the binomial test).
+    /// Test statistic (t, F, χ², z of the skewness and logistic tests, U,
+    /// Kendall's S, D of the Kolmogorov–Smirnov tests, the success count of the
+    /// binomial test, or the count `a` of Fisher's exact test).
     pub statistic: f64,
     /// Degrees of freedom of the reference distribution: the single df of t
-    /// and χ², d1 of F, and the number of trials of the binomial test.
-    pub df: f64,
+    /// and χ², d1 of F, and the number of trials of the binomial test. `None` for
+    /// a test without degrees of freedom; `Some(NaN)` only where a test that has
+    /// one cannot compute it (NaN in the data, no spread).
+    pub df: Option<f64>,
     /// d2 of an F: `N − k` of a one-way ANOVA, `n − p` of a regression's
-    /// partial F; `None` for every other test.
+    /// partial F, `nB − 1` of the variance ratio; `None` for every other test.
     pub df2: Option<f64>,
     /// p-value of the side in `side`.
     pub p_value: f64,
@@ -76,9 +89,10 @@ pub struct PermInfo {
     /// Whether every sign pattern was enumerated (B = 2ⁿ).
     pub exact: bool,
     /// The largest statistic among draws 1..B−1, oriented by the side as the
-    /// p-value compares it (negated for `Less`, absolute for `TwoSided`), to
-    /// show the margin of the observed statistic past the 1/B floor of the
-    /// p-value. `−∞` when B = 1; `+∞` when a draw failed (see `failed`).
+    /// p-value compares it (negated for `Less`, absolute for `TwoSided`; for
+    /// `TwoSampleH::Ks` the side's own D), to show the margin of the observed
+    /// statistic past the 1/B floor of the p-value. `−∞` when B = 1; `+∞` when a
+    /// draw failed (see `failed`).
     pub null_max: f64,
     /// Draws among 1..B−1 whose statistic is NaN: a draw with no spread
     /// (0/0), or an OLS draw whose design is degenerate. Each counts as at
@@ -87,7 +101,8 @@ pub struct PermInfo {
     pub failed: u64,
     /// The statistic of every draw, in draw order, draw 0 the observed data;
     /// `len == n_draws`. Oriented as the p-value compares it: itself for
-    /// `Greater`, negated for `Less`, absolute for `TwoSided`. NaN for a
+    /// `Greater`, negated for `Less`, absolute for `TwoSided`; for
+    /// `TwoSampleH::Ks` the side's own D. NaN for a
     /// failed draw. Feeds [`crate::resample::null_z`] and
     /// [`crate::resample::min_p_value`]; `min_p_value(&[&null])` equals
     /// `p_value`.
@@ -109,6 +124,7 @@ pub struct Ci {
 /// Which effect size to report. Each fit's `effect_size` lists the kinds its
 /// hypotheses accept; any other kind is a [`StatError::DomainError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EffectKind {
     /// The hypothesis's usual measure, named on each fit's `effect_size`.
     Default,
@@ -135,6 +151,11 @@ pub enum EffectKind {
     R,
     /// r².
     RSquared,
+    /// Spearman's rank correlation r_s, Pearson's r of the midranks.
+    SpearmanRho,
+    /// Kendall's τ_b: S over the root of (pairs not tied in one sample)·(pairs
+    /// not tied in the other).
+    KendallTauB,
     /// Cramér's V.
     CramersV,
     /// Cohen's w = √(χ²/N).
@@ -143,6 +164,13 @@ pub enum EffectKind {
     PartialR2,
     /// Cohen's f² = partial R² / (1 − partial R²).
     CohenF2,
+    /// P(A > B) + ½·P(A = B) for a random value of A and one of B.
+    ProbSuperiority,
+    /// The rank-biserial correlation, 2·`ProbSuperiority` − 1.
+    RankBiserial,
+    /// The conditional maximum-likelihood odds ratio of a 2×2 table (Fisher's
+    /// noncentral hypergeometric), R `fisher.test`'s estimate.
+    OddsRatio,
 }
 
 /// One of the two samples of a two-sample fit: `A` is the first argument.
@@ -156,7 +184,7 @@ pub enum Group {
 
 /// An effect size and the kind it is. `kind` is never [`EffectKind::Default`]:
 /// it names the measure `Default` resolved to.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct EffectSize {
     /// The measure.
@@ -202,10 +230,19 @@ pub(crate) fn upper_only(side: Sidedness) -> Result<(), StatError> {
     }
 }
 
+/// `DomainError` for a NaN hypothesis value; ±inf is an ordinary value.
+pub(crate) fn check_h(v: f64) -> Result<(), StatError> {
+    if v.is_nan() {
+        Err(StatError::DomainError("hypothesis value is NaN"))
+    } else {
+        Ok(())
+    }
+}
+
 /// A [`TestResult`] of the analytic method.
 pub(crate) fn analytic(
     statistic: f64,
-    df: f64,
+    df: Option<f64>,
     df2: Option<f64>,
     p_value: f64,
     side: Sidedness,

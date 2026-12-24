@@ -1,23 +1,36 @@
-//! Evaluates a crate function by the name the accuracy harness
-//! (`scripts/accuracy_sweep.py`) gives it, at exact inputs. Shared by
-//! `scripts/accuracy_probe.rs` (the sweep's evaluator) and
-//! `tests/accuracy.rs` (the replay of exported points), so both read the same
-//! names.
+//! Evaluates a crate function by the name the reference points give it, at
+//! exact inputs. Shared by `tests/accuracy.rs` (the replay of the points) and
+//! `benches/speed.rs`.
 //!
-//! Names: the special functions by their own name (`gamma_p`, `gamma_q`,
-//! `ln_gamma_p`, `ln_gamma_q`, `beta_reg`, `ln_beta_reg`, `ln_gamma`, `ln_beta`,
-//! `inv_beta_reg`), distribution methods as `<type>.<method>` with the type in
+//! Names: the special functions by their own name, except `gammp`, `gammq`,
+//! `ln_gammp`, `ln_gammq`, `betai`, `ln_betai`, `lgamma` and `lbeta` for
+//! `gamma_p`, `gamma_q`, `ln_gamma_p`, `ln_gamma_q`, `beta_reg`, `ln_beta_reg`,
+//! `ln_gamma` and `ln_beta`; distribution methods as `<type>.<method>` with the type in
 //! lower case (`gamma.cdf`, `negbinomial_ms.sf` for
 //! `NegBinomial::from_mean_size`). `params` are the constructor's arguments
 //! (the special functions' leading arguments), `x` the method's argument.
+//! `mvnormal.pdf` / `mvnormal.log_density` (`MultivariateNormal::density` /
+//! `log_density`) take the dimension `d` as `x` and as `params` the mean, the
+//! covariance column-major and the point (`d + d² + d` values).
+//! `logsumexp` takes its whole input as `params` (`x` is their count), and the
+//! moments are `<type>.mean`, `.variance`, `.sd`, `.skewness`,
+//! `.kurtosis_excess` and `.entropy` (`x` unused).
+//! The test null distributions (`commonstats::htest::null`) are
+//! `mannwhitney.cdf` / `.sf` (params `m`, `n`; `x` the U value),
+//! `smirnov2.sf` (params `m`, `n`; `x` the integer `k = lcm(m, n)·D`),
+//! `kolmogorov.sf` (no params; `x` = z), `ksone.sf` and `kstwo.sf` (param `n`;
+//! `x` = d).
 #![allow(dead_code)]
 
 #[cfg(feature = "dist")]
 use commonstats::dist::{
     Bernoulli, Beta, Binomial, Cauchy, ChiSquared, ContinuousCdf, ContinuousDensity, DiscreteCdf,
-    DiscreteMass, Exponential, FisherF, Gamma, Geometric, Hypergeometric, InverseGaussian,
-    LogNormal, NegBinomial, Normal, Poisson, StudentT, StudentizedRange, Uniform, Weibull,
+    DiscreteMass, Distribution, Exponential, FisherF, Gamma, Geometric, Hypergeometric,
+    InverseGaussian, LogNormal, MultivariateNormal, NegBinomial, Normal, Poisson, StudentT,
+    StudentizedRange, Uniform, Weibull,
 };
+#[cfg(feature = "dist")]
+use commonstats::htest::null;
 use commonstats::special;
 
 /// One input, written as text: digits only is an exact `i64` (integer
@@ -78,7 +91,18 @@ pub fn eval(name: &str, params: &[Arg], x: Arg) -> Result<Val, String> {
         "ln_betai" => special::incomplete::ln_beta_reg(p(0)?, p(1)?, x.f(), 1.0 - x.f()),
         "lgamma" => special::ln_gamma(x.f()),
         "lbeta" => special::ln_beta(p(0)?, x.f()),
+        "beta" => special::beta(p(0)?, x.f()),
         "inv_beta_reg" => special::inv_beta_reg(p(0)?, p(1)?, x.f()),
+        "erf" => special::erf(x.f()),
+        "logsumexp" => {
+            let xs: Vec<f64> = params.iter().map(|a| a.f()).collect();
+            special::logsumexp(&xs)
+        }
+        "erfc" => special::erfc(x.f()),
+        "gamma" => special::gamma(x.f()),
+        "digamma" => special::digamma(x.f()),
+        "erf_inv" => special::erf_inv(x.f()),
+        "erfc_inv" => special::erfc_inv(x.f()),
         _ => return eval_dist(name, params, x),
     };
     Ok(Val::F(v))
@@ -96,38 +120,15 @@ fn eval_dist(name: &str, params: &[Arg], x: Arg) -> Result<Val, String> {
         .ok_or_else(|| format!("unknown function {name}"))?;
     let p = |i: usize| param(params, i).map(Arg::f);
     let e = |e: commonstats::StatError| format!("{name}: {e}");
-    match (ty, method) {
-        ("fisherf", "ln_cdf") => {
-            return Ok(Val::F(FisherF::new(p(0)?, p(1)?).map_err(e)?.ln_cdf(x.f())));
-        }
-        ("fisherf", "ln_sf") => {
-            return Ok(Val::F(FisherF::new(p(0)?, p(1)?).map_err(e)?.ln_sf(x.f())));
-        }
-        ("gamma", "ln_cdf") => {
-            return Ok(Val::F(Gamma::new(p(0)?, p(1)?).map_err(e)?.ln_cdf(x.f())));
-        }
-        ("inversegaussian", "ln_cdf") => {
-            return Ok(Val::F(
-                InverseGaussian::new(p(0)?, p(1)?).map_err(e)?.ln_cdf(x.f()),
-            ));
-        }
-        ("inversegaussian", "ln_sf") => {
-            return Ok(Val::F(
-                InverseGaussian::new(p(0)?, p(1)?).map_err(e)?.ln_sf(x.f()),
-            ));
-        }
-        ("studentizedrange", "ln_cdf") => {
-            return Ok(Val::F(
-                StudentizedRange::new(p(0)?, p(1)?)
-                    .map_err(e)?
-                    .ln_cdf(x.f()),
-            ));
-        }
-        ("studentizedrange", "ln_sf") => {
-            return Ok(Val::F(
-                StudentizedRange::new(p(0)?, p(1)?).map_err(e)?.ln_sf(x.f()),
-            ));
-        }
+    let size =
+        |i: usize| usize::try_from(param(params, i)?.i()?).map_err(|_| format!("{name}: bad size"));
+    match name {
+        "mannwhitney.cdf" => return Ok(Val::F(null::mann_whitney_cdf(x.f(), size(0)?, size(1)?))),
+        "mannwhitney.sf" => return Ok(Val::F(null::mann_whitney_sf(x.f(), size(0)?, size(1)?))),
+        "smirnov2.sf" => return Ok(Val::F(null::smirnov2_sf(x.i()?, size(0)?, size(1)?))),
+        "kolmogorov.sf" => return Ok(Val::F(null::kolmogorov_limit_sf(x.f()))),
+        "ksone.sf" => return Ok(Val::F(null::smirnov_sf(size(0)?, x.f()))),
+        "kstwo.sf" => return Ok(Val::F(null::kolmogorov_sf(size(0)?, x.f()))),
         _ => {}
     }
     match ty {
@@ -168,12 +169,36 @@ fn eval_dist(name: &str, params: &[Arg], x: Arg) -> Result<Val, String> {
             method,
             x,
         ),
+        "mvnormal" => {
+            let d = usize::try_from(x.i()?).map_err(|_| format!("{name}: bad dimension"))?;
+            let v: Vec<f64> = params.iter().map(|a| a.f()).collect();
+            if d.checked_mul(d + 2) != Some(v.len()) {
+                return Err("mvnormal: expected d² + 2d parameters".into());
+            }
+            let (mean, rest) = v.split_at(d);
+            let (cov, pt) = rest.split_at(d * d);
+            let m = MultivariateNormal::new(mean, cov).map_err(e)?;
+            match method {
+                "pdf" => m.density(pt),
+                "log_density" => m.log_density(pt),
+                _ => return Err(format!("unknown method {method}")),
+            }
+            .map(Val::F)
+            .map_err(e)
+        }
         _ => Err(format!("unknown function {name}")),
     }
 }
 
 #[cfg(feature = "dist")]
-fn cont<D: ContinuousCdf + ContinuousDensity>(d: D, method: &str, x: Arg) -> Result<Val, String> {
+fn cont<D: ContinuousCdf + ContinuousDensity + Distribution>(
+    d: D,
+    method: &str,
+    x: Arg,
+) -> Result<Val, String> {
+    if let Some(v) = moment(&d, method) {
+        return v;
+    }
     let x = x.f();
     let e = |e: commonstats::StatError| format!("{method}: {e}");
     Ok(Val::F(match method {
@@ -181,6 +206,8 @@ fn cont<D: ContinuousCdf + ContinuousDensity>(d: D, method: &str, x: Arg) -> Res
         "sf" => d.sf(x),
         "pdf" => d.density(x),
         "log_density" => d.log_density(x),
+        "ln_cdf" => d.ln_cdf(x),
+        "ln_sf" => d.ln_sf(x),
         "quantile" => d.quantile(x).map_err(e)?,
         "isf" => d.isf(x).map_err(e)?,
         _ => return Err(format!("unknown method {method}")),
@@ -188,7 +215,14 @@ fn cont<D: ContinuousCdf + ContinuousDensity>(d: D, method: &str, x: Arg) -> Res
 }
 
 #[cfg(feature = "dist")]
-fn disc<D: DiscreteCdf + DiscreteMass>(d: D, method: &str, x: Arg) -> Result<Val, String> {
+fn disc<D: DiscreteCdf + DiscreteMass + Distribution>(
+    d: D,
+    method: &str,
+    x: Arg,
+) -> Result<Val, String> {
+    if let Some(v) = moment(&d, method) {
+        return v;
+    }
     let e = |e: commonstats::StatError| format!("{method}: {e}");
     Ok(match method {
         "mass" => Val::F(d.mass(x.i()?)),
@@ -198,4 +232,20 @@ fn disc<D: DiscreteCdf + DiscreteMass>(d: D, method: &str, x: Arg) -> Result<Val
         "quantile" => Val::I(d.quantile(x.f()).map_err(e)?),
         _ => return Err(format!("unknown method {method}")),
     })
+}
+
+/// `Some` for a moment method (`mean`, `variance`, `sd`, `skewness`,
+/// `kurtosis_excess`, `entropy`): its value, or `Err` where the type has none.
+#[cfg(feature = "dist")]
+fn moment(d: &impl Distribution, method: &str) -> Option<Result<Val, String>> {
+    let v = match method {
+        "mean" => d.mean(),
+        "variance" => d.variance(),
+        "sd" => d.sd(),
+        "skewness" => d.skewness(),
+        "kurtosis_excess" => d.kurtosis_excess(),
+        "entropy" => d.entropy(),
+        _ => return None,
+    };
+    Some(v.map(Val::F).ok_or_else(|| format!("{method}: undefined")))
 }

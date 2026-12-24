@@ -3,7 +3,85 @@
 All notable changes to this crate are documented in this file. Earlier
 releases (0.1.0–0.2.2) predate it.
 
-## [0.4.1]
+## [0.5.0] — 2026-12-24
+
+0.5.0 is close to a new package. This section describes what the crate offers now. What to change in code written for 0.4 is at the end.
+
+### Principles
+
+- **No silent failure.** An invalid call returns a `StatError`. Nothing panics, and NaN appears only where it is the mathematically correct answer.
+- **NaN in data propagates**, in batch functions, accumulators, transforms and tests. `Table`, `Counts`, `p_adjust_bh` and `quantile_map` return an error for it instead. `nan::complete`, `nan::complete_pairs` and `nan::complete_rows` drop NaN, `nan::check` turns it into an error.
+- **Measured accuracy.** The distributions and special functions are checked against reference values correct to about 1 ulp of f64: 1e-14 relative on ordinary inputs, 1e-12 at worst. The tables in the module docs give the measured error of each function and list every exception.
+- **Reproducible randomness.** Every permutation, sign flip and bootstrap draw is a function of `(seed, draw_id)`, whatever the number of threads.
+- **The same code everywhere.** Pure Rust, `no_std` with `alloc`, native and WebAssembly. With the feature `bit-parity` every target gives the same bits.
+
+### Descriptives and accumulators
+
+- `count`, `sum`, `mean`, `var`, `sd`, `skewness`, `kurtosis_excess`, `min`, `max`, `range`, `median`, `cov`, `pearson`, `spearman`, `kendall_tau` and `describe`. Any finite data is accepted, up to the ends of the f64 range.
+- Mergeable accumulators for streaming and parallel use: `Count`, `Sum`, `MinMax`, `Variance`, `Moments`, `CoMoment`, `Histogram` and `TDigest`. Merging two that do not fit together is an error.
+
+### Hypothesis tests
+
+- One pattern for every test: fit the data once, then ask the fit for `test`, `ci` or `effect_size`. Tests are one- or two-sided where that makes sense, and most take their p-value from the reference distribution or from permutations.
+- One sample and pairs: the t-test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included.
+- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size.
+- Several groups: one-way ANOVA.
+- Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 14 pairs for Spearman and 100 pairs for Kendall.
+- Counts: χ² goodness of fit and independence, Fisher's exact test with the conditional odds ratio, and the exact binomial test.
+- Regression: `Ols` with the t-test of a coefficient and the partial F of a set of columns, and `Logistic` with Rao's score test of an added column.
+- Many tests at once: Benjamini–Hochberg adjusted p-values, and familywise and min-p p-values from stored permutation nulls.
+
+### Distributions (feature `dist`)
+
+- Continuous: `Normal`, `StudentT`, `ChiSquared`, `FisherF`, `Uniform`, `Exponential`, `Cauchy`, `Weibull`, `LogNormal`, `Gamma`, `Beta`, `InverseGaussian` and `StudentizedRange`, with `cdf`, `sf`, `ln_cdf`, `ln_sf`, `quantile`, `isf`, `density` and `log_density`.
+- Discrete: `Bernoulli`, `Binomial`, `Poisson`, `Geometric`, `NegBinomial` and `Hypergeometric`.
+- `MultivariateNormal`, from a covariance matrix or its Cholesky factor. It switches to double-double arithmetic when the covariance is ill-conditioned.
+- Samplers for all of them except `StudentizedRange`, from the built-in seeded generator or from any other through `rng::RandomSource` and `rng::from_fn`.
+
+### Density, transforms, linear algebra and resampling
+
+- Kernel density estimates with Gaussian and Epanechnikov kernels, and histograms with NumPy's bin rules, a fixed count or width, or your own edges.
+- `rank`, `normal_scores`, `box_cox`, `yeo_johnson`, `quantile_normalize` and `quantile_map`. The first five give one output per input; `quantile_map` maps a single value.
+- Householder QR least squares, Cholesky and its solves, the Gram matrix, and the largest eigenpairs of a symmetric tridiagonal matrix.
+- Permutation and bootstrap index draws, sign flips, and the `NullDist` and `BootDist` accumulators.
+
+### Upgrading from 0.4
+
+- NaN in the data used to be dropped by the descriptives, accumulators, tests, transforms and `Ols`, and now gives NaN. Call `nan::complete` (the new name of `nan::clean`), `nan::complete_pairs` or `nan::complete_rows` first for the old results.
+- `Mergeable::merge` returns `Result<(), StatError>`.
+- `CommonStatsRng::bounded` takes a `NonZeroU32`.
+- `Sampler::sample`, `Sampler::sample_inverse_cdf` and `DiscreteSampler::sample` are generic over `rng::RandomSource`, so `dyn Sampler` and `dyn DiscreteSampler` no longer compile. An argument that relied on deref coercion needs an explicit reborrow, such as `&mut *cell.borrow_mut()`.
+- `ln_cdf` and `ln_sf` are required methods of `dist::ContinuousCdf`. A type of your own must implement them, and calling them needs the trait in scope.
+- The enums that choose a hypothesis, method, effect size, kernel, bandwidth, binning or resampling scheme, the variance assumption, the tie rule of `rank` and the infinity rule of `quantile_normalize` are `#[non_exhaustive]`, so a `match` on them needs a `_` arm.
+- `accum::HistResult` has a new public field `nan`. It and `linalg::SymEig` are `#[non_exhaustive]`, so neither can be built by hand and a pattern needs `..`.
+- `TestResult::df` is an `Option<f64>`: `None` for a test without degrees of freedom (Mann–Whitney, Kolmogorov–Smirnov, Kendall, Fisher, skewness, the logistic score test), which gave NaN.
+- The results of `Ols` and `Logistic` are methods, not fields: `fit.coef()`, `se()`, `t()`, `df_resid()`, `sigma()`, `r_squared()`, `mu()`, `separated()`. The p-values of `Ols` are `fit.p_values()`; the field was `p`.
+- `accum::from_slice` needs an accumulator with `Default`. It no longer compiles for `Histogram`, `NullDist` and `BootDist`, where it gave an empty or NaN result. An accumulator of your own needs a `Default` that equals `empty()`.
+- The submodules of `transform` are private. Every item is at `transform::`, for example `transform::rank` and `transform::Ties`.
+- `EffectSize` is `Clone` but no longer `Copy`.
+- `TestResult::df2` is `Some(nB − 1)` for the variance-ratio test; it was `None`.
+- `accum::quantile_edges` returns each edge once, so tied data can give fewer than `k + 1`.
+- `Variance::mean` and `Moments::mean` give NaN before the first value; they gave 0.
+- `NullDist` gives p = NaN for a NaN observed statistic; it gave 1.
+- `NullDist` keeps every draw, 8 bytes each; it kept two counts.
+- `erf_inv` gives NaN outside [−1, 1] and `erfc_inv` outside [0, 2]; they gave ±∞.
+- `transform::pit` and `transform::inv_pit` are gone: call `dist.cdf(x)` and `dist.quantile(u)`. `Groups::ci` and `Counts::ci`, which always returned an error, are gone too.
+- More invalid input is an error:
+  - a subnormal scale, shape, rate or df of a continuous distribution;
+  - `NegBinomial::from_mean_size` where `mu/(mu + size)` is subnormal;
+  - a `Hypergeometric` population above 2⁵³ or sd above 1e7, and a `Proportion` test with `n` above 2⁵³;
+  - a histogram of more than 1e7 bins, or with a range too narrow for distinct edges;
+  - a negative or non-finite count in `Counts`;
+  - a NaN or infinite `lambda` in `box_cox` and `yeo_johnson`, and ±∞ in the `y` of a `Qr` method;
+  - a zero on the diagonal in `solve_lower` and `solve_lower_t`;
+  - `gram` for vectors longer than 10,000;
+  - `linalg::tridiag_top_k` with `m·k` above 1e8.
+- `Kde::fit` with a rule bandwidth returns a fit with NaN densities, not an error, for constant data.
+- `Counts` drops a category with observed and expected both 0, and `Table` counts only rows and columns with a non-zero total in its df.
+- `Proportion::ci` is clipped to [0, 1], and `Rule::Scott` follows NumPy.
+- Numbers can differ from 0.4. Most move in the last digits. Larger changes are corrections, mainly for data far from zero relative to its spread, far tails and extreme parameters. Most samplers give other draws for the same seed.
+
+## [0.4.1] — 2026-12-09
 
 ### Added
 
@@ -57,20 +135,20 @@ releases (0.1.0–0.2.2) predate it.
 - One-sided tests: `Sidedness::Less` and `Sidedness::Greater` for the one-sample, paired and two-sample t-tests, the variance-ratio F-test and the correlation test. Each side's p is computed from its own tail. The ANOVA and χ² tests take only `Greater`.
 - Exact binomial test: `Proportion::fit(successes, n)?.test(ProportionH::Rate { p0 }, side, Method::Analytic)`, all three sides, matching R `binom.test`.
 - Effect sizes: Hedges' g with the exact small-sample factor, Glass's Δ with either group as control, the unstandardised difference, the variance ratio, ω², r² and Cohen's w.
-- Permutation tests: `Method::Permutation { n_perm, seed }` for the one-sample and paired t-tests (sign flips, all `2ⁿ` patterns when `n < 64` and `2ⁿ ≤ n_perm`), the two-sample t-tests, the one-way ANOVA, the correlation test and the χ² test of independence (label shuffles). `n_perm` counts the draws with the observed data as draw 0; p = `#{T ≥ T_observed} / n_perm`; `TestResult.perm` reports the draw count, whether the draws were enumerated, the largest null statistic, the number of failed draws (NaN statistics, counted as extreme), and the null itself: every draw's statistic oriented by the side. The variance-ratio, goodness-of-fit and binomial tests return `DomainError` under `Permutation`, as does an `n_perm` whose null (8 bytes per draw) does not fit in memory. The draws and the p equal neurostats's for the same data, seed and `n_perm`.
+- Permutation tests: `Method::Permutation { n_perm, seed }` for the one-sample and paired t-tests (sign flips, all `2ⁿ` patterns when `n < 64` and `2ⁿ ≤ n_perm`), the two-sample t-tests, the one-way ANOVA, the correlation test and the χ² test of independence (label shuffles). `n_perm` counts the draws with the observed data as draw 0; p = `#{T ≥ T_observed} / n_perm`; `TestResult.perm` reports the draw count, whether the draws were enumerated, the largest null statistic, the number of failed draws (NaN statistics, counted as extreme), and the null itself: every draw's statistic oriented by the side. The variance-ratio, goodness-of-fit and binomial tests return `DomainError` under `Permutation`, as does an `n_perm` whose null (8 bytes per draw) does not fit in memory.
 - Regression: `Ols::fit(x, n, p, y)` with `OlsH::Columns(&[usize])`. Least squares by Householder QR; `coef`, `se`, `t`, two-sided `p`, `df_resid`, `sigma`, `r_squared` on the fit; `test` gives the t of one column (all three sides) or the partial F of several (`Greater`), analytic or by permutation (Smith method); `ci` gives the t CI of one coefficient; `effect_size` gives `PartialR2` and `CohenF2`. A rank-deficient `x` is an error. Re-exported at the crate root. Checked against R `lm`, `confint` and `anova`, the NIST StRD sets and a per-draw refit.
 - `linalg` module (always compiled): `qr` and `Qr` (Householder QR, least squares, `Q'y`, `Qy`, projection, `(X'X)⁻¹`, `refactor` without allocation), `cholesky`, `solve_lower`, `solve_lower_t`, `gram`. Column-major `f64`. Every function checks its slice lengths and returns an error on a mismatch. New `StatError` variants `RankDeficient { column }` and `NotPositiveDefinite { column }`.
 - `htest` re-exports `Sidedness`, so `use commonstats::htest::*;` brings in everything a test call needs.
 - `p_adjust_bh(p)`: Benjamini–Hochberg adjusted p-values, as R `p.adjust(p, "BH")`.
-- In `resample`: `p_fwe(null_max, stat)` (single-step max-statistic FWE p), `min_p_value(nulls)` (min-p combination of nulls drawn with the same draws), `null_z(null)` (z of the observed statistic against its null) and `sign_flip_draws(n, n_perm)` (the sign-flip draw count and enumeration flag). They come from neurostats; `p_fwe` and `min_p_value` count a NaN draw as extreme whatever its sign bit; in `min_p_value` a NaN shuffled draw gets p 0, so one null gives its own permutation p.
+- In `resample`: `p_fwe(null_max, stat)` (single-step max-statistic FWE p), `min_p_value(nulls)` (min-p combination of nulls drawn with the same draws), `null_z(null)` (z of the observed statistic against its null) and `sign_flip_draws(n, n_perm)` (the sign-flip draw count and enumeration flag). `p_fwe` and `min_p_value` count a NaN draw as extreme whatever its sign bit; in `min_p_value` a NaN shuffled draw gets p 0, so one null gives its own permutation p.
 - `TestResult.df2` also holds the `n − p` of a regression's partial F.
-- `draw_permutation(n, draw, seed, out)` and `draw_sign_flips(n, draw, seed, exact, out)` in `resample`: the draws of a permutation test, with draw 0 the identity and the sign-flip enumeration. They come from neurostats, whose permutation engines use the same rules.
+- `draw_permutation(n, draw, seed, out)` and `draw_sign_flips(n, draw, seed, exact, out)` in `resample`: the draws of a permutation test, with draw 0 the identity and the sign-flip enumeration.
 
 ### Changed
 
 - License: `MIT OR Apache-2.0`, was `LGPL-3.0-or-later`.
 
-- `Binomial::mass` and `Poisson::mass` form the mass from an f64 exponent, as R's `dbinom` and `dpois` do, instead of a double-double one. The relative error is now about |ln mass|·ε: a few ε near the mode, at most about 6e-14 at the sweep's worst point, `Poisson::new(1e-300).mass(1)`. `log_mass`, `cdf`, `sf` and the exact binomial test are unchanged.
+- `Binomial::mass` and `Poisson::mass` form the mass from an f64 exponent, as R's `dbinom` and `dpois` do, instead of a double-double one. The relative error is now about |ln mass|·ε: a few ε near the mode, at most about 6e-14 at the worst point measured, `Poisson::new(1e-300).mass(1)`. `log_mass`, `cdf`, `sf` and the exact binomial test are unchanged.
 - The normal quantile (`erf_inv`, `erfc_inv`, the `Normal` and `LogNormal` quantiles, `transform::normal_scores` and the normal CI critical values) uses Wichura's AS 241 instead of Acklam's approximation with a Halley step. Results can move by a few ulps, and so do the draws of the `Normal`, `LogNormal`, `InverseGaussian`, `Gamma` and `ChiSquared` samplers for a given seed (the `NegBinomial` sampler's gamma mixture too, though its integer draws rarely change).
 - The sum of squared deviations in the two-pass variance (the t-tests, ANOVA and their permutation draws) is a plain sum; the mean stays compensated. Variances can differ in the last bits.
 - `median` uses selection instead of a full sort. The result is unchanged.

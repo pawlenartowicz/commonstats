@@ -12,23 +12,9 @@ use commonstats::{
 use serde::Deserialize;
 
 mod common;
-use common::{Tol, assert_close};
+use common::{Tol, assert_close, load, side};
 
 const AN: Method = Method::Analytic;
-
-fn read<T: serde::de::DeserializeOwned>(name: &str) -> T {
-    let p = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
-}
-
-fn side(s: &str) -> Sidedness {
-    match s {
-        "less" => Sidedness::Less,
-        "greater" => Sidedness::Greater,
-        "two_sided" => Sidedness::TwoSided,
-        other => panic!("unknown side {other}"),
-    }
-}
 
 #[derive(Deserialize)]
 struct Cases<T> {
@@ -53,7 +39,7 @@ fn one_sided_p_matches_r() {
         rel: 1e-12,
         abs: 0.0,
     };
-    let f: Cases<SideCase> = read("htest_sides");
+    let f: Cases<SideCase> = load("htest_sides");
     for c in &f.cases {
         let s = side(&c.side);
         let r = match c.test.as_str() {
@@ -112,18 +98,79 @@ fn binomial_test_matches_r() {
         rel: 1e-12,
         abs: 0.0,
     };
-    let f: Cases<BinomCase> = read("htest_binom");
+    let f: Cases<BinomCase> = load("htest_binom");
     for c in &f.cases {
         let s = side(&c.side);
         let r = Proportion::fit(c.x, c.n)
             .unwrap()
             .test(ProportionH::Rate { p0: c.p0 }, s, AN)
             .unwrap();
-        assert_eq!((r.statistic, r.df), (c.x as f64, c.n as f64));
+        assert_eq!((r.statistic, r.df), (c.x as f64, Some(c.n as f64)));
         let label = format!("binom({}, {}, {}) {}", c.x, c.n, c.p0, c.side);
         assert_close(&label, r.p_value, c.expected, tol());
     }
     assert_eq!(f.cases.len(), 60);
+}
+
+#[derive(Deserialize)]
+struct PropCiCase {
+    x: usize,
+    n: usize,
+    level: f64,
+    lower: f64,
+    upper: f64,
+}
+
+#[test]
+fn proportion_ci_matches_statsmodels() {
+    let f: Cases<PropCiCase> = load("htest_prop_ci");
+    for c in &f.cases {
+        let ci = Proportion::fit(c.x, c.n)
+            .unwrap()
+            .ci(ProportionH::Rate { p0: 0.5 }, c.level)
+            .unwrap();
+        for (end, got, want) in [("lower", ci.lower, c.lower), ("upper", ci.upper, c.upper)] {
+            let label = format!("wald({}, {}, {}) {end}", c.x, c.n, c.level);
+            let tol = Tol {
+                rel: 1e-14,
+                abs: 0.0,
+            };
+            assert_close(&label, got, want, tol);
+        }
+    }
+    assert_eq!(f.cases.len(), 24);
+}
+
+/// Up to n = 2⁵³ every count is an f64. Above it the exact test refuses, and the
+/// interval and the effect size, which need only p̂ and n to f64 precision, go on.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn proportion_counts_above_2_pow_53() {
+    let p0 = 1.0 - f64::EPSILON / 2.0;
+    let h = ProportionH::Rate { p0 };
+    // P(X ≥ n) = (1 − 2⁻⁵³)^(2⁵³) = e^(−1 − 2⁻⁵⁴ − …).
+    let n = 1usize << 53;
+    let r = Proportion::fit(n, n)
+        .unwrap()
+        .test(h, Sidedness::Greater, AN)
+        .unwrap();
+    assert!((r.p_value * std::f64::consts::E - 1.0).abs() < 1e-15);
+    for n in [(1usize << 53) + 1, 1 << 60, usize::MAX] {
+        let f = Proportion::fit(n, n).unwrap();
+        for s in [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided] {
+            assert!(
+                matches!(f.test(h, s, AN), Err(StatError::DomainError(_))),
+                "{n} {s:?}"
+            );
+        }
+        let e = f.effect_size(h, EffectKind::Default).unwrap();
+        assert_eq!(e.value, f64::EPSILON / 2.0);
+    }
+    // 1.959964·√(¼/2⁶⁰) = 1.959964·2⁻³¹
+    let f = Proportion::fit(1 << 59, 1 << 60).unwrap();
+    let ci = f.ci(h, 0.95).unwrap();
+    let half = 1.959_963_984_540_054 / f64::from(1u32 << 31);
+    assert!((ci.upper - 0.5 - half).abs() < 1e-15 && (0.5 - ci.lower - half).abs() < 1e-15);
 }
 
 #[derive(Deserialize)]
@@ -151,7 +198,7 @@ fn effect_sizes_match_r_effectsize() {
         rel: 1e-12,
         abs: 1e-14,
     };
-    let f: Cases<EffectCase> = read("htest_effects");
+    let f: Cases<EffectCase> = load("htest_effects");
     for c in &f.cases {
         let kind = match c.kind.as_str() {
             "HedgesG" => EffectKind::HedgesG,
@@ -220,9 +267,7 @@ fn errors_follow_the_hypothesis() {
         assert!(dom(table.test(TableH::Independence, s, AN).map(drop)));
         assert!(dom(counts.test(gof, s, AN).map(drop)));
     }
-    assert!(dom(groups.ci(GroupsH::Omnibus, 0.95).map(drop)));
     assert!(dom(table.ci(TableH::Independence, 0.95).map(drop)));
-    assert!(dom(counts.ci(gof, 0.95).map(drop)));
     assert!(dom(two.ci(TwoSampleH::VarRatio, 0.95).map(drop)));
     assert!(dom(one.effect_size(mu, EffectKind::EtaSquared).map(drop)));
     assert!(dom(one
@@ -254,12 +299,8 @@ fn errors_follow_the_hypothesis() {
             .map(drop),
         Err(StatError::MismatchedLengths { a: 3, b: 2 })
     );
-    // A NaN pair is dropped before the count: 3 pairs fit but have no CI.
-    let three = Bivariate::fit(
-        &[1., 2., 4., f64::NAN],
-        &[2., 1., 5., 0.],
-        CorMethod::Pearson,
-    );
+    // 3 pairs fit but have no CI.
+    let three = Bivariate::fit(&[1., 2., 4.], &[2., 1., 5.], CorMethod::Pearson);
     assert_eq!(
         three.unwrap().ci(BivariateH::Zero, 0.95).map(drop),
         Err(StatError::TooFewObservations { needed: 4, got: 3 })
@@ -289,4 +330,515 @@ fn gof_rescales_expected_proportions() -> Result<(), StatError> {
     let w = f.effect_size(h, EffectKind::CohenW)?;
     assert!((w.value - 0.2f64.sqrt()).abs() < 1e-15);
     Ok(())
+}
+
+/// Everything the fits report on `x · 2^k`, as bits: statistic, df, p, effect
+/// sizes, CI bounds divided by `2^k`, and the permutation p.
+fn scaled_run(k: i32, up: impl Fn(f64) -> f64) -> Vec<u64> {
+    let _ = k;
+    let a: Vec<f64> = [1.5, -2.25, 0.75, 4.0, 3.125, -1.0, 2.5, 0.5]
+        .iter()
+        .map(|&v| up(v))
+        .collect();
+    let b: Vec<f64> = [0.25, 1.75, -0.5, 2.0, 1.0, 3.5, -2.75]
+        .iter()
+        .map(|&v| up(v))
+        .collect();
+    let c: Vec<f64> = [5.0, 4.5, 6.5, 7.25, 3.0, 5.5]
+        .iter()
+        .map(|&v| up(v))
+        .collect();
+    let down = |v: f64| libm::ldexp(v, -k);
+    let perm = Method::Permutation {
+        n_perm: 40,
+        seed: 7,
+    };
+    let mut out = Vec::new();
+    fn push_r(out: &mut Vec<u64>, r: &commonstats::TestResult) {
+        out.extend([r.statistic, r.df.unwrap(), r.p_value].map(f64::to_bits));
+    }
+    let one = OneSample::fit(&a).unwrap();
+    let paired = OneSample::fit_paired(
+        &a,
+        &b[..8.min(b.len())]
+            .iter()
+            .cloned()
+            .chain([up(1.0)])
+            .take(a.len())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let h0 = OneSampleH::Mean { mu0: 0.0 };
+    for f in [&one, &paired] {
+        for m in [AN, perm] {
+            push_r(&mut out, &f.test(h0, Sidedness::TwoSided, m).unwrap());
+        }
+        let ci = f.ci(h0, 0.9).unwrap();
+        out.extend([down(ci.lower), down(ci.upper)].map(f64::to_bits));
+        for kind in [EffectKind::CohenD, EffectKind::HedgesG] {
+            out.push(f.effect_size(h0, kind).unwrap().value.to_bits());
+        }
+        out.push(down(f.effect_size(h0, EffectKind::Unstandardised).unwrap().value).to_bits());
+    }
+    let two = TwoSample::fit(&a, &b).unwrap();
+    for var in [VarAssumption::Welch, VarAssumption::Equal] {
+        let h = TwoSampleH::MeanDiff { var };
+        for m in [AN, perm] {
+            push_r(&mut out, &two.test(h, Sidedness::TwoSided, m).unwrap());
+        }
+        let ci = two.ci(h, 0.9).unwrap();
+        out.extend([down(ci.lower), down(ci.upper)].map(f64::to_bits));
+        out.push(
+            two.effect_size(h, EffectKind::CohenD)
+                .unwrap()
+                .value
+                .to_bits(),
+        );
+        out.push(
+            down(
+                two.effect_size(h, EffectKind::Unstandardised)
+                    .unwrap()
+                    .value,
+            )
+            .to_bits(),
+        );
+    }
+    let groups = Groups::fit(&[&a, &b, &c]).unwrap();
+    for m in [AN, perm] {
+        push_r(
+            &mut out,
+            &groups
+                .test(GroupsH::Omnibus, Sidedness::Greater, m)
+                .unwrap(),
+        );
+    }
+    out.push(
+        groups
+            .effect_size(GroupsH::Omnibus, EffectKind::OmegaSquared)
+            .unwrap()
+            .value
+            .to_bits(),
+    );
+    let biv = Bivariate::fit(&a[..7], &b, CorMethod::Pearson).unwrap();
+    for m in [AN, perm] {
+        push_r(
+            &mut out,
+            &biv.test(BivariateH::Zero, Sidedness::TwoSided, m).unwrap(),
+        );
+    }
+    out.push(
+        biv.effect_size(BivariateH::Zero, EffectKind::R)
+            .unwrap()
+            .value
+            .to_bits(),
+    );
+    out
+}
+
+#[test]
+fn htest_scale_invariant() {
+    let base = scaled_run(0, |v| v);
+    for k in [-1000, -300, 260, 1000] {
+        let got = scaled_run(k, |v| libm::ldexp(v, k));
+        assert_eq!(got, base, "k = {k}");
+    }
+}
+
+#[test]
+fn htest_extreme_scales_are_finite() {
+    let a: Vec<f64> = [1.0, 2.0, 4.0, 3.0, 5.0].iter().map(|v| v * 1e80).collect();
+    let b: Vec<f64> = [2.0, 3.0, 1.0, 6.0, 7.0].iter().map(|v| v * 1e80).collect();
+    let f = TwoSample::fit(&a, &b).unwrap();
+    let h = TwoSampleH::MeanDiff {
+        var: VarAssumption::Welch,
+    };
+    let p = f.test(h, Sidedness::TwoSided, AN).unwrap().p_value;
+    assert!(p.is_finite() && p > 0.0 && p < 1.0, "p = {p}");
+    let biv = Bivariate::fit(
+        &[1e300, -1e300, 2e300, 5e299],
+        &[1.0, -1.0, 2.0, 0.5],
+        CorMethod::Pearson,
+    )
+    .unwrap();
+    let p = biv
+        .test(BivariateH::Zero, Sidedness::TwoSided, AN)
+        .unwrap()
+        .p_value;
+    assert!(p.is_finite(), "p = {p}");
+}
+
+#[test]
+fn onesample_mu0_tiny_against_huge_data() {
+    let x = [1.0e300, 1.1e300, 0.9e300, 1.2e300, 1.05e300];
+    let f = OneSample::fit(&x).unwrap();
+    let p = |mu0| {
+        f.test(OneSampleH::Mean { mu0 }, Sidedness::TwoSided, AN)
+            .unwrap()
+            .p_value
+    };
+    assert_eq!(p(1e-10).to_bits(), p(0.0).to_bits());
+}
+
+#[test]
+fn twosample_tiny_spread_against_constant() {
+    // mpmath (60 digits). t = ∓|t|, df = 3, p = 0, the CI is the constant (the
+    // 1e-300 half-width is below f64 resolution at it), F = ±inf or 0.
+    let tiny = [1e-300, 2e-300, 3e-300, 4e-300];
+    let h = TwoSampleH::MeanDiff {
+        var: VarAssumption::Welch,
+    };
+    let tol = || Tol {
+        rel: 1e-12,
+        abs: 0.0,
+    };
+    // True t of the last three is beyond f64 (mpmath: -1.5e310 and larger), df is 3.
+    let cases: [(Vec<f64>, f64, f64); 6] = [
+        (vec![2.0; 2], 3.0983866769659335e300, 2.0),
+        (vec![9e7; 5], 1.39427400463467e+308, 9e7),
+        (vec![1e10; 2], f64::INFINITY, 1e10),
+        (vec![2f64.powi(280); 1000], f64::INFINITY, 2f64.powi(280)),
+        (vec![2f64.powi(282); 1000], f64::INFINITY, 2f64.powi(282)),
+        (vec![1e100; 2], f64::INFINITY, 1e100),
+    ];
+    for (c, t, mid) in cases {
+        for (a, b, sign) in [(&tiny[..], &c[..], -1.0), (&c[..], &tiny[..], 1.0)] {
+            let f = TwoSample::fit(a, b).unwrap();
+            let r = f.test(h, Sidedness::TwoSided, AN).unwrap();
+            if t.is_finite() {
+                assert_close("t", r.statistic, sign * t, tol());
+            } else {
+                assert_eq!(r.statistic, sign * t);
+            }
+            assert_close("df", r.df.unwrap(), 3.0, tol());
+            assert_eq!(r.p_value, 0.0);
+            let ci = f.ci(h, 0.95).unwrap();
+            assert_eq!((ci.lower, ci.upper), (sign * mid, sign * mid));
+            let v = f
+                .effect_size(TwoSampleH::VarRatio, EffectKind::Default)
+                .unwrap()
+                .value;
+            assert_eq!(v, if sign < 0.0 { f64::INFINITY } else { 0.0 });
+        }
+    }
+}
+
+#[test]
+fn twosample_spread_far_below_other_sample() {
+    // One sample's sd is 1.3e-600 (`tiny`) or 6.4e-632 (`sub`, the smallest f64
+    // spread) of the other sample's largest value. mpmath (60 digits): true
+    // F = 7e-1201 / 3e-1262 (or the inverse), so 0 or inf; true df = 2 + O(1e-1200).
+    let tiny = [1e-300, 2e-300, 3e-300, 4e-300];
+    let sub = [5e-324, 1e-323, 1.5e-323, 2e-323];
+    let h = TwoSampleH::MeanDiff {
+        var: VarAssumption::Welch,
+    };
+    let tol = || Tol {
+        rel: 1e-12,
+        abs: 0.0,
+    };
+    let check = |a: &[f64], b: &[f64], t: f64, df: f64, p: f64, ci: (f64, f64), f: f64| {
+        let fit = TwoSample::fit(a, b).unwrap();
+        let r = fit.test(h, Sidedness::TwoSided, AN).unwrap();
+        if t.is_finite() {
+            assert_close("t", r.statistic, t, tol());
+        } else {
+            assert_eq!(r.statistic, t);
+        }
+        assert_close("df", r.df.unwrap(), df, tol());
+        if p == 0.0 {
+            assert_eq!(r.p_value, 0.0);
+        } else {
+            assert_close("p", r.p_value, p, tol());
+        }
+        let c = fit.ci(h, 0.95).unwrap();
+        for (got, want) in [(c.lower, ci.0), (c.upper, ci.1)] {
+            if want.is_finite() {
+                assert_close("ci", got, want, tol());
+            } else {
+                assert_eq!(got, want);
+            }
+        }
+        let fr = fit
+            .test(TwoSampleH::VarRatio, Sidedness::Greater, AN)
+            .unwrap();
+        assert_eq!(fr.statistic, f);
+        let v = fit
+            .effect_size(TwoSampleH::VarRatio, EffectKind::Default)
+            .unwrap()
+            .value;
+        assert_eq!(v, f);
+    };
+    let inf = f64::INFINITY;
+    // Against a constant sample: t is beyond f64 (about 1e600), df = n_tiny − 1,
+    // the CI is the difference of the means.
+    for (x, c) in [(&tiny, vec![1e300; 2]), (&sub, vec![1e308; 3])] {
+        let m = c[0];
+        check(x, &c, -inf, 3.0, 0.0, (-m, -m), inf);
+        check(&c, x, inf, 3.0, 0.0, (m, m), 0.0);
+    }
+    // Against a non-constant sample: t, p and the CI are finite (the CI end
+    // beyond f64 is inf), df = n_other − 1.
+    let b1 = [1e300, 2e300, 4e300];
+    let (t1, p1) = (2.6457513110645907, 0.11808289631180313);
+    let ci1 = (-1.461249700263428e300, 6.127916366930095e300);
+    check(&tiny, &b1, -t1, 2.0, p1, (-ci1.1, -ci1.0), 0.0);
+    check(&b1, &tiny, t1, 2.0, p1, ci1, inf);
+    let b2 = [1e308, 1.5e308, 1.7e308];
+    let (t2, p2, lo2) = (6.72538245981366, 0.02140165382980754, 5.043314104970399e307);
+    check(&sub, &b2, -t2, 2.0, p2, (-inf, -lo2), 0.0);
+    check(&b2, &sub, t2, 2.0, p2, (lo2, inf), inf);
+}
+
+/// The NaN rule of the fits: NaN in the data propagates (Omit is
+/// `nan::complete` first), ±inf makes a moment-based statistic NaN, zero
+/// spread is NaN for 0/0 and the limit for a nonzero difference over it, and a
+/// NaN hypothesis value is a `DomainError`.
+#[test]
+fn htest_nan_inf_zero_spread() -> Result<(), StatError> {
+    use commonstats::nan;
+    let (nan_, inf) = (f64::NAN, f64::INFINITY);
+    let mu = |mu0| OneSampleH::Mean { mu0 };
+    let sides = [Sidedness::TwoSided, Sidedness::Greater, Sidedness::Less];
+    let all_nan = |f: &OneSample| -> Result<(), StatError> {
+        for s in sides {
+            let r = f.test(mu(0.0), s, AN)?;
+            assert!(r.statistic.is_nan() && r.p_value.is_nan(), "{s:?}");
+        }
+        let ci = f.ci(mu(0.0), 0.95)?;
+        assert!(ci.lower.is_nan() && ci.upper.is_nan());
+        assert!(f.effect_size(mu(0.0), EffectKind::CohenD)?.value.is_nan());
+        Ok(())
+    };
+
+    // NaN in the data propagates; `nan::complete` first gives the omit values.
+    let xs = [1.0, nan_, 3.0];
+    all_nan(&OneSample::fit(&xs)?)?;
+    let r = OneSample::fit(&nan::complete(&xs)?)?.test(mu(0.0), Sidedness::TwoSided, AN)?;
+    assert_eq!((r.statistic, r.df), (2.0, Some(1.0)));
+    assert_eq!(r.p_value, 0.2951672353008665);
+    let (a, b) = ([1.0, 2.0, 4.0, nan_], [0.5, 1.0, 2.5, 1.0]);
+    all_nan(&OneSample::fit_paired(&a, &b)?)?;
+    let (ca, cb) = nan::complete_pairs(&a, &b)?;
+    let omit = OneSample::fit_paired(&ca, &cb)?.test(mu(0.0), Sidedness::TwoSided, AN)?;
+    let want = OneSample::fit_paired(&a[..3], &b[..3])?.test(mu(0.0), Sidedness::TwoSided, AN)?;
+    assert_eq!(omit, want);
+    let c = Bivariate::fit(&a, &b, CorMethod::Pearson)?;
+    let r = c.test(BivariateH::Zero, Sidedness::TwoSided, AN)?;
+    assert!(r.statistic.is_nan() && r.p_value.is_nan());
+    assert!(
+        c.effect_size(BivariateH::Zero, EffectKind::R)?
+            .value
+            .is_nan()
+    );
+    let r = Bivariate::fit(&ca, &cb, CorMethod::Pearson)?.test(
+        BivariateH::Zero,
+        Sidedness::TwoSided,
+        AN,
+    )?;
+    let want = Bivariate::fit(&a[..3], &b[..3], CorMethod::Pearson)?.test(
+        BivariateH::Zero,
+        Sidedness::TwoSided,
+        AN,
+    )?;
+    assert_eq!(r, want);
+    // inf − inf is a NaN difference: propagated, not dropped.
+    all_nan(&OneSample::fit_paired(
+        &[1.0, 2.0, inf, 4.0],
+        &[0.5, 1.0, inf, 2.5],
+    )?)?;
+
+    // ±inf: every moment-based output is NaN, never Err.
+    let x = [1.0, 2.0, 3.5, 5.0];
+    for v in [inf, -inf] {
+        let y = [1.0, v, 2.0, 3.0];
+        all_nan(&OneSample::fit(&y)?)?;
+        let two = TwoSample::fit(&y, &x)?;
+        for h in [
+            TwoSampleH::MeanDiff {
+                var: VarAssumption::Equal,
+            },
+            TwoSampleH::MeanDiff {
+                var: VarAssumption::Welch,
+            },
+            TwoSampleH::VarRatio,
+        ] {
+            let r = two.test(h, Sidedness::TwoSided, AN)?;
+            assert!(r.statistic.is_nan() && r.p_value.is_nan(), "{h:?}");
+            assert!(two.effect_size(h, EffectKind::Default)?.value.is_nan());
+            if h != TwoSampleH::VarRatio {
+                let ci = two.ci(h, 0.95)?;
+                assert!(ci.lower.is_nan() && ci.upper.is_nan());
+            }
+        }
+        let g = Groups::fit(&[&y, &x])?;
+        let r = g.test(GroupsH::Omnibus, Sidedness::Greater, AN)?;
+        assert!(r.statistic.is_nan() && r.p_value.is_nan());
+        assert!(
+            g.effect_size(GroupsH::Omnibus, EffectKind::Default)?
+                .value
+                .is_nan()
+        );
+        let c = Bivariate::fit(&y, &x, CorMethod::Pearson)?;
+        let r = c.test(BivariateH::Zero, Sidedness::TwoSided, AN)?;
+        assert!(r.statistic.is_nan() && r.p_value.is_nan());
+        assert!(
+            c.effect_size(BivariateH::Zero, EffectKind::R)?
+                .value
+                .is_nan()
+        );
+        let ci = c.ci(BivariateH::Zero, 0.95)?;
+        assert!(ci.lower.is_nan() && ci.upper.is_nan());
+    }
+
+    // Zero spread, 0/0: NaN.
+    let two_two = [2.0, 2.0];
+    let one = OneSample::fit(&two_two)?;
+    let r = one.test(mu(2.0), Sidedness::TwoSided, AN)?;
+    assert!(r.statistic.is_nan() && r.p_value.is_nan());
+    assert!(one.effect_size(mu(2.0), EffectKind::CohenD)?.value.is_nan());
+    let two = TwoSample::fit(&two_two, &two_two)?;
+    for h in [
+        TwoSampleH::MeanDiff {
+            var: VarAssumption::Equal,
+        },
+        TwoSampleH::MeanDiff {
+            var: VarAssumption::Welch,
+        },
+        TwoSampleH::VarRatio,
+    ] {
+        let r = two.test(h, Sidedness::TwoSided, AN)?;
+        assert!(r.statistic.is_nan() && r.p_value.is_nan(), "{h:?}");
+        assert!(two.effect_size(h, EffectKind::Default)?.value.is_nan());
+    }
+    let g = Groups::fit(&[&two_two, &two_two])?;
+    let r = g.test(GroupsH::Omnibus, Sidedness::Greater, AN)?;
+    assert!(r.statistic.is_nan() && r.p_value.is_nan());
+    assert!(
+        g.effect_size(GroupsH::Omnibus, EffectKind::Default)?
+            .value
+            .is_nan()
+    );
+
+    // Zero spread, c/0: ±inf with p from the limit.
+    for (s, p) in [
+        (Sidedness::TwoSided, 0.0),
+        (Sidedness::Greater, 0.0),
+        (Sidedness::Less, 1.0),
+    ] {
+        let r = one.test(mu(0.0), s, AN)?;
+        assert_eq!((r.statistic, r.p_value), (inf, p), "{s:?}");
+    }
+    let five = [5.0; 10];
+    let two = TwoSample::fit(&two_two, &five)?;
+    for var in [VarAssumption::Equal, VarAssumption::Welch] {
+        let h = TwoSampleH::MeanDiff { var };
+        let r = two.test(h, Sidedness::TwoSided, AN)?;
+        assert_eq!((r.statistic, r.p_value), (-inf, 0.0), "{var:?}");
+        if var == VarAssumption::Welch {
+            assert!(r.df.is_some_and(f64::is_nan));
+        }
+        let r = two.test(h, Sidedness::Greater, AN)?;
+        assert_eq!(r.p_value, 1.0, "{var:?}");
+        let ci = two.ci(h, 0.95)?;
+        assert_eq!((ci.lower, ci.upper), (-3.0, -3.0), "{var:?}");
+        assert_eq!(two.effect_size(h, EffectKind::CohenD)?.value, -inf);
+    }
+    let r =
+        TwoSample::fit(&[1.0, 3.0], &five)?.test(TwoSampleH::VarRatio, Sidedness::TwoSided, AN)?;
+    assert_eq!((r.statistic, r.p_value), (inf, 0.0));
+
+    // A NaN hypothesis value is an invalid call.
+    let dom = |r: Result<(), StatError>| matches!(r, Err(StatError::DomainError(_)));
+    let f = OneSample::fit(&x)?;
+    assert!(dom(f.test(mu(nan_), Sidedness::TwoSided, AN).map(drop)));
+    assert!(dom(f.ci(mu(nan_), 0.95).map(drop)));
+    assert!(dom(f.effect_size(mu(nan_), EffectKind::CohenD).map(drop)));
+    let prop = Proportion::fit(3, 10)?;
+    let rate = ProportionH::Rate { p0: nan_ };
+    assert!(dom(prop.test(rate, Sidedness::TwoSided, AN).map(drop)));
+    assert!(dom(prop.ci(rate, 0.95).map(drop)));
+    assert!(dom(prop.effect_size(rate, EffectKind::Default).map(drop)));
+
+    // Zero spread in the second sample far below the first's scale: Welch df
+    // n_a − 1, t about −1.9e44.
+    let f = TwoSample::fit(
+        &[1e-300, 2e-300, 3e-300, 4e-300],
+        &[1.2344999999999999e-256; 5],
+    )?;
+    let r = f.test(
+        TwoSampleH::MeanDiff {
+            var: VarAssumption::Welch,
+        },
+        Sidedness::TwoSided,
+        AN,
+    )?;
+    assert_close(
+        "df",
+        r.df.unwrap(),
+        3.0,
+        Tol {
+            rel: 1e-12,
+            abs: 0.0,
+        },
+    );
+    assert!(
+        r.statistic < -1.8e44 && r.statistic > -2.0e44,
+        "t = {}",
+        r.statistic
+    );
+
+    // Permutation with a NaN observed statistic: p NaN.
+    let perm = Method::Permutation {
+        n_perm: 50,
+        seed: 3,
+    };
+    let r = OneSample::fit(&xs)?.test(mu(0.0), Sidedness::TwoSided, perm)?;
+    assert!(r.p_value.is_nan());
+    let r = TwoSample::fit(&two_two, &two_two)?.test(
+        TwoSampleH::MeanDiff {
+            var: VarAssumption::Equal,
+        },
+        Sidedness::Greater,
+        perm,
+    )?;
+    assert!(r.statistic.is_nan() && r.p_value.is_nan());
+    Ok(())
+}
+
+/// A NaN or ±∞ in one sample next to a tiny spread in the other: F and p are
+/// NaN, as for any other spread.
+#[test]
+fn var_ratio_stays_nan_next_to_a_tiny_spread() {
+    let tiny = [1e-150, 2e-150, 3e-150];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let with_bad = [bad, 1.0, 2.0];
+        for (a, b) in [(&with_bad, &tiny), (&tiny, &with_bad)] {
+            let r = TwoSample::fit(a, b)
+                .unwrap()
+                .test(TwoSampleH::VarRatio, Sidedness::TwoSided, AN)
+                .unwrap();
+            assert!(r.statistic.is_nan(), "F = {} for {a:?}, {b:?}", r.statistic);
+            assert!(r.p_value.is_nan(), "p = {} for {a:?}, {b:?}", r.p_value);
+        }
+    }
+}
+
+/// Glass's Δ with a control spread far below the other group's values:
+/// (2s − 2)/s for the control `[s, 2s, 3s]`.
+#[test]
+fn glass_delta_with_a_tiny_control_spread() {
+    let h = TwoSampleH::MeanDiff {
+        var: VarAssumption::Welch,
+    };
+    for (s, want) in [(1e-161, -2e161), (1e-200, -2e200)] {
+        let f = TwoSample::fit(&[s, 2.0 * s, 3.0 * s], &[1.0, 2.0, 3.0]).unwrap();
+        let d = f
+            .effect_size(h, EffectKind::GlassDelta { control: Group::A })
+            .unwrap()
+            .value;
+        assert!(
+            (d / want - 1.0).abs() < 1e-14,
+            "Glass delta {d:e}, want {want:e}"
+        );
+    }
 }

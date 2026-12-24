@@ -15,8 +15,6 @@ venv/
 __pycache__/
 .pytest_cache/
 /python/dist/
-/scripts/.accuracy_cache/
 
 # Local tag scratch
 .tag
-.github/workflows

@@ -1,17 +1,21 @@
-//! Replays the points `scripts/accuracy_sweep.py --export-fixtures` wrote to
-//! `tests/fixtures/accuracy_*.json` (the worst points per function and kernel
-//! regime of the last sweep, with their mpmath truth). Each point's error
-//! ratio
+//! Replays the reference points in `tests/fixtures/accuracy_*.json`: a fixed
+//! sample of reference values correct to about 1 ulp of f64, up to 2,000 per
+//! function spread evenly over its input regimes, and in `accuracy_extra.json`
+//! the functions the sample has no rows for (`logsumexp` and the moments, from
+//! `scripts/gen_accuracy_extra.py`). Each truth is the answer at the exact input,
+//! and `x` is that input rounded to f64; `k` covers the difference. A float
+//! passes when its relative error `|got − truth| / max(|truth|, 2⁻¹⁰²²)` is at
+//! most 1e-14, or at most 1e-12 with
 //!
-//! `r = |got − truth| / (ε · max(k, |truth|, 2⁻¹⁰²²))`, ε = 2⁻⁵²,
+//! `r = |got − truth| / (ε · max(k, |truth|, 2⁻¹⁰²²)) ≤ 10`, ε = 2⁻⁵²,
 //!
-//! with `k` the sensitivity `Σ|xᵢ·∂f/∂xᵢ|` over the real inputs, must stay
-//! within `max_r`, the limit of the class it was exported in. The truth is
-//! stored rounded to f64, which moves `r` by at most ½, hence the `+ 0.5`. A
-//! discrete quantile must return the true `k` or one of `alt` (neighbours the
-//! sweep scored within the limit). Points still in the bug class carry `skip`
-//! (the open bug they reproduce) and are not asserted until a fix re-exports
-//! them. No mpmath at test time.
+//! `k` being the sensitivity scale stored with the point. A point marked `cap`
+//! (a log-valued output with `|truth| > 1` and exp(truth) a normal f64) must also
+//! have `|got − truth| ≤ 1e-12`, with `r ≤ 10` when it exceeds 1e-14. The truth is stored
+//! to 20 significant digits and parsed to the nearest f64, which moves the
+//! relative error by at most 2⁻⁵³ and `r` by at most ½. The points pass under
+//! both the libm (`bit-parity`) and the std float-math build. A discrete
+//! quantile must return the exact `k`.
 #[path = "common/accuracy_eval.rs"]
 mod accuracy_eval;
 
@@ -19,6 +23,9 @@ use accuracy_eval::{Arg, Val, eval};
 use serde::Deserialize;
 
 const EPS: f64 = f64::EPSILON;
+const REL_BULK: f64 = 1e-14;
+const REL_WORST: f64 = 1e-12;
+const R_WORST: f64 = 10.0;
 
 #[derive(Deserialize)]
 struct Point {
@@ -30,11 +37,7 @@ struct Point {
     #[serde(default)]
     k: Option<String>,
     #[serde(default)]
-    max_r: Option<f64>,
-    #[serde(default)]
-    skip: Option<String>,
-    #[serde(default)]
-    alt: Vec<i64>,
+    cap: bool,
 }
 
 /// `r` of `got` against `truth` (an `inf` truth lies beyond the f64 range,
@@ -48,6 +51,14 @@ fn ratio(got: f64, truth: f64, k: f64) -> f64 {
         return f64::INFINITY;
     }
     (got - truth).abs() / (EPS * k.max(truth.abs()).max(f64::MIN_POSITIVE))
+}
+
+/// Relative error of `got` against `truth`; an `inf` truth counts `±f64::MAX` as exact like `ratio`.
+fn rel_err(got: f64, truth: f64) -> f64 {
+    if truth.is_infinite() || got.is_nan() {
+        return ratio(got, truth, 0.0);
+    }
+    (got - truth).abs() / truth.abs().max(f64::MIN_POSITIVE)
 }
 
 fn check(p: &Point) -> Result<(), String> {
@@ -64,10 +75,10 @@ fn check(p: &Point) -> Result<(), String> {
                 .truth
                 .parse()
                 .map_err(|e| format!("truth {}: {e}", p.truth))?;
-            if k == want || p.alt.contains(&k) {
+            if k == want {
                 Ok(())
             } else {
-                Err(format!("got {k}, want {want} (or {:?})", p.alt))
+                Err(format!("got {k}, want {want}"))
             }
         }
         Val::F(v) => {
@@ -80,12 +91,22 @@ fn check(p: &Point) -> Result<(), String> {
                     .unwrap_or("0")
                     .parse()
                     .map_err(|e| format!("k: {e}"))?;
-            let max_r = p.max_r.ok_or("point without max_r or skip")?;
             let r = ratio(v, truth, k);
-            if r <= max_r + 0.5 {
+            let rel = rel_err(v, truth);
+            let half_ulp = 2f64.powi(-53);
+            let ab = (v - truth).abs();
+            let cap_ok = !p.cap
+                || ab <= REL_BULK + half_ulp * truth.abs()
+                || (ab <= REL_WORST + half_ulp * truth.abs() && r <= R_WORST + 0.5);
+            if cap_ok
+                && (rel <= REL_BULK + half_ulp
+                    || (rel <= REL_WORST + half_ulp && r <= R_WORST + 0.5))
+            {
                 Ok(())
             } else {
-                Err(format!("got {v:e}, truth {truth:e}, r = {r:.3e} > {max_r}"))
+                Err(format!(
+                    "got {v:e}, truth {truth:e}, rel = {rel:.3e}, r = {r:.3e}"
+                ))
             }
         }
     }
@@ -96,19 +117,18 @@ fn replay(group: &str) {
         "{}/tests/fixtures/accuracy_{group}.json",
         env!("CARGO_MANIFEST_DIR")
     );
-    let txt = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!("missing {path}: {e} — run scripts/accuracy_sweep.py --export-fixtures")
-    });
+    let txt = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("missing {path}: {e}"));
     let points: Vec<Point> = serde_json::from_str(&txt).expect("fixture parse");
+    assert!(!points.is_empty(), "{path} has no points");
     let mut failures = Vec::new();
-    for p in points.iter().filter(|p| p.skip.is_none()) {
+    for p in points.iter() {
         if let Err(e) = check(p) {
             failures.push(format!("{}({:?}; {}): {e}", p.name, p.params, p.x));
         }
     }
     assert!(
         failures.is_empty(),
-        "{} of {} points outside their class limit:\n{}",
+        "{} of {} points outside the pass rule:\n{}",
         failures.len(),
         points.len(),
         failures.join("\n")
@@ -135,4 +155,22 @@ fn continuous_points() {
 #[test]
 fn discrete_points() {
     replay("discrete");
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn multivariate_points() {
+    replay("multivariate");
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn htest_points() {
+    replay("htest");
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn extra_points() {
+    replay("extra");
 }

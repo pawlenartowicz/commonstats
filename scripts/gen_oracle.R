@@ -10,12 +10,8 @@
 # array of values in the same order (non-finite / errored → null).
 #
 # Convention note: every `func` here must mirror the matched parameterization in
-# gen_oracle.py's identity map. erf/erfc/erfinv/erfcinv have no base-R primitive,
-# so they go through the pnorm/qnorm identities (R-availability rule):
-#   erf(x)    = 2*pnorm(x*sqrt2) - 1        erfinv(p)  = qnorm((p+1)/2)/sqrt2
-#   erfc(x)   = 2*pnorm(-x*sqrt2)           erfcinv(p) = qnorm(1 - p/2)/sqrt2
+# gen_oracle.py.
 
-SQRT2 <- sqrt(2)
 # Alternative codes of the htest_fits area: 0 less, 1 greater, 2 two-sided.
 ALT <- c("less", "greater", "two.sided")
 
@@ -25,67 +21,22 @@ lmfit <- function(a, k) {
   list(fit = lm(y ~ 0 + X), X = X, y = y, e = e)
 }
 
+# As lmfit, for a logistic regression. The second fit starts at the first one's
+# solution: a glm object keeps the weights of the step before the last, which
+# moves the score z by up to 2e-7.
+logitfit <- function(a, k) {
+  f <- lmfit(a, k); X <- f$X; y <- f$y
+  ctl <- glm.control(epsilon = 1e-14, maxit = 100)
+  m <- glm(y ~ 0 + X, family = binomial, control = ctl)
+  list(fit = glm(y ~ 0 + X, family = binomial, control = ctl, start = coef(m)), e = f$e)
+}
+
 dispatch <- function(func, a) {
   switch(func,
-    "erf"        = 2 * pnorm(a[1] * SQRT2) - 1,
-    "erfc"       = 2 * pnorm(-a[1] * SQRT2),
-    "erfinv"     = qnorm((a[1] + 1) / 2) / SQRT2,
-    "erfcinv"    = qnorm(1 - a[1] / 2) / SQRT2,
-    "gamma"      = gamma(a[1]),
-    "lgamma"     = lgamma(a[1]),
-    "digamma"    = digamma(a[1]),
-    "lbeta"      = lbeta(a[1], a[2]),
     # logsumexp: stable log-sum-exp over all args (no separate base R fn; manual stable).
     "logsumexp"  = { m <- max(a); if (!is.finite(m)) NA_real_ else m + log(sum(exp(a - m))) },
-    # gammp/gammq are the regularized lower/upper incomplete gamma P(a,x)/Q(a,x);
-    # pgamma(x, shape=a, rate=1) == P(a,x).
-    "gammp"      = pgamma(a[2], shape = a[1]),
-    "gammq"      = pgamma(a[2], shape = a[1], lower.tail = FALSE),
-    "betai"      = pbeta(a[3], a[1], a[2]),
-    "invbetareg" = qbeta(a[3], a[1], a[2]),
 
-    # --- distribution suite (Phase 3). For continuous d/p/q the manifest args are
-    # [x_or_p, *params]; for discrete d/p they are [k, *params]. Each func mirrors
-    # the matched scipy/mpmath parameterization in gen_oracle.py's gen_dist().
-    "dnorm"    = dnorm(a[1], a[2], a[3]),
     "pnorm"    = pnorm(a[1], a[2], a[3]),
-    "dt"       = dt(a[1], a[2]),
-    "pt"       = pt(a[1], a[2]),
-    "dchisq"   = dchisq(a[1], a[2]),
-    "pchisq"   = pchisq(a[1], a[2]),
-    "df"       = df(a[1], a[2], a[3]),
-    "pf"       = pf(a[1], a[2], a[3]),
-    "dunif"    = dunif(a[1], a[2], a[3]),
-    "punif"    = punif(a[1], a[2], a[3]),
-    "dexp"     = dexp(a[1], rate = a[2]),
-    "pexp"     = pexp(a[1], rate = a[2]),
-    "dcauchy"  = dcauchy(a[1], a[2], a[3]),
-    "pcauchy"  = pcauchy(a[1], a[2], a[3]),
-    "dweibull" = dweibull(a[1], shape = a[2], scale = a[3]),
-    "pweibull" = pweibull(a[1], shape = a[2], scale = a[3]),
-    "dlnorm"   = dlnorm(a[1], a[2], a[3]),
-    "plnorm"   = plnorm(a[1], a[2], a[3]),
-    "dgamma"   = dgamma(a[1], shape = a[2], rate = a[3]),
-    "pgamma_d" = pgamma(a[1], shape = a[2], rate = a[3]),
-    "dbeta"    = dbeta(a[1], a[2], a[3]),
-    "pbeta_d"  = pbeta(a[1], a[2], a[3]),
-    # Inverse Gaussian has no base-R d/p; statmod's (mean, shape) is the match.
-    "dinvgauss" = statmod::dinvgauss(a[1], mean = a[2], shape = a[3]),
-    "pinvgauss" = statmod::pinvgauss(a[1], mean = a[2], shape = a[3]),
-    # Studentized range, args [q, k, df]; df = ∞ arrives as 1e300 (mirrors
-    # `_sr_df_r` in gen_oracle.py — change together).
-    "ptukey"       = ptukey(a[1], nmeans = a[2], df = a[3]),
-    "ptukey_upper" = ptukey(a[1], nmeans = a[2], df = a[3], lower.tail = FALSE),
-    "dbinom"   = dbinom(a[1], size = a[2], prob = a[3]),
-    "pbinom"   = pbinom(a[1], size = a[2], prob = a[3]),
-    "dpois"    = dpois(a[1], lambda = a[2]),
-    "ppois"    = ppois(a[1], lambda = a[2]),
-    "dgeom"    = dgeom(a[1], prob = a[2]),
-    "pgeom"    = pgeom(a[1], prob = a[2]),
-    "dnbinom"  = dnbinom(a[1], size = a[2], prob = a[3]),
-    "pnbinom"  = pnbinom(a[1], size = a[2], prob = a[3]),
-    "dhyper"   = dhyper(a[1], m = a[2], n = a[3], k = a[4]),
-    "phyper"   = phyper(a[1], m = a[2], n = a[3], k = a[4]),
 
     # --- descriptives area. Each unary function receives the data vector as all args.
     # Binary functions (cov/pearson) receive [n, x1…xn, y1…yn] and split at index n.
@@ -97,7 +48,7 @@ dispatch <- function(func, a) {
     "desc_cov"     = { n <- as.integer(a[1]); cov(a[2:(n+1)], a[(n+2):(2*n+1)]) },
     "desc_pearson" = { n <- as.integer(a[1]); cor(a[2:(n+1)], a[(n+2):(2*n+1)]) },
 
-    # --- transform area (Phase 4 three-source migration) ---
+    # --- transform area ---
     # qnorm: standard-normal quantile function (for normal_scores cross-check).
     "qnorm"    = qnorm(a[1]),
 
@@ -108,7 +59,7 @@ dispatch <- function(func, a) {
     "rank_min" = rank(a[-length(a)], ties.method = "min")[a[length(a)] + 1],
     "rank_max" = rank(a[-length(a)], ties.method = "max")[a[length(a)] + 1],
 
-    # --- density area (Phase 4 three-source migration) ---
+    # --- density area ---
     # kde_manual: exact Gaussian KDE sum (NOT density(), which is FFT-binned).
     # Args: [x_eval, h, data_1, ..., data_n]. One job per grid point.
     "kde_manual" = {
@@ -116,9 +67,8 @@ dispatch <- function(func, a) {
       sum(dnorm((x_eval - data_pts) / h)) / (n * h)
     },
 
-    # --- htest area (Phase 5 three-source migration). Vector payloads are
-    # length-tagged because _run_r returns one scalar per job; one job per
-    # component. Two-sample layout: [na, nb, x..., y...].
+    # --- htest area. Vector payloads are length-tagged because _run_r returns one
+    # scalar per job; one job per component. Two-sample layout: [na, nb, x..., y...].
     "ttest_one_t"      = { mu<-a[1]; x<-a[-1]; unname(t.test(x, mu=mu)$statistic) },
     "ttest_one_p"      = { mu<-a[1]; x<-a[-1]; t.test(x, mu=mu)$p.value },
     "ttest_student_t"  = { na<-a[1]; nb<-a[2]; x<-a[3:(2+na)]; y<-a[(3+na):(2+na+nb)]; unname(t.test(x,y,var.equal=TRUE)$statistic) },
@@ -182,6 +132,45 @@ dispatch <- function(func, a) {
     "lm_ci"            = { f <- lmfit(a, 3); confint(f$fit, level = f$e[2])[f$e[1], f$e[3]] },
     # [mask (p), 1 F | 2 p]: partial F of the columns with mask 1.
     "lm_partial_f"     = { f <- lmfit(a, a[2] + 1); m <- f$e[1:a[2]]; y <- f$y; X <- f$X; Z <- X[, m == 0, drop = FALSE]; av <- anova(lm(y ~ 0 + Z), lm(y ~ 0 + X)); if (f$e[a[2] + 1] == 1) av$F[2] else av$`Pr(>F)`[2] },
+    # --- htest_logistic area: args as lmfit, y of 0 and 1. [j], [i] and the n
+    # entries of the added column.
+    "logit_coef"       = { f <- logitfit(a, 1); coef(f$fit)[f$e[1]] },
+    "logit_mu"         = { f <- logitfit(a, 1); fitted(f$fit)[f$e[1]] },
+    "logit_z"          = { f <- logitfit(a, a[1]); statmod::glm.scoretest(f$fit, f$e) },
+    # --- htest_rank area. [alt, nA, a..., b...] and [nA, a..., b...].
+    "wilcox_stat"      = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; unname(wilcox.test(x, y)$statistic) },
+    "wilcox_alt"       = { na<-a[3]; x<-a[4:(3+na)]; y<-a[(4+na):length(a)]; wilcox.test(x, y, alternative=ALT[a[1]+1], exact=a[2]==1)$p.value },
+    # Brunner-Munzel: R is called with (b, a), so its estimate is this crate's
+    # p_hat. R's less/greater are this crate's greater/less (statistic sign).
+    "bm_alt"           = { na<-a[2]; x<-a[3:(2+na)]; y<-a[(3+na):length(a)]; brunnermunzel::brunnermunzel.test(y, x, alternative=ALT[a[1]+1])$p.value },
+    "bm_ci_lo"         = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; brunnermunzel::brunnermunzel.test(y, x, alpha=0.05)$conf.int[1] },
+    "bm_ci_hi"         = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; brunnermunzel::brunnermunzel.test(y, x, alpha=0.05)$conf.int[2] },
+    # Two-sample KS: [alt, nA, a..., b...], the p-value with [exact 0/1] after alt;
+    # R's sides are this crate's.
+    "ks2_stat"         = { na<-a[2]; x<-a[3:(2+na)]; y<-a[(3+na):length(a)]; unname(suppressWarnings(ks.test(x, y, alternative=ALT[a[1]+1]))$statistic) },
+    "ks2_alt"          = { na<-a[3]; x<-a[4:(3+na)]; y<-a[(4+na):length(a)]; suppressWarnings(ks.test(x, y, alternative=ALT[a[1]+1], exact=a[2]==1))$p.value },
+    # [alt, 0 for D or 1 for the exact p, k, A counts of the k levels, B counts].
+    "ks2_steps"        = { x<-a[5]*(seq_len(a[3])-1); y<-a[6]*(seq_len(a[4])-1)+0.5+a[7]; r<-ks.test(x, y, alternative=ALT[a[1]+1], exact=a[2]==1); if (a[2]==1) r$p.value else unname(r$statistic) },
+    "ks2_counts"       = { k<-a[3]; n<-a[-(1:3)]; r<-suppressWarnings(ks.test(rep(1:k, n[1:k]), rep(1:k, n[(k+1):(2*k)]), alternative=ALT[a[1]+1], exact=a[2]==1)); if (a[2]==1) r$p.value else unname(r$statistic) },
+    # --- htest_rankcor area. [k, 0, x..., y...] the estimate and
+    # [k, 1, alt, exact 0/1, x..., y...] the p, k = 1 Spearman, 2 Kendall, no
+    # continuity correction. [S, n]: exact P(sum of squared rank differences ≤ S).
+    "rankcor"          = {
+      kind <- c("spearman", "kendall")[a[1]]
+      v <- if (a[2] == 0) a[-(1:2)] else a[-(1:4)]
+      n <- length(v) / 2; x <- v[1:n]; y <- v[(n + 1):(2 * n)]
+      if (a[2] == 0) cor(x, y, method = kind)
+      else suppressWarnings(cor.test(x, y, method = kind, alternative = ALT[a[3] + 1], exact = a[4] == 1))$p.value
+    },
+    "spearman_exact"   = pspearman::pspearman(a[1], a[2], approximation = "exact"),
+    # Fisher's exact test of the 2×2 table [[a, b], [c, d]]: [alt, a, b, c, d]
+    # or [a, b, c, d]; the CI at level 0.95, two-sided.
+    "fisher_alt"       = fisher.test(matrix(a[2:5], 2, byrow = TRUE), alternative = ALT[a[1] + 1])$p.value,
+    "fisher_or"        = unname(fisher.test(matrix(a, 2, byrow = TRUE))$estimate),
+    "fisher_ci_lo"     = fisher.test(matrix(a, 2, byrow = TRUE))$conf.int[1],
+    "fisher_ci_hi"     = fisher.test(matrix(a, 2, byrow = TRUE))$conf.int[2],
+    "p_superiority"    = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; effectsize::p_superiority(x, y, parametric=FALSE)$p_superiority },
+    "rank_biserial"    = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; effectsize::rank_biserial(x, y)$r_rank_biserial },
     # --- multi area. Args: [i, p_1..p_m]; the i-th BH-adjusted p. ---
     "p_adjust_bh"      = p.adjust(a[-1], "BH")[a[1]],
     # --- transform area: quantile normalization with missing values ---

@@ -1,11 +1,9 @@
 #![cfg(feature = "dist")]
 //! Generic properties, checked by proptest, over every distribution in
-//! `dist`, complementing the fixed oracle grids in `dist_oracle.rs`: they
+//! `dist`, complementing the fixed oracle grids in `tests/dist_oracle/`: they
 //! hold for any correct implementation of a distribution's trait methods,
 //! independent of the specific parameters an oracle fixture happened to
-//! pick. Each property runs once per distribution (a distribution whose
-//! mechanism fails it stays un-ignored; only the ones reproducing a known
-//! open defect are `#[ignore]`d, with the defect named).
+//! pick. Each property runs once per distribution.
 //!
 //! Determinism: [`config`] pins both the case count and the RNG seed through
 //! `ProptestConfig` (not only `PROPTEST_CASES`/`PROPTEST_RNG_SEED`), so
@@ -117,8 +115,7 @@ fn lognormal_sigma() -> impl Strategy<Value = f64> {
 }
 
 /// A positive shape/rate/scale parameter across 60 decades (`2^-30..2^30`),
-/// reaching into the huge/tiny-parameter regime the known tail defects were
-/// found at without every draw landing there.
+/// reaching into the huge/tiny-parameter regime without every draw landing there.
 fn pos_param() -> impl Strategy<Value = f64> {
     log_uniform(-30, 30)
 }
@@ -133,7 +130,7 @@ fn sr_k() -> impl Strategy<Value = f64> {
 /// `StudentizedRange`'s `df`: log-uniform over `[2^−6, 2^30]`, or ∞ one draw
 /// in ten. The floor sits above ν ≈ 0.01, where one quantile costs 1–2 s
 /// (the type's Cost note); tiny ν is checked at fixed points (k = 2) in
-/// `dist_oracle.rs`.
+/// `tests/dist_oracle/`.
 fn sr_df() -> impl Strategy<Value = f64> {
     prop_oneof![9 => log_uniform(-6, 30), 1 => Just(f64::INFINITY)]
 }
@@ -176,10 +173,9 @@ fn any_x() -> BoxedStrategy<f64> {
     .boxed()
 }
 
-/// `Binomial`'s `n`: mostly modest, occasionally a huge count (1e6, 1e12) —
-/// the magnitudes the known `Binomial`/`NegBinomial` cdf defects were
-/// found at. Safe for the general properties because `Binomial::cdf`/`sf`
-/// (`beta_reg`) are O(1) regardless of `n`.
+/// `Binomial`'s `n`: mostly modest, occasionally a huge count (1e6, 1e12). Safe
+/// for the general properties because `Binomial::cdf`/`sf` (`beta_reg`) are O(1)
+/// regardless of `n`.
 fn count_param() -> BoxedStrategy<i64> {
     prop_oneof![
         5 => 1i64..=10_000,
@@ -381,18 +377,13 @@ macro_rules! continuous_dist_suite {
                 runner
                     .run(&$params, |$p| {
                         let d: $ty = $ctor;
-                        assert_bound(
-                            d.quantile(0.0).unwrap(),
-                            d.support_min().as_f64(),
-                            "quantile(0)",
-                        )?;
-                        assert_bound(
-                            d.quantile(1.0).unwrap(),
-                            d.support_max().as_f64(),
-                            "quantile(1)",
-                        )?;
-                        assert_bound(d.isf(0.0).unwrap(), d.support_max().as_f64(), "isf(0)")?;
-                        assert_bound(d.isf(1.0).unwrap(), d.support_min().as_f64(), "isf(1)")?;
+                        let (min, max) = (d.support_min().as_f64(), d.support_max().as_f64());
+                        for zero in [0.0, -0.0] {
+                            assert_bound(d.quantile(zero).unwrap(), min, "quantile(±0)")?;
+                            assert_bound(d.isf(zero).unwrap(), max, "isf(±0)")?;
+                        }
+                        assert_bound(d.quantile(1.0).unwrap(), max, "quantile(1)")?;
+                        assert_bound(d.isf(1.0).unwrap(), min, "isf(1)")?;
                         Ok(())
                     })
                     .unwrap();
@@ -903,4 +894,340 @@ fn gamma_rate_scaling() {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn negbinomial_huge_size_mass_is_finite() {
+    let m = NegBinomial::new(f64::MAX, 0.5).unwrap().mass(1);
+    assert!(m.is_finite() && m >= 0.0, "{m}");
+}
+
+#[test]
+fn hypergeometric_large_support() {
+    let h = Hypergeometric::new(1 << 53, 1, 1 << 53).unwrap();
+    assert_eq!(h.cdf(0), 0.0);
+    assert_eq!(h.cdf(1), 1.0);
+    let h = Hypergeometric::new(1_000_000_000_000, 1_000_000_000, 1_000_000_000).unwrap();
+    let t = std::time::Instant::now();
+    let s = h.sf(1_000_000);
+    assert!((0.0..=1.0).contains(&s));
+    assert!(t.elapsed().as_secs_f64() < 1.0);
+    // sd about 3.5e7, above the 1e7 limit
+    assert!(
+        Hypergeometric::new(
+            4_000_000_000_000_000,
+            2_000_000_000_000_000,
+            2_000_000_000_000_000
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hypergeometric_tails_match_direct_sum() {
+    // Plain Neumaier sum of `mass` over the tail.
+    let direct = |h: &Hypergeometric, a: i64, b: i64| {
+        let (mut s, mut c) = (0.0f64, 0.0f64);
+        for j in a..=b {
+            let x = h.mass(j);
+            let t = s + x;
+            c += if s.abs() >= x.abs() {
+                (s - t) + x
+            } else {
+                (x - t) + s
+            };
+            s = t;
+        }
+        s + c
+    };
+    let close = |got: f64, want: f64| {
+        let tol = if want < 1e-300 { 1e-12 } else { 1e-14 };
+        (got - want).abs() <= tol * want.abs().max(f64::MIN_POSITIVE)
+    };
+    for big_n in [100i64, 1000, 20000] {
+        for kk in [1, big_n / 10, big_n / 2, big_n - 3] {
+            for n in [2, big_n / 7, big_n / 2, big_n - 5] {
+                let h = Hypergeometric::new(big_n, kk, n).unwrap();
+                let (Bound::Finite(lo), Bound::Finite(hi)) = (h.support_min(), h.support_max())
+                else {
+                    unreachable!()
+                };
+                let (lo, hi) = (lo as i64, hi as i64);
+                if lo == hi {
+                    continue;
+                }
+                let step = ((hi - lo) / 12).max(1);
+                let mut k = lo;
+                while k < hi {
+                    let (c, s) = (h.cdf(k), h.sf(k));
+                    // 1 - tail is only accurate to 1e-14 absolute, so compare
+                    // against the direct sum only for the smaller tail.
+                    let (wc, ws) = (direct(&h, lo, k), direct(&h, k + 1, hi));
+                    if wc <= 0.5 {
+                        assert!(
+                            close(c, wc),
+                            "cdf N={big_n} K={kk} n={n} k={k}: {c} vs {wc}"
+                        );
+                    }
+                    if ws <= 0.5 {
+                        assert!(close(s, ws), "sf N={big_n} K={kk} n={n} k={k}: {s} vs {ws}");
+                    }
+                    assert!((c + s - 1.0).abs() < 1e-13);
+                    k += step;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fisherf_extreme_df() {
+    use commonstats::dist::continuous::FisherF;
+    let f = FisherF::new(1e300, f64::MAX).unwrap();
+    let c = f.cdf(1.0);
+    assert!((0.0..=1.0).contains(&c));
+    let q = FisherF::new(10.0, f64::MAX).unwrap().quantile(0.5).unwrap();
+    assert!(q.is_finite() && q > 0.0);
+}
+
+#[test]
+fn normal_extreme_scales() {
+    // True values from mpmath (50 digits).
+    let rel = |a: f64, b: f64| (a / b - 1.0).abs();
+    let n = Normal::new(0.0, 1e-200).unwrap();
+    assert!(rel(n.density(4e-199), 1.4632702508383032e-148) < 1e-12);
+    let n = Normal::new(0.0, 1e-300).unwrap();
+    assert!(rel(n.density(3.858e-299), 2.4853949906226225e-24) < 1e-12);
+    let n = Normal::new(-1e308, 1e308).unwrap();
+    assert!((n.cdf(1e308) - 0.9772498680518208).abs() < 1e-15);
+    assert!((Normal::new(0.0, f64::MAX).unwrap().cdf(f64::MAX) - 0.8413447460685429).abs() < 1e-15);
+    let e = Exponential::new(1e-300).unwrap();
+    assert!(rel(e.density(1e300), 3.678794411714423e-301) < 1e-12);
+}
+
+/// Subnormal scale, shape, rate and df are rejected; `f64::MIN_POSITIVE` is accepted.
+#[test]
+fn subnormal_parameters_rejected() {
+    use commonstats::StatError;
+    const M: f64 = f64::MIN_POSITIVE;
+    // Each closure builds the family with the parameter under test set to `v`.
+    type Build = Box<dyn Fn(f64) -> Result<(), StatError>>;
+    fn b<T>(f: impl Fn(f64) -> Result<T, StatError> + 'static) -> Build {
+        Box::new(move |v| f(v).map(|_| ()))
+    }
+    let cases: Vec<Build> = vec![
+        b(|v| Normal::new(0.0, v)),
+        b(StudentT::new),
+        b(ChiSquared::new),
+        b(|v| FisherF::new(v, 3.0)),
+        b(|v| FisherF::new(3.0, v)),
+        b(Exponential::new),
+        b(|v| Cauchy::new(0.0, v)),
+        b(|v| Weibull::new(v, 1.0)),
+        b(|v| Weibull::new(1.0, v)),
+        b(|v| LogNormal::new(0.0, v)),
+        b(|v| Gamma::new(v, 1.0)),
+        b(|v| Gamma::new(1.0, v)),
+        b(|v| Beta::new(v, 1.0)),
+        b(|v| Beta::new(1.0, v)),
+        b(|v| InverseGaussian::new(v, 1.0)),
+        b(|v| InverseGaussian::new(1.0, v)),
+        b(|v| StudentizedRange::new(3.0, v)),
+    ];
+    for (i, new) in cases.iter().enumerate() {
+        for v in [5e-324, 1e-310] {
+            assert!(
+                matches!(new(v), Err(StatError::DomainError(_))),
+                "case {i}, {v:e}"
+            );
+        }
+        assert!(new(M).is_ok(), "case {i} at MIN_POSITIVE");
+    }
+    assert!(Normal::new(5e-324, 1.0).is_ok());
+    assert!(Uniform::new(5e-324, 1.0).is_ok());
+}
+
+#[test]
+fn ln_tails_outside_support() {
+    let f = FisherF::new(1e-10, 0.5).unwrap();
+    let ig = InverseGaussian::new(1.0, 1.0).unwrap();
+    for x in [-1.0, 0.0, f64::NEG_INFINITY] {
+        assert_eq!(f.ln_cdf(x), f64::NEG_INFINITY, "F ln_cdf({x})");
+        assert_eq!(f.ln_sf(x), 0.0, "F ln_sf({x})");
+        assert_eq!(ig.ln_cdf(x), f64::NEG_INFINITY, "IG ln_cdf({x})");
+        assert_eq!(ig.ln_sf(x), 0.0, "IG ln_sf({x})");
+    }
+    assert_eq!(f.ln_cdf(f64::INFINITY), 0.0);
+    assert_eq!(f.ln_sf(f64::INFINITY), f64::NEG_INFINITY);
+    assert_eq!(ig.ln_cdf(f64::INFINITY), 0.0);
+    assert_eq!(ig.ln_sf(f64::INFINITY), f64::NEG_INFINITY);
+}
+
+#[test]
+fn fisherf_ln_sf_underflowing_z() {
+    // mpmath, 400 digits: DLMF 8.17.7 series of `I_z(dfd/2, dfn/2)`.
+    for (dfn, dfd, x, want) in [
+        (1e300, 1e295, 1e303, -3.483_416_390_886_062_5e297),
+        (f64::MAX, 1e300, 1e300, -3.448_877_639_477_162e302),
+    ] {
+        let got = FisherF::new(dfn, dfd).unwrap().ln_sf(x);
+        assert!(
+            (got / want - 1.0).abs() < 1e-14,
+            "F({dfn:e}, {dfd:e}).ln_sf({x:e}) = {got:e}"
+        );
+    }
+}
+
+#[test]
+fn beta_symmetric_median_exact() {
+    for a in [1e-20, 1e-15, 1e-9, 0.5, 1.0, 3.0, 1e5] {
+        let d = Beta::new(a, a).unwrap();
+        assert_eq!(d.quantile(0.5).unwrap(), 0.5, "quantile, a = {a:e}");
+        assert_eq!(d.isf(0.5).unwrap(), 0.5, "isf, a = {a:e}");
+        assert_eq!(commonstats::special::inv_beta_reg(a, a, 0.5), 0.5);
+    }
+}
+
+#[test]
+fn fisherf_equal_df_median_exact() {
+    for d in [1e-10, 5.0] {
+        let f = FisherF::new(d, d).unwrap();
+        assert_eq!(f.quantile(0.5).unwrap(), 1.0, "quantile, df = {d:e}");
+        assert_eq!(f.isf(0.5).unwrap(), 1.0, "isf, df = {d:e}");
+    }
+}
+
+/// One-off fixes in the continuous families; truths from mpmath (50 digits,
+/// 600 for the InverseGaussian sf).
+#[test]
+fn continuous_one_offs() {
+    let rel = |got: f64, want: f64| ((got - want) / want).abs();
+    // LogNormal: expm1(s²)·exp(2μ + s²).
+    let v = LogNormal::new(0.0, 1e-7).unwrap().variance().unwrap();
+    assert!(rel(v, 1.000000000000015e-14) <= 1e-15, "{v:e}");
+    let v = LogNormal::new(-1000.0, 30.0).unwrap().variance().unwrap();
+    assert!(rel(v, 1.3838965267367376e-87) <= 1e-12, "{v:e}");
+    let v = LogNormal::new(1000.0, 1e-300).unwrap().variance().unwrap();
+    assert!(rel(v, 3.8811801942843685e268) <= 1e-12, "{v:e}");
+    // Weibull: Γ(1 + 2/k) overflows; scale² underflows; 1/k below ε.
+    assert_eq!(
+        Weibull::new(0.01, 1.0).unwrap().variance(),
+        Some(f64::INFINITY)
+    );
+    let v = Weibull::new(0.01, 1e-300).unwrap().variance().unwrap();
+    assert!(rel(v, 7.886578673647731e-226) <= 1e-12, "{v:e}");
+    let v = Weibull::new(1e300, 1e300).unwrap().variance().unwrap();
+    assert!(rel(v, 1.6449340668482264) <= 1e-15, "{v:e}");
+    // Beta: a + b and its square leave the f64 range.
+    let v = Beta::new(1e-300, 1e-300).unwrap().variance().unwrap();
+    assert!(rel(v, 0.25) <= 1e-15, "{v:e}");
+    let v = Beta::new(1e300, 1e300).unwrap().variance().unwrap();
+    assert!(rel(v, 1.25e-301) <= 1e-15, "{v:e}");
+    // InverseGaussian: no λ/x is formed.
+    let c = InverseGaussian::new(1e-300, 1.0).unwrap().cdf(1e-300);
+    assert_eq!(c, 0.5, "{c:e}");
+    let s = InverseGaussian::new(1e100, 1e-100).unwrap().sf(8.2e223);
+    assert!(rel(s, 8.811160968101911e-163) <= 1e-12, "{s:e}");
+    // Cauchy next to the median.
+    let q = Cauchy::new(0.0, 1.0)
+        .unwrap()
+        .quantile(0.5 - 1e-12)
+        .unwrap();
+    assert!(rel(q, -3.141523156156375e-12) <= 1e-15, "{q:e}");
+    // Uniform above ½.
+    let x = Uniform::new(0.0, 1e10).unwrap().isf(1.0 - 1e-15).unwrap();
+    assert!(rel(x, 9.992007221626409e-06) <= 1e-15, "{x:e}");
+    let mut rng = commonstats::rng::CommonStatsRng::new(24, 0);
+    let mut wide = || {
+        let m = 10f64.powf(600.0 * rng.uniform() - 300.0);
+        if rng.uniform() < 0.5 { -m } else { m }
+    };
+    let ps = [0.5f64.next_down(), 0.5, 0.5f64.next_up()];
+    for _ in 0..100_000 {
+        let (a, b) = (wide(), wide());
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        let Ok(d) = Uniform::new(a, b) else { continue };
+        let qs = ps.map(|p| d.quantile(p).unwrap());
+        let is = ps.map(|p| d.isf(p).unwrap());
+        assert!(
+            qs[0] <= qs[1] && qs[1] <= qs[2],
+            "quantile, ({a:e}, {b:e}): {qs:?}"
+        );
+        assert!(
+            is[0] >= is[1] && is[1] >= is[2],
+            "isf, ({a:e}, {b:e}): {is:?}"
+        );
+    }
+}
+
+/// Where the cdf is a step narrower than one ulp (Gamma at shape ≳ 1e30,
+/// FisherF at df ≳ 1e33), `quantile(p)` is the smallest float with
+/// `cdf ≥ p` and `isf(q)` the smallest with `sf ≤ q`, so both are monotone in
+/// p; the cdf and sf are monotone over the floats around FisherF's step at 1.
+#[test]
+fn quantile_monotone_at_step_cdf() {
+    let gamma = Gamma::new(1e300, 1e154).unwrap();
+    let f1 = FisherF::new(8.988465674311579e307, f64::MAX).unwrap();
+    let f2 = FisherF::new(f64::MAX, 8.988465674311579e307).unwrap();
+    let dists: [(&str, &dyn ContinuousCdf); 3] = [("Gamma", &gamma), ("F1", &f1), ("F2", &f2)];
+    for (name, d) in dists {
+        let (mut q_prev, mut i_prev) = (f64::NEG_INFINITY, f64::INFINITY);
+        for i in 1..200 {
+            let p = i as f64 / 200.0;
+            let q = d.quantile(p).unwrap();
+            let s = d.isf(p).unwrap();
+            assert!(q >= q_prev, "{name}.quantile({p}) = {q:e} < {q_prev:e}");
+            assert!(s <= i_prev, "{name}.isf({p}) = {s:e} > {i_prev:e}");
+            assert!(
+                d.cdf(q) >= p && d.cdf(q.next_down()) < p,
+                "{name}.quantile({p}) = {q:e} is not the smallest float with cdf ≥ p"
+            );
+            assert!(
+                d.sf(s) <= p && d.sf(s.next_down()) > p,
+                "{name}.isf({p}) = {s:e} is not the smallest float with sf ≤ q"
+            );
+            (q_prev, i_prev) = (q, s);
+        }
+    }
+    for (name, d) in [("F1", &f1), ("F2", &f2)] {
+        let (mut c_prev, mut s_prev) = (0.0, 1.0);
+        for k in -64i64..=64 {
+            let x = f64::from_bits(1.0f64.to_bits().wrapping_add_signed(k));
+            let (c, s) = (d.cdf(x), d.sf(x));
+            assert!(
+                c >= c_prev && s <= s_prev,
+                "{name} at {x:e}: cdf {c}, sf {s}"
+            );
+            (c_prev, s_prev) = (c, s);
+        }
+    }
+}
+
+/// A huge shape with `rate·x` subnormal or 0 gives density 0, not NaN.
+#[test]
+fn gamma_density_huge_shape() {
+    let check = |d: &dyn Fn(f64) -> (f64, f64)| {
+        for x in [5e-324, 1e-310] {
+            let (p, lp) = d(x);
+            assert_eq!(p, 0.0, "density at {x:e}");
+            assert_eq!(lp, f64::NEG_INFINITY, "log_density at {x:e}");
+        }
+    };
+    for shape in [f64::MAX, 1e308] {
+        let g = Gamma::new(shape, 7.0).unwrap();
+        check(&|x| (g.density(x), g.log_density(x)));
+    }
+    let c = ChiSquared::new(f64::MAX).unwrap();
+    check(&|x| (c.density(x), c.log_density(x)));
+}
+
+/// Two distributions with the same parameters compare equal, also where the
+/// stored prefactor constant is left unformed (integer and large shapes).
+#[test]
+fn beta_and_f_equal_themselves() {
+    use commonstats::dist::continuous::{Beta, FisherF};
+    for (a, b) in [(2.0, 5.0), (2.3, 5.7), (2e3, 3e3)] {
+        assert_eq!(Beta::new(a, b), Beta::new(a, b));
+        assert_eq!(FisherF::new(a, b), FisherF::new(a, b));
+    }
 }

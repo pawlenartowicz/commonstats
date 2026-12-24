@@ -492,3 +492,172 @@ fn permutation_p_values_are_uniform_under_h0() {
     // 6 t-type tests × 3 sides + 3 omnibus tests × 1, 7 α each.
     assert_eq!(checks, (6 * 3 + 3) * ALPHAS.len());
 }
+
+#[test]
+fn rank_sum_null_calibrated() {
+    for (name, seed, na, nb) in [("exact", 21, 10, 12), ("normal", 22, 60, 70)] {
+        let ps = batch(
+            seed,
+            &SIDES,
+            |r| (r.normals(na, 0.0, 1.0), r.normals(nb, 0.0, 1.0)),
+            |(a, b), s| {
+                let f = TwoSample::fit(a, b).unwrap();
+                f.test(TwoSampleH::RankSum, s, AN).unwrap().p_value
+            },
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("rank-sum {name} {s:?}"), p, true);
+        }
+    }
+}
+
+#[test]
+fn brunner_munzel_null_calibrated() {
+    let ps = batch(
+        23,
+        &SIDES,
+        |r| (r.normals(30, 0.0, 1.0), r.normals(40, 0.0, 3.0)),
+        |(a, b), s| {
+            let f = TwoSample::fit(a, b).unwrap();
+            f.test(TwoSampleH::BrunnerMunzel, s, AN).unwrap().p_value
+        },
+    );
+    for (s, p) in SIDES.iter().zip(&ps) {
+        check(&format!("brunner-munzel {s:?}"), p, false);
+    }
+}
+
+#[test]
+fn ks2_null_calibrated() {
+    for (name, seed, na, nb) in [("strip", 24, 10, 12), ("walk", 25, 1001, 1000)] {
+        let ps = batch(
+            seed,
+            &SIDES,
+            |r| (r.normals(na, 0.0, 1.0), r.normals(nb, 0.0, 1.0)),
+            |(a, b), s| {
+                let f = TwoSample::fit(a, b).unwrap();
+                f.test(TwoSampleH::Ks, s, AN).unwrap().p_value
+            },
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("ks2 {name} {s:?}"), p, true);
+        }
+    }
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn ks1_null_calibrated() {
+    use commonstats::Gof;
+    use commonstats::GofH;
+    use commonstats::KsExact;
+    use commonstats::dist::continuous::Normal;
+    let d = Normal::new(0.0, 1.0).unwrap();
+    for (n, seed) in [(20, 26), (200, 27)] {
+        let ps = batch(
+            seed,
+            &SIDES,
+            |r| r.normals(n, 0.0, 1.0),
+            |x, s| {
+                let f = Gof::fit(x).unwrap();
+                f.test(
+                    GofH::Ks {
+                        dist: &d,
+                        exact: KsExact::Auto,
+                    },
+                    s,
+                    AN,
+                )
+                .unwrap()
+                .p_value
+            },
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("ks1 n={n} {s:?}"), p, false);
+        }
+    }
+}
+
+#[test]
+fn skewtest_null_calibrated() {
+    let ps = batch(
+        28,
+        &SIDES,
+        |r| r.normals(50, 0.0, 1.0),
+        |x, s| {
+            let f = commonstats::Gof::fit(x).unwrap();
+            f.test(commonstats::GofH::Skewness, s, AN).unwrap().p_value
+        },
+    );
+    for (s, p) in SIDES.iter().zip(&ps) {
+        check(&format!("skewtest {s:?}"), p, false);
+    }
+}
+
+#[test]
+fn fisher_null_calibrated() {
+    let ps = batch(
+        29,
+        &SIDES,
+        |r| {
+            let mut succ = || (0..20).filter(|_| r.unif() < 0.4).count() as f64;
+            let (a, b) = (succ(), succ());
+            [a, 20.0 - a, b, 20.0 - b]
+        },
+        |c, s| {
+            let t: [&[f64]; 2] = [&c[..2], &c[2..]];
+            let f = Table::fit(&t).unwrap();
+            f.test(TableH::FisherExact, s, AN).unwrap().p_value
+        },
+    );
+    for (s, p) in SIDES.iter().zip(&ps) {
+        check(&format!("fisher {s:?}"), p, true);
+    }
+}
+
+/// The rank correlations under independence: exact, and above the exact limit
+/// (n = 40 for Spearman's corrected t, n = 120 for Kendall's normal). Discrete,
+/// so the share is held from above. Pairs on 3 and 4 levels take the
+/// permutation p.
+#[test]
+fn rank_correlation_null_calibrated() {
+    for (m, exact, large, seed) in [
+        (CorMethod::Spearman, 9, 40, 30),
+        (CorMethod::Kendall, 12, 120, 34),
+    ] {
+        for (n, seed) in [(exact, seed), (large, seed + 1)] {
+            let ps = batch(
+                seed,
+                &SIDES,
+                |r| (r.normals(n, 0.0, 1.0), r.normals(n, 0.0, 1.0)),
+                |(a, b), s| {
+                    let f = Bivariate::fit(a, b, m).unwrap();
+                    f.test(BivariateH::Zero, s, AN).unwrap().p_value
+                },
+            );
+            for (s, p) in SIDES.iter().zip(&ps) {
+                check(&format!("{m:?} n = {n} {s:?}"), p, true);
+            }
+        }
+        let ps = batch(
+            seed + 2,
+            &SIDES,
+            |r| {
+                let mut levels =
+                    |k: f64| -> Vec<f64> { (0..12).map(|_| (r.unif() * k).floor()).collect() };
+                (levels(3.0), levels(4.0), r.u64())
+            },
+            |(a, b, seed), s| {
+                let f = Bivariate::fit(a, b, m).unwrap();
+                let by = Method::Permutation {
+                    n_perm: 100,
+                    seed: *seed,
+                };
+                f.test(BivariateH::Zero, s, by).unwrap().p_value
+            },
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("{m:?} with ties, permutation {s:?}"), p, true);
+        }
+    }
+}

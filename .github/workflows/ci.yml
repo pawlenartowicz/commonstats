@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # the release workflow runs all of this before it publishes
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,12 +24,26 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
+      - name: one version number everywhere, the tag included
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          grep -qx "version: $v" CITATION.cff
+          [ "$(grep -c '^commonstats = ' README.md)" = "$(grep -c "^commonstats = .*\"${v%.*}\"" README.md)" ]
+          case "$GITHUB_REF" in refs/tags/*) [ "$GITHUB_REF_NAME" = "v$v" ] ;; esac
+      # Not counted: test files and generated tables. A longer file is split, or the number raised.
+      - name: no source file over 1000 lines
+        run: |
+          find src -name '*.rs' ! -name '*tests.rs' -exec grep -L 'do not edit by hand' {} + |
+            xargs wc -l | awk '$2 != "total" && $1 > 1000 { print; bad = 1 } END { exit bad }'
       # --all-features includes `bit-parity` (float math through `libm`);
       # `--features dist` is the default `std` math.
       - run: cargo test --all-features
       - run: cargo test --features dist
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --features dist -- -D warnings
+      # The default features, and `no_std`: what a user gets without `dist`.
+      - run: cargo clippy --lib -- -D warnings
+      - run: cargo clippy --lib --no-default-features -- -D warnings
       - run: cargo doc --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -65,5 +83,12 @@ jobs:
       # The bit pins were recorded on x86_64; passing them here is the
       # `bit-parity` promise.
       - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test dist_oracle sampler_known_answers
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      # Sample-size products above 2^32, the range of `usize` there.
+      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test htest_rank_oracle rank_tests_above_2_pow_32_pairs
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test htest_rankcor_oracle kendall_above_2_pow_32_pairs
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
