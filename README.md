@@ -7,7 +7,7 @@
 
 **Everyday statistics, accurate over the whole f64 range: descriptives, classical tests, distributions, density, transforms and resampling.**
 
-Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. Avoids usull 'extreme' values inaccuracies. Speed usually match or beats other packages. Build for WASM.
+Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. Avoids usull 'extreme' values inaccuracies. Speed usually match or beats other packages. Build for WASM. See the [accuracy summary](accuracy_summary.md).
 
 ## What's in it
 

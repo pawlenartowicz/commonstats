@@ -1,30 +1,31 @@
-//! Rank tests: pooled midranks, the Mann–Whitney U with its exact and normal
-//! p-values, and the Brunner–Munzel statistic.
+//! Rank tests: pooled midranks, the Mann–Whitney U with its p-values, and the Brunner–Munzel statistic.
 use crate::Sidedness;
-use crate::dd::dd_div;
+use crate::dd::{dd_add, dd_div, dd_mul, exp_dd, ln_dd, two_prod};
 use crate::htest::ks::Pooled2;
-use crate::htest::tails::normal_p;
+use crate::htest::rank_ties::tied_cdf;
 use crate::math;
 use crate::transform::{Ties, rank};
 use alloc::vec::Vec;
+use core::f64::consts::{PI, TAU};
+use core::iter::once;
 use core::ops::{Add, Sub};
 
-/// Midranks of `a` then `b` in the pooled sample, and the tie term
-/// `Σ (t³ − t)` over the groups of equal values (`t` their size). A NaN in
-/// either sample gives NaN ranks at it and a NaN tie term.
-pub(super) fn pooled_ranks(a: &[f64], b: &[f64]) -> (Vec<f64>, f64) {
+/// Midranks of `a` then `b` in the pooled sample, and the sizes of the groups of
+/// equal values in ascending order of value. A NaN in either sample gives NaN
+/// ranks at it and no sizes.
+pub(super) fn pooled_ranks(a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<u32>) {
     let pooled: Vec<f64> = a.iter().chain(b).copied().collect();
     let ranks = rank(&pooled, Ties::Average).expect("a fitted sample has at least 2 values");
     if pooled.iter().any(|x| x.is_nan()) {
-        return (ranks, f64::NAN);
+        return (ranks, Vec::new());
     }
     // Equal values share one midrank, a multiple of ½.
     let mut sizes = alloc::vec![0u32; 2 * ranks.len() + 1];
     for r in &ranks {
         sizes[(2.0 * r) as usize] += 1;
     }
-    let tie = sizes.into_iter().map(f64::from).map(|t| t * t * t - t);
-    (ranks, tie.sum())
+    sizes.retain(|&t| t > 0);
+    (ranks, sizes)
 }
 
 /// The Mann–Whitney statistic of A: its rank sum minus `nA(nA + 1)/2`, the
@@ -91,20 +92,17 @@ pub(super) fn brunner_munzel(p: &Pooled2, place: &mut [f64]) -> Bm {
     }
 }
 
-/// Largest `m·n·min(m, n)`, twice the longest `count_up_to`, at which the p-value
-/// is exact: 50³, so every pair of samples up to 50 each, and 5 against 5000. The
-/// error of the normal approximation is set by the smaller sample and hardly
-/// falls as the larger one grows, so the bound is on cost, not on either size.
-/// Within it `C(m + n, m)` is at most about 2¹¹⁰ and fits `i128`.
-const EXACT_MAX_WORK: f64 = 125_000.0;
-
 /// Exact `P(U ≤ u)` (or `P(U ≥ u)` when `upper`) of the Mann–Whitney U of
-/// samples of sizes `m` and `n` under the null, without ties. Needs sizes
-/// within `EXACT_MAX_WORK` so that every count fits `i128`. The distribution is
-/// symmetric about `mn/2`, so only the shorter side is counted
-/// (`count_up_to`); the total is `C(m + n, m)`.
+/// samples of sizes `m` and `n` under the null, without ties. The distribution
+/// is symmetric about `mn/2`, so only the shorter side is computed.
+///
+/// Small cases, and any with up to `FEW` values in a sample, count samples in
+/// integers (`count_few`, `count_up_to`) and are correctly rounded. The others
+/// read the same probability off the generating function (`series_tail`,
+/// `product_tail`), with a relative error of about 1e-15 where p is not
+/// extremely small.
 pub(super) fn wilcox_tail(u: f64, m: usize, n: usize, upper: bool) -> f64 {
-    let (lo, k, mn) = (m.min(n), m.max(n), (m * n) as i64);
+    let (lo, k, mn) = (m.min(n), m.max(n), m as i64 * n as i64);
     // P(U ≥ u) = P(U ≤ mn − u); u is an integer without ties.
     let to = if upper {
         mn as f64 - math::ceil(u)
@@ -112,16 +110,37 @@ pub(super) fn wilcox_tail(u: f64, m: usize, n: usize, upper: bool) -> f64 {
         math::floor(u)
     };
     let to = to.clamp(-1.0, mn as f64) as i64;
-    let total = (1..=lo as i128).fold(1, |t, i| t * (k as i128 + i) / i);
-    let count = |to: i64| match usize::try_from(to) {
-        Err(_) => 0,
-        Ok(to) if i64::try_from(total).is_ok() => count_up_to::<i64>(to, lo, k),
-        Ok(to) => count_up_to::<i128>(to, lo, k),
+    let short = to.min(mn - 1 - to);
+    let side = |p: f64| if short == to { p } else { 1.0 - p };
+    if short < 0 {
+        return side(0.0);
+    }
+    let (fl, fk) = (lo as f64, k as f64);
+    let sd = math::sqrt(fl * fk * (fl + fk + 1.0) / 12.0);
+    let d = mn as f64 / 2.0 - short as f64;
+    // P(U ≤ mn/2 − d) ≤ e^{−(d/sd)²/2}: below the f64 range.
+    if d / sd > 38.7 {
+        return side(0.0);
+    }
+    // Up to these `short` the smaller peaks that the contour sums leave out can
+    // matter (see `product_tail`), or up to 6 values the counts stay below 2¹²⁶.
+    let limit = match lo {
+        0..=4 => i64::MAX,
+        5 => 250_000_000,
+        FEW => 15_000_000,
+        7 | 8 => 20_000,
+        _ => 1200.max(62_500 / lo as i64),
     };
-    let tail = if 2 * to < mn {
-        count(to)
-    } else {
-        total - count(mn - 1 - to)
+    if short > limit {
+        let short = short as f64;
+        let p = series_tail(d, sd, lo, k).unwrap_or_else(|| product_tail(short, d, sd, lo, k));
+        return side(p);
+    }
+    let total = (1..=lo as i128).try_fold(1i128, |t, i| Some(t.checked_mul(k as i128 + i)? / i));
+    let count = match total {
+        _ if lo <= FEW => count_few(short, lo, k as i64),
+        Some(t) if i64::try_from(t).is_ok() => count_up_to::<i64>(short as usize, lo, k),
+        _ => count_up_to::<i128>(short as usize, lo, k),
     };
     // Rounded once, so P(U ≤ u) and P(U > u) sum to 1 within an ulp: each count
     // as hi + lo in f64 (to 2^-106 relative), then a double-double quotient.
@@ -129,16 +148,270 @@ pub(super) fn wilcox_tail(u: f64, m: usize, n: usize, upper: bool) -> f64 {
         let hi = v as f64;
         (hi, (v - hi as i128) as f64)
     };
-    dd_div(split(tail), split(total)).0
+    match total {
+        Some(t) => dd_div(split(if short == to { count } else { t - count }), split(t)).0,
+        // `C(k + lo, lo)` is past i128: divide by it factor by factor.
+        None => side(
+            (1..=lo)
+                .fold(split(count), |p, i| {
+                    dd_div(dd_mul(p, (i as f64, 0.0)), (fk + i as f64, 0.0))
+                })
+                .0,
+        ),
+    }
+}
+
+/// Largest smaller sample of `count_few`.
+const FEW: usize = 6;
+
+/// `count_up_to` for `lo ≤ FEW`, in a time that does not grow with `top` or `k`.
+///
+/// Without the bound `k` on the parts, the number `F(v)` of samples with U ≤ `v`
+/// is the coefficient of `q^v` in `1/((1 − q)·Π_{i=1..lo} (1 − q^i))`: on each
+/// residue of `v` modulo 60, a multiple of every `i ≤ FEW`, a polynomial of degree
+/// `lo`. Newton's forward differences at its first `lo + 1` values give all the
+/// others. The factors `1 − q^{k+i}` then add and subtract shifted `F`.
+fn count_few(top: i64, lo: usize, k: i64) -> i128 {
+    const PERIOD: usize = 60;
+    let mut f = [0i64; PERIOD * (FEW + 1)];
+    f[0] = 1;
+    for i in once(1).chain(1..=lo) {
+        for v in i..f.len() {
+            f[v] += f[v - i];
+        }
+    }
+    let unbounded = |v: i64| {
+        let (x, r) = (v / PERIOD as i64, (v % PERIOD as i64) as usize);
+        let mut d: [i64; FEW + 1] = core::array::from_fn(|j| f[r + PERIOD * j]);
+        // `binom` is C(x, j).
+        let (mut sum, mut binom) = (0, 1);
+        for j in 0..=lo {
+            sum += d[0] as i128 * binom;
+            for l in 0..lo - j {
+                d[l] = d[l + 1] - d[l];
+            }
+            binom = binom * (x as i128 - j as i128) / (j as i128 + 1);
+        }
+        sum
+    };
+    // One term for each set of factors that gives its power of q.
+    (0..1u32 << lo)
+        .map(|set| {
+            let shift = (1..=lo as i64).filter(|i| set >> (i - 1) & 1 == 1);
+            match top - shift.map(|i| k + i).sum::<i64>() {
+                v if v < 0 => 0,
+                v if set.count_ones() % 2 == 0 => unbounded(v),
+                v => -unbounded(v),
+            }
+        })
+        .sum()
+}
+
+/// `s` of the circle `|z| = e^{−s}` for a tail that ends `d` below the centre:
+/// the saddle point of the normal limit. The pole factor 1/(1 − z) counts twice,
+/// as farther from the pole fewer points do.
+fn radius(d: f64, sd: f64) -> f64 {
+    let x = d / sd;
+    (x + math::sqrt(x * x + 8.0)) / (2.0 * sd)
+}
+
+/// `P(U ≤ u)` for `u = lo·k/2 − d`, `d > 0`, from the generating function
+/// `G(z) = E[z^U] = Π_{i=1..lo} (i/(k + i))·(1 − z^{k+i})/(1 − z^i)`.
+///
+/// `P(U ≤ u)` is the coefficient of `z^u` in `G(z)/(1 − z)`, so the mean of
+/// `G(z)·z^{−u}/(1 − z)` over `n` equally spaced points of a circle of radius
+/// `e^{−s} < 1` is `Σ_{h≥0} P(U ≤ u + h·n)·e^{−s·h·n}`, and `n` is set so that the
+/// terms from `h = 1` on are below rounding. The circle passes near the saddle
+/// point, where nothing cancels in the mean and the points vanish soon away from
+/// the real axis: some 30 of them count.
+///
+/// `G` has smaller peaks at the other roots of unity, which the sum stops short
+/// of. The largest, at −1, is below rounding past the limits of `wilcox_tail`:
+/// against the main one it is about `Π_{odd i ≤ lo} (i·s/2)·s/2` with
+/// `s ≈ (lo + 1)/u` for a small `lo`. Cost O(lo) a point, no buffer.
+fn product_tail(u: f64, d: f64, sd: f64, lo: usize, k: usize) -> f64 {
+    const BLOCK: usize = 16;
+    let sizes = || (1..=lo).map(|i| (i as f64, k as f64 + i as f64));
+    // The saddle point by Newton's method.
+    let mut s = radius(d, sd);
+    let mut var = 0.0;
+    for _ in 0..50 {
+        // First and second derivative of ln(1 − e^{−j·s}), the second negated.
+        let slopes = |j: f64| {
+            let a = -math::expm1(-j * s);
+            (j * (1.0 - a) / a, j * j * (1.0 - a) / (a * a))
+        };
+        let (m, v) = slopes(1.0);
+        let mut mean = 2.0 * m;
+        var = 2.0 * v;
+        for (i, j) in sizes() {
+            let ((mi, vi), (mj, vj)) = (slopes(i), slopes(j));
+            mean += mi - mj;
+            var += vi - vj;
+        }
+        let step = (mean - u) / var;
+        s = (s + step).max(s / 4.0);
+        if math::fabs(step) <= 0.01 * s {
+            break;
+        }
+    }
+    let one_minus = |j: f64| -math::expm1(-j * s);
+    // ln(G(e^{−s})·e^{s·u}).
+    let ln_g = sizes().fold(two_prod(s, u), |t, (i, j)| {
+        let q = dd_div(two_prod(i, one_minus(j)), two_prod(j, one_minus(i)));
+        dd_add(t, ln_dd(q))
+    });
+    let ln_p = ln_g.0 - math::log(one_minus(1.0) * math::sqrt(TAU * var));
+    let n = math::ceil((40.0 - ln_p) / s);
+
+    // At z = e^{−s + iθ}, (1 − z^j)/(1 − e^{−j·s}) is e^{ijθ/2} times
+    // cos(jθ/2) − i·coth(j·s/2)·sin(jθ/2). Those phases cancel most of z^{−u}:
+    // e^{iθ(d − ½)} is left. Far out 1 − z^{k+i} is 1 to rounding and has no
+    // phase to cancel.
+    let half = PI / n;
+    let coth = |j: f64| 2.0 / one_minus(j) - 1.0;
+    let far_out = k as f64 * s > 40.0;
+    let phase = if far_out {
+        -(lo as f64 * (lo as f64 + 1.0) / 2.0 + 2.0 * u + 1.0)
+    } else {
+        2.0 * d - 1.0
+    };
+    // Double-double, as the points can be many for a small `lo`.
+    let mut sum = (1.0, 0.0);
+    let mut first = 1.0;
+    while first <= n / 2.0 {
+        // cos(wh) − i·c·sin(wh) at the points h = first, first + 1, …
+        let points = |(w, c): (f64, f64)| {
+            let (mut sin, mut cos) = libm::sincos(w * first);
+            let (ds, dc) = libm::sincos(w);
+            core::array::from_fn::<_, BLOCK, _>(|_| {
+                let v = (cos, -c * sin);
+                (sin, cos) = (sin * dc + cos * ds, cos * dc - sin * ds);
+                v
+            })
+        };
+        let mut t = points((half * phase, -1.0));
+        let unit = (0.0, 0.0);
+        let pole = once((unit, (half, coth(1.0))));
+        let factors = sizes().map(|(i, j)| {
+            let num = if far_out { unit } else { (half * j, coth(j)) };
+            (num, (half * i, coth(i)))
+        });
+        for (num, den) in pole.chain(factors) {
+            let (num, den) = (points(num), points(den));
+            for ((t, a), b) in t.iter_mut().zip(num).zip(den) {
+                let (re, im) = (t.0 * a.0 - t.1 * a.1, t.0 * a.1 + t.1 * a.0);
+                let q = 1.0 / (b.0 * b.0 + b.1 * b.1);
+                *t = ((re * b.0 + im * b.1) * q, (im * b.0 - re * b.1) * q);
+            }
+        }
+        let mut largest = 0.0f64;
+        for (h, (re, im)) in t.into_iter().enumerate() {
+            // Points h and n − h are conjugate; the one at n/2 is its own.
+            let at = first + h as f64;
+            if at <= n / 2.0 {
+                sum = dd_add(sum, (if at == n / 2.0 { re } else { 2.0 * re }, 0.0));
+                largest = largest.max(math::fabs(re) + math::fabs(im));
+            }
+        }
+        if largest < 1e-18 {
+            break;
+        }
+        first += BLOCK as f64;
+    }
+    exp_dd(ln_g) * sum.0 / (one_minus(1.0) * n)
+}
+
+/// The mean of `product_tail` where the logarithm of the generating function
+/// has a quickly converging power series, `None` elsewhere (a small `lo`, or far
+/// out in the tail).
+///
+/// `ln E[e^{−ζ(U − lo·k/2)}] = Σ_{i=1..lo} (g((k + i)ζ/2) − g(iζ/2))` with
+/// `g(y) = ln(sinh(y)/y) = Σ_{t≥1} (−1)^{t+1}·ζ_R(2t)/t·(y/π)^{2t}` (`ζ_R` is
+/// Riemann's zeta function). With `N = k + lo` that is a power series in
+/// `(Nζ/2π)²`, whose coefficients take one pass over the sizes, and a point of
+/// the circle costs O(1). Cost O(lo).
+fn series_tail(d: f64, sd: f64, lo: usize, k: usize) -> Option<f64> {
+    const TERMS: usize = 23;
+    let (fl, fk) = (lo as f64, k as f64);
+    let (big, s) = (fk + fl, radius(d, sd));
+    // `N|ζ|/2π` at the real point and at 8 standard deviations, where a point
+    // weighs about e^{−32}. The terms left out are below 1e-18 at the first, and
+    // with the weight of the point at the others. Past `near` = 0.3 the weights
+    // fall off more slowly than those of the normal limit, which the radius and
+    // the range of the sum rest on.
+    let near = big / TAU * s;
+    let far = big / TAU * math::sqrt(s * s + 64.0 / (sd * sd));
+    if near > 0.3 || far > 0.8 {
+        return None;
+    }
+    // At most TERMS, as the maximum is at most 0.4.
+    let terms = math::ceil(-21.0 / math::log(near.max(far / 2.0))) as usize;
+    let mut c = [0.0; TERMS];
+    for i in 1..=lo {
+        let (x, y) = ((fk + i as f64) / big, i as f64 / big);
+        let (x2, y2) = (x * x, y * y);
+        let (mut p, mut q) = (1.0, 1.0);
+        for c in &mut c[..terms] {
+            (p, q) = (p * x2, q * y2);
+            *c += p - q;
+        }
+    }
+    // ζ_R(2t) from (t + ½)·ζ_R(2t) = Σ_{j=1..t−1} ζ_R(2j)·ζ_R(2t − 2j).
+    let mut zeta = [PI * PI / 6.0; TERMS];
+    for t in 2..=terms {
+        let sum: f64 = (1..t).map(|j| zeta[j - 1] * zeta[t - j - 1]).sum();
+        zeta[t - 1] = sum / (t as f64 + 0.5);
+    }
+    let mut sign = 1.0;
+    for (t, (c, zeta)) in c.iter_mut().zip(zeta).enumerate() {
+        *c *= sign * zeta / (t + 1) as f64;
+        sign = -sign;
+    }
+    // The terms from t = 2 on, at ζ = s + iy.
+    let r2 = (big / TAU) * (big / TAU);
+    let rest = |y: f64| {
+        let (a, b) = (r2 * (s * s - y * y), r2 * 2.0 * s * y);
+        let times = |(re, im): (f64, f64)| (re * a - im * b, re * b + im * a);
+        let sum = c[1..terms].iter().rev().fold((0.0, 0.0), |sum, c| {
+            let (re, im) = times(sum);
+            (re + c, im)
+        });
+        times(times(sum))
+    };
+    // The term t = 1 is half·ζ² with half = sd²/2. It nearly cancels −ζ(d − ½),
+    // so at ζ = s the two are added in double-double. (The ½ comes from
+    // 1/(1 − e^{−ζ}) = e^{ζ/2}/(2·sinh(ζ/2)).)
+    let half = dd_div(two_prod(fl * fk, big + 1.0), (24.0, 0.0));
+    let slope = dd_add(dd_mul(half, (s, 0.0)), (0.5 - d, 0.0));
+    let rest_s = rest(0.0).0;
+    let top = dd_add(dd_mul(slope, (s, 0.0)), (rest_s, 0.0));
+    let slope = slope.0 + half.0 * s;
+    let n = math::ceil((40.0 - top.0 + math::log(3.0 * s * sd)) / s);
+    let (sh, ch) = (math::sinh(s / 2.0), math::cosh(s / 2.0));
+    let (mut sum, mut h) = (0.5 / sh, 1.0);
+    // Past 10 standard deviations the points weigh less than e^{−40}.
+    while h < (n / 2.0).min(10.0 * n / (TAU * sd)) {
+        let y = TAU * h / n;
+        let (re, im) = rest(y);
+        let w = math::exp(re - rest_s - half.0 * y * y);
+        let (sin, cos) = libm::sincos(im + y * slope);
+        let (b, a) = libm::sincos(y / 2.0);
+        let (a, b) = (sh * a, ch * b);
+        // Twice the real part, for the conjugate point.
+        sum += w * (cos * a + sin * b) / (a * a + b * b);
+        h += 1.0;
+    }
+    Some(exp_dd(top) * sum / n)
 }
 
 /// The number of samples with U ≤ `top`, for sizes `lo ≤ k`, in an integer
-/// type `T` that holds `C(lo + k, lo)`.
+/// type `T` that holds the result.
 ///
 /// The counts of each value of U are the coefficients of the Gaussian binomial
 /// `[lo + k choose lo]_q` (Harding 1984), built by multiplying `1 − q^{k+i}` and
 /// dividing by `1 − q^i` for `i = 1..=lo`. A coefficient depends on lower
-/// degrees only, so those above `top` are left out. Cost O(lo·top).
+/// degrees only, so those above `top` are left out. Cost O(min(lo, top)·top).
 fn count_up_to<T>(top: usize, lo: usize, k: usize) -> i128
 where
     T: Copy + From<i8> + Into<i128> + Add<Output = T> + Sub<Output = T>,
@@ -146,7 +419,8 @@ where
     let mut old = alloc::vec![T::from(0); top + 1];
     old[0] = T::from(1);
     let mut new = old.clone();
-    for i in 1..=lo {
+    // `1 − q^{k+i}` and `1 − q^i` do not touch the degrees below `i`.
+    for i in 1..=lo.min(top) {
         // `[k + i choose i]_q` has degree i·k.
         let len = top.min(i * k) + 1;
         let (c, d) = (&old[..len], &mut new[..len]);
@@ -163,44 +437,45 @@ where
     old.into_iter().map(T::into).sum()
 }
 
-/// p-value of the Mann–Whitney statistic `u` of A for `side`.
-///
-/// Exact (`wilcox_tail`) when nothing is tied and the sizes are within
-/// `EXACT_MAX_WORK`.
-/// Otherwise the normal approximation: `z = u − nA·nB/2`,
-/// `σ² = nA·nB/12·((N + 1) − tie_term/(N(N − 1)))`, a continuity correction of
-/// 0.5 (subtracted from z for `Greater`, added for `Less`, towards zero for
-/// `TwoSided`), and each tail from its own `erfc`. NaN when every value is tied
-/// (σ = 0) or `u` is NaN.
-pub(super) fn rank_sum_p(u: f64, na: usize, nb: usize, tie_term: f64, side: Sidedness) -> f64 {
-    if u.is_nan() || tie_term.is_nan() {
+/// p-value of the Mann–Whitney statistic `u` of A for `side`, with `sizes` the
+/// tie-group sizes of the pooled sample in ascending order of value; none means
+/// no ties. `tied_cdf` with ties, `wilcox_tail` without. NaN when every value is
+/// tied or `u` is NaN.
+pub(super) fn rank_sum_p(u: f64, na: usize, nb: usize, sizes: &[u32], side: Sidedness) -> f64 {
+    if u.is_nan() || sizes.len() == 1 {
         return f64::NAN;
     }
-    let (fa, fb) = (na as f64, nb as f64);
-    if tie_term == 0.0 && fa * fb * fa.min(fb) <= EXACT_MAX_WORK {
-        return match side {
-            Sidedness::Less => wilcox_tail(u, na, nb, false),
-            Sidedness::Greater => wilcox_tail(u, na, nb, true),
-            // The shorter tail is the smaller one.
-            Sidedness::TwoSided => (2.0 * wilcox_tail(u, na, nb, u > fa * fb / 2.0)).min(1.0),
-        };
-    }
-    let n = fa + fb;
-    // The same expression as the tie term of one group holding every value.
-    if tie_term >= n * n * n - n {
-        return f64::NAN;
-    }
-    let z = u - fa * fb / 2.0;
-    let sigma = math::sqrt(fa * fb / 12.0 * ((n + 1.0) - tie_term / (n * (n - 1.0))));
-    let c = match side {
-        Sidedness::TwoSided if z > 0.0 => 0.5,
-        Sidedness::TwoSided if z < 0.0 => -0.5,
-        Sidedness::TwoSided => 0.0,
-        Sidedness::Greater => 0.5,
-        Sidedness::Less => -0.5,
+    let mn = na as f64 * nb as f64;
+    let tied = sizes.iter().any(|&t| t > 1);
+    let less = || {
+        if tied {
+            tied_cdf(u, na, sizes)
+        } else {
+            wilcox_tail(u, na, nb, false)
+        }
     };
-    let zs = (z - c) / sigma;
-    normal_p(zs, side)
+    let greater = || {
+        if tied {
+            // P(U_A ≥ u) is P(U_B ≤ nA·nB − u).
+            tied_cdf(mn - u, nb, sizes)
+        } else {
+            wilcox_tail(u, na, nb, true)
+        }
+    };
+    match side {
+        Sidedness::Less => less(),
+        Sidedness::Greater => greater(),
+        Sidedness::TwoSided => {
+            let upper = u > mn / 2.0;
+            let p = if upper { greater() } else { less() };
+            // The two tails sum to at least 1, so one up to ½ is the smaller.
+            if p <= 0.5 {
+                2.0 * p
+            } else {
+                (2.0 * if upper { less() } else { greater() }).min(1.0)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,15 +486,15 @@ mod tests {
     // dividing the two counts as f64 gives 0.10391873060832772.
     #[test]
     fn rank_sum_exact_tail_rounded_once() {
-        let p = rank_sum_p(364.0, 30, 30, 0.0, Sidedness::Less);
+        let p = rank_sum_p(364.0, 30, 30, &[], Sidedness::Less);
         assert_eq!(p, 0.103_918_730_608_327_74);
     }
 
-    // Sizes at the edge of `EXACT_MAX_WORK`, (25, 200) with the largest counts
-    // (C(225, 25) ≈ 2^110), against the count ratio in Python integers. One step
-    // past the edge (50, 51) the p is the normal one, 0.6% above the exact.
+    // Counted cases, (25, 200) with the largest total (C(225, 25) ≈ 2^110),
+    // against the count ratio in Python integers, correctly rounded; up to 6
+    // values in a sample at any size.
     #[test]
-    fn rank_sum_exact_up_to_max_work() {
+    fn rank_sum_counts_rounded_once() {
         for (m, n, u, want) in [
             (100, 5, 17.0, 6.503684741297195e-06),
             (5, 5000, 1197.0, 6.754412855883734e-06),
@@ -228,13 +503,37 @@ mod tests {
             (30, 138, 1224.0, 0.0001834577184277724),
             (40, 78, 944.0, 0.0001923715443787457),
             (50, 50, 742.0, 0.00019188322643130977),
+            (5, 5100, 1197.0, 6.1180394388722845e-06),
+            (2, 100_000, 70_000.0, 0.24500664995150012),
+            (400_000, 3, 551_000.0, 0.4087391241270113),
+            (6, 100_000, 170_000.0, 0.03254954399259785),
+            // C(20070, 70) passes i128.
+            (20_000, 70, 900.0, 2.5880966382196685e-171),
         ] {
-            assert_eq!(rank_sum_p(u, m, n, 0.0, Sidedness::Less), want, "{m}x{n}");
+            assert_eq!(rank_sum_p(u, m, n, &[], Sidedness::Less), want, "{m}x{n}");
         }
-        let (u, side) = (985.0, Sidedness::TwoSided);
-        let exact = 2.0 * wilcox_tail(u, 50, 51, false);
-        let ratio = rank_sum_p(u, 50, 51, 0.0, side) / exact;
-        assert!((1.004..1.008).contains(&ratio), "{exact} {ratio}");
+    }
+
+    // The two contour sums against the count ratio in Python integers.
+    #[test]
+    fn rank_sum_contour_matches_counts() {
+        for (m, n, u, want) in [
+            (50, 51, 985.0, 0.02447743254345321),
+            (7, 20_000, 45_000.0, 0.05133934714500056),
+            (20, 400, 2400.0, 0.001070364496095055),
+            (100, 100, 3700.0, 0.0007050375272030148),
+            (200, 200, 11_000.0, 8.03559986938762e-16),
+            (300, 300, 41_000.0, 0.02977757963937919),
+            (1000, 60, 20_000.0, 5.34602050129432e-06),
+        ] {
+            let mn = (m * n) as f64;
+            let less = rank_sum_p(u, m, n, &[], Sidedness::Less);
+            assert!((less / want - 1.0).abs() < 1e-14, "{m}x{n} {less:e}");
+            let greater = rank_sum_p(mn - u, m, n, &[], Sidedness::Greater);
+            assert_eq!(greater, less, "{m}x{n}");
+            let above = rank_sum_p(u + 1.0, m, n, &[], Sidedness::Greater);
+            assert!((less + above - 1.0).abs() < 1e-15, "{m}x{n}");
+        }
     }
 
     // For every size up to 7, enumerate all placements of A among the pooled

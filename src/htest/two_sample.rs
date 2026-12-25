@@ -255,8 +255,8 @@ impl TwoSample {
         })
     }
 
-    /// Pooled midranks (a then b) and the tie term.
-    fn pooled_ranks(&self) -> (Vec<f64>, f64) {
+    /// Pooled midranks (a then b) and the tie-group sizes.
+    fn pooled_ranks(&self) -> (Vec<f64>, Vec<u32>) {
         pooled_ranks(&self.a, &self.b)
     }
 
@@ -277,28 +277,40 @@ impl TwoSample {
     ///
     /// `RankSum`: the Mann–Whitney statistic `U` of A = (rank sum of A in the
     /// pooled sample, midranks for ties) − nA(nA + 1)/2 (counts the pairs with
-    /// a > b, half a pair for each tie), `df` = `None`. The p-value is exact when
-    /// nothing is tied and `nA·nB·min(nA, nB) ≤ 125 000` (both samples up to
-    /// 50, or 10 against 1250, or 5 against 5000): the null counts are the
-    /// coefficients of the Gaussian binomial (Harding 1984), `Less` is
-    /// `P(U ≤ u)`, `Greater` `P(U ≥ u)` and `TwoSided` min(1, 2·min of the
-    /// two). Otherwise it is the normal approximation, the standard method for
-    /// large samples, with `z = U − nA·nB/2`,
-    /// variance `nA·nB/12·((N + 1) − Σ(t³ − t)/(N(N − 1)))` (the tie
-    /// correction), and a continuity correction of 0.5: subtracted from z for
-    /// `Greater`, added for `Less`, towards 0 for `TwoSided`. Each tail comes
-    /// from its own `erfc`,
-    /// never as `1 −` the other. Its two-sided p without ties, against the exact
-    /// one, is too large: with both samples at 50 or more by at most 1% at
-    /// p = 0.05, 5% at 0.01 and 15% at 0.001, and by a factor of about 2 at
-    /// 1e-6. The smaller sample sets that error: at p = 0.001 the factor is 1.6
-    /// for a sample of 10 and 2.8 for one of 5, however large the other is.
-    /// With every value tied, `U = nA·nB/2` and p is
-    /// NaN. A NaN in the data gives NaN. Cost O(N log N); the exact p adds
-    /// O(nA·nB·min(nA, nB)). Matches R `wilcox.test(a, b, alternative = …)`
-    /// with `exact` set to the same choice (R's default is exact only with both
-    /// samples below 50) and `scipy.stats.mannwhitneyu(a, b, use_continuity=True)`
-    /// (`tests/fixtures/htest_ranksum.json`).
+    /// a > b, half a pair for each tie), `df` = `None`. `Less` is `P(U ≤ u)`,
+    /// `Greater` `P(U ≥ u)`, each computed on its own, and `TwoSided`
+    /// min(1, 2·min of the two).
+    ///
+    /// Without ties the p-value is exact at every sample size. For small samples,
+    /// and for up to 6 values against almost any number, it is a ratio of integer
+    /// counts, the coefficients of the Gaussian binomial (Harding 1984), rounded
+    /// once. For others it is a contour integral of their generating function,
+    /// within 1e-14 relative of that ratio for p down to 1e-10. Cost O(N log N)
+    /// for the ranks, then O(min(nA, nB)): about 0.1 ms at 5000 against 5000 and
+    /// 6 ms at 1e6 against 1e6.
+    ///
+    /// With ties the p-value is conditional on the pooled values: every choice of
+    /// nA of them is equally likely. It is exact in two cases:
+    ///
+    /// - Counting is predicted to take about 50 ms and 32 MB at most, by the shift
+    ///   algorithm (Streitberg & Röhmel 1986) or by numerical inversion of the
+    ///   generating function. That holds for both samples up to 700 with nearly all
+    ///   values distinct, and up to 5000 with 3 to 20 distinct values. The relative
+    ///   error is up to 1e-13.
+    /// - At most 20 values of the smaller sample are expected outside the largest
+    ///   tie group, and a Fourier inversion is predicted to take less than 0.5 s.
+    ///   That holds for 10 against 50 000. The absolute error is below 1e-14, for p
+    ///   from 1e-10 up.
+    ///
+    /// Otherwise it is a double saddlepoint approximation (Robinson 1982). Its error
+    /// for p from 0.001 up is mostly below 0.01%; the largest found is 9%, for 100
+    /// against 15 000 with 90% of all values equal.
+    ///
+    /// With every value tied, `U = nA·nB/2` and p is NaN. A NaN in the data gives
+    /// NaN. Matches R `wilcox.test(a, b, alternative = …, exact = TRUE)` and,
+    /// without ties, `scipy.stats.mannwhitneyu(a, b, method = 'exact')`
+    /// (`tests/fixtures/htest_ranksum.json`). Their defaults for large samples are
+    /// the normal approximation, further from the exact p-value.
     ///
     /// `BrunnerMunzel` (Brunner & Munzel 2000): with `p̂ = P(A > B) + ½·P(A = B)`
     /// and the rank variances `S²_A`, `S²_B` of the placements (pooled midrank
@@ -414,7 +426,7 @@ impl TwoSample {
                 if a.iter().chain(b).any(|x| x.is_nan()) {
                     return self.nan_rank_result(None, side, method);
                 }
-                let (ranks, tie) = self.pooled_ranks();
+                let (ranks, sizes) = self.pooled_ranks();
                 let (ia, ib) = (self.a.len(), self.b.len());
                 let u = u_a(&ranks, ia);
                 match method {
@@ -422,7 +434,7 @@ impl TwoSample {
                         u,
                         None,
                         None,
-                        rank_sum_p(u, ia, ib, tie, side),
+                        rank_sum_p(u, ia, ib, &sizes, side),
                         side,
                     )),
                     Method::Permutation { n_perm, seed } => {
@@ -738,10 +750,10 @@ impl TwoSample {
                 (k == EffectKind::VarianceRatio).then_some(self.var_ratio)
             }),
             TwoSampleH::RankSum | TwoSampleH::BrunnerMunzel => {
-                let (ranks, tie) = self.pooled_ranks();
-                // The ranks of A can all be finite when the NaN is in B; the tie
-                // term is NaN for a NaN in either.
-                let u2 = if tie.is_nan() {
+                let (ranks, sizes) = self.pooled_ranks();
+                // The ranks of A can all be finite when the NaN is in B; there are
+                // no sizes for a NaN in either.
+                let u2 = if sizes.is_empty() {
                     f64::NAN
                 } else {
                     2.0 * u_a(&ranks, self.a.len())

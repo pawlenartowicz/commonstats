@@ -14,6 +14,11 @@
 //! two-sample Kolmogorov–Smirnov p-value with ties, and of its large-sample
 //! form, is in the docs of [`TwoSample::test`].
 //!
+//! Speed exception for the rank-sum p-value with ties, where it comes from a
+//! Fourier inversion (rule in the docs of [`TwoSample::test`]): the absolute error
+//! is below 1e-14, so the relative error is above 1e-12 for small p, up to 1e-5 at
+//! p = 1e-9.
+//!
 //! <!-- accuracy:begin -->
 //! ## Accuracy
 //!
@@ -45,6 +50,8 @@ mod padjust;
 mod perm;
 mod proportion;
 mod rank;
+mod rank_few;
+mod rank_ties;
 pub(crate) mod rankcor;
 mod result;
 mod scale;
@@ -73,15 +80,14 @@ pub mod null {
     use crate::Sidedness;
 
     /// `P(U ≤ k)` of the Mann–Whitney U of samples of sizes `m` and `n` with
-    /// no ties: the `Less` p-value of `TwoSampleH::RankSum` at `U = k`, exact
-    /// where `m·n·min(m, n) ≤ 125 000`, else the normal approximation.
+    /// no ties: the `Less` p-value of `TwoSampleH::RankSum` at `U = k`.
     pub fn mann_whitney_cdf(k: f64, m: usize, n: usize) -> f64 {
-        super::rank::rank_sum_p(k, m, n, 0.0, Sidedness::Less)
+        super::rank::rank_sum_p(k, m, n, &[], Sidedness::Less)
     }
 
     /// `P(U > k)`: the `Greater` p-value at `U = k + 1`.
     pub fn mann_whitney_sf(k: f64, m: usize, n: usize) -> f64 {
-        super::rank::rank_sum_p(k + 1.0, m, n, 0.0, Sidedness::Greater)
+        super::rank::rank_sum_p(k + 1.0, m, n, &[], Sidedness::Greater)
     }
 
     /// `P(D > k/lcm(m, n))` of the two-sided two-sample Smirnov D with no

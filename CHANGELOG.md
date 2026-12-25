@@ -24,7 +24,7 @@ releases (0.1.0–0.2.2) predate it.
 
 - One pattern for every test: fit the data once, then ask the fit for `test`, `ci` or `effect_size`. Tests are one- or two-sided where that makes sense, and most take their p-value from the reference distribution or from permutations.
 - One sample and pairs: the t-test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included.
-- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size.
+- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier.
 - Several groups: one-way ANOVA.
 - Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 14 pairs for Spearman and 100 pairs for Kendall.
 - Counts: χ² goodness of fit and independence, Fisher's exact test with the conditional odds ratio, and the exact binomial test.

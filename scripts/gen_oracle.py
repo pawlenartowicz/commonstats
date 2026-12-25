@@ -1814,29 +1814,49 @@ def _u_pairs(a, b):
     return sum(2 * (x > y) + (x == y) for x in a for y in b)
 
 
+def _tied_u_cdf(sizes, m, u2):
+    """P(2U <= u2) for A a random choice of m of the pooled values, whose tie
+    groups in ascending order have these sizes: walks up the groups, where taking
+    j of t values adds j*(2*(values of B below) + t - j) to 2U. Positive terms only,
+    in numpy's long double."""
+    n = sum(sizes) - m
+    rows, seen = {0: np.ones(1, np.longdouble)}, 0
+    for t in sizes:
+        new, left = {}, m + n - seen - t
+        for k, row in rows.items():
+            below = seen - k
+            for j in range(max(0, t - (n - below), m - k - left), min(t, m - k) + 1):
+                shift = j * (2 * below + t - j)
+                size = min(len(row) + shift, u2 + 1)
+                if size <= shift:
+                    continue
+                old = new.get(k + j, np.zeros(0, np.longdouble))
+                if len(old) < size:
+                    old = np.concatenate([old, np.zeros(size - len(old), np.longdouble)])
+                old[shift:size] += np.longdouble(math.comb(t, j)) * row[:size - shift]
+                new[k + j] = old
+        rows, seen = new, seen + t
+    return mp.mpf(np.format_float_scientific(rows[m].sum())) / math.comb(m + n, m)
+
+
 def _ranksum_truth(a, b, side):
+    """2U of A, U, whether a value is tied, and the exact p."""
     na, nb = len(a), len(b)
     u2 = _u_pairs(a, b)
-    u = mp.mpf(u2) / 2
     pooled = a + b
-    tie = sum(t ** 3 - t for t in (pooled.count(v) for v in set(pooled)))
-    exact = tie == 0 and na * nb * min(na, nb) <= 125_000   # EXACT_MAX_WORK of src/htest/rank.rs
-    if exact:
+    sizes = [pooled.count(v) for v in sorted(set(pooled))]
+    tied = max(sizes) > 1
+    if len(sizes) == 1:
+        return u2, u2 / 2, tied, mp.mpf("nan")
+    if tied:
+        lo = _tied_u_cdf(sizes, na, u2)
+        hi = _tied_u_cdf(sizes[::-1], na, 2 * na * nb - u2)
+    else:
         c = _qbinom_counts(na, nb)
         tot = sum(c)
         lo, hi = mp.mpf(sum(c[:u2 // 2 + 1])) / tot, mp.mpf(sum(c[u2 // 2:])) / tot
-        p = {"less": lo, "greater": hi, "two_sided": min(1, 2 * min(lo, hi))}[side]
-        return u2, float(u), exact, p
-    N = na + nb
-    if tie == N ** 3 - N:
-        return u2, float(u), exact, mp.mpf("nan")
-    z = u - mp.mpf(na * nb) / 2
-    var = mp.mpf(na * nb) / 12 * ((N + 1) - mp.mpf(tie) / (N * (N - 1)))
-    cc = {"two_sided": (z > 0) - (z < 0), "greater": 1, "less": -1}[side] * mp.mpf("0.5")
-    zs = (z - cc) / mp.sqrt(var)
-    hi, lo = mp.erfc(zs / mp.sqrt(2)) / 2, mp.erfc(-zs / mp.sqrt(2)) / 2
     p = {"less": lo, "greater": hi, "two_sided": min(1, 2 * min(lo, hi))}[side]
-    return u2, float(u), exact, p
+    return u2, u2 / 2, tied, p
 
 
 def gen_htest_rank():
@@ -1857,7 +1877,7 @@ def gen_htest_rank():
         ([1.0] * 8, [1.0] * 8),
         ([float(v) for v in range(100, 120)], [float(v) for v in range(20)]),
         ([float(v) for v in range(50, 99)], [float(v) for v in range(1, 50)]),
-        (ties(300, 40), [float(v) + 0.0 for v in rng.integers(2, 45, 400)]),
+        (ties(300, 40)[:60], [float(v) + 0.0 for v in rng.integers(2, 45, 400)][:80]),
         (normals(100), normals(5, 1.0)),
         (normals(60), normals(55, 0.5)),
     ]
@@ -1865,14 +1885,14 @@ def gen_htest_rank():
     jobs, rows = [], []
     for a, b in cases:
         for side in SIDES:
-            u2, u, exact, p = _ranksum_truth(a, b, side)
+            u2, u, tied, p = _ranksum_truth(a, b, side)
             alt = SIDES.index(side)
-            jobs.append({"func": "wilcox_alt", "args": [alt, int(exact), len(a)] + a + b})
-            sm = "exact" if exact else "asymptotic"
+            jobs.append({"func": "wilcox_alt", "args": [alt, int(not mp.isnan(p)), len(a)] + a + b})
             alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}[side]
-            sp = float(st.mannwhitneyu(a, b, alternative=alts, method=sm, use_continuity=True).pvalue)
-            rows.append({"a": a, "b": b, "side": side, "u": u, "exact": exact,
-                         "p": float(p), "scipy_p": None if math.isnan(sp) else sp, "_truth": p})
+            # SciPy's exact p ignores ties.
+            sp = None if tied else float(st.mannwhitneyu(a, b, alternative=alts, method="exact").pvalue)
+            rows.append({"a": a, "b": b, "side": side, "u": u, "tied": tied,
+                         "p": float(p), "scipy_p": sp, "_truth": p})
     # The R statistic is W = U of A.
     stat_jobs = [{"func": "wilcox_stat", "args": [len(a), *a, *b]} for a, b in cases]
     rv = _run_r(jobs + stat_jobs)
@@ -1903,6 +1923,8 @@ def gen_htest_rank():
                 if row["side"] == "two_sided" and v is not None:
                     failures.append((row["side"], src, v, "expected NaN"))
                 continue
+            if src == "scipy_p" and row["tied"]:
+                continue
             if v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t):
                 failures.append((len(row["a"]), len(row["b"]), row["side"], src, v, float(t)))
     for (a, b), r in zip(cases, stat_r):
@@ -1917,9 +1939,9 @@ def gen_htest_rank():
         for f_ in failures:
             print("  ", f_)
         sys.exit(1)
-    # The exact two-sided p is the exact null, checked in tests/accuracy.rs
+    # Without ties the two-sided p is the exact null, checked in tests/accuracy.rs
     # (mannwhitney.sf); the one-sided rows stay, for the side mapping.
-    rows = [row for row in rows if not (row["exact"] and row["side"] == "two_sided")]
+    rows = [row for row in rows if row["tied"] or row["side"] != "two_sided"]
     for row in rows:
         row.pop("_truth")
         if math.isnan(row["p"]):

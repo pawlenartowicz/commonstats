@@ -1,6 +1,6 @@
 //! Rank tests against exact counts and mpmath truth, cross-checked with R and
 //! scipy at generation (`scripts/gen_oracle.py htest_rank`): the Mann–Whitney
-//! U, its exact and normal p-values, the rank effect sizes, D'Agostino's
+//! U, its exact p-values with and without ties, the rank effect sizes, D'Agostino's
 //! skewness test, Fisher's exact test and its odds ratio, and the error
 //! contract.
 use commonstats::error::StatError;
@@ -1119,8 +1119,8 @@ fn fisher_far_from_null_huge() {
 
 /// 70,000 values in each sample: nA(nA + 1) and nA·nB pass 2³², the range of
 /// `usize` on wasm32. A holds the even and B the odd numbers below 140,000, so
-/// U = n(n − 1)/2. The p is the normal approximation in SciPy:
-/// `mannwhitneyu(a, b, method='asymptotic')`.
+/// U = n(n − 1)/2. The p is the contour integral of the generating function in
+/// mpmath at 45 digits.
 #[test]
 fn rank_tests_above_2_pow_32_pairs() {
     let n = 70_000u32;
@@ -1133,7 +1133,7 @@ fn rank_tests_above_2_pow_32_pairs() {
         .unwrap();
     assert_eq!(r.statistic, u);
     assert!(
-        (r.p_value - 0.996_306_591_326_712).abs() < 1e-12,
+        (r.p_value - 0.996_306_603_198_261).abs() < 1e-12,
         "{}",
         r.p_value
     );
