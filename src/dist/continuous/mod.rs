@@ -1,4 +1,4 @@
-//! The 13 continuous distributions of the `dist` suite.
+//! The 13 continuous distributions of the `dist` suite, and [`LocScale`], any of them moved and scaled.
 //!
 //! Quantile strategy for χ², F, Gamma, Beta, t, the inverse Gaussian and the
 //! studentized range: one shared bracketed Newton solver, `bracketed_newton`,
@@ -76,6 +76,7 @@ mod fisher_f;
 mod gamma;
 mod inverse_gaussian;
 mod ln_quad;
+mod loc_scale;
 mod log_normal;
 mod normal;
 mod srange_fit;
@@ -92,6 +93,7 @@ pub use exponential::Exponential;
 pub use fisher_f::FisherF;
 pub use gamma::Gamma;
 pub use inverse_gaussian::InverseGaussian;
+pub use loc_scale::LocScale;
 pub use log_normal::LogNormal;
 pub use normal::Normal;
 pub use student_t::StudentT;

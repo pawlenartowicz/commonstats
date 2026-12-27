@@ -2,13 +2,17 @@
 //! variance-ratio test. Group stats from Variance; p via beta_reg.
 use crate::Sidedness;
 use crate::accum::moments::Variance;
+use crate::dd::{dd_add, dd_div, dd_i128, dd_mul};
 use crate::descriptive::{Ddof, need_two};
 use crate::error::StatError;
+use crate::htest::perm::{Exact, Null};
 use crate::htest::result::{
     EffectKind, EffectSize, Method, TestResult, analytic, effect, upper_only,
 };
 use crate::htest::scale::{in_range, scale_down, scale_exp};
+use crate::htest::steps::{exact_sum, from_first, max_abs, sums_fit, whole_steps};
 use crate::htest::tails::f_sf;
+use crate::math;
 use crate::{htest::perm, resample::draw_permutation};
 use alloc::vec::Vec;
 
@@ -38,6 +42,7 @@ fn sums_of_squares(vars: &[Variance]) -> (f64, f64) {
 #[non_exhaustive]
 pub enum GroupsH {
     /// All group means are equal (one-way ANOVA F).
+    #[doc(alias("aov", "oneway.test", "f_oneway"))]
     Omnibus,
 }
 
@@ -55,9 +60,10 @@ pub enum GroupsH {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Groups {
-    // The values of every group in argument order, and the group
-    // sizes; kept for the label-shuffle permutation null.
+    // The values of every group in argument order, scaled by 2^-scale_exp, and
+    // the group sizes; kept for the label-shuffle permutation null.
     values: Vec<f64>,
+    scale_exp: i32,
     sizes: Vec<usize>,
     ssb: f64,
     ssw: f64,
@@ -96,9 +102,10 @@ impl Groups {
         let ok = vars.iter().all(|v| in_range(v.var(Ddof::Sample)))
             && in_range(ssw)
             && (ssb == 0.0 || in_range(ssb));
+        let mut k = 0;
         if !ok {
             // One power of two for all groups; F and the effect sizes don't depend on it.
-            let k = scale_exp(&[&values]);
+            k = scale_exp(&[&values]);
             scale_down(&mut values, k);
             let mut rest = &values[..];
             for v in &mut vars {
@@ -110,6 +117,7 @@ impl Groups {
         }
         Ok(Groups {
             values,
+            scale_exp: k,
             sizes,
             ssb,
             ssw,
@@ -157,13 +165,18 @@ impl Groups {
     }
 
     /// The F of label-shuffle draw `d`: group `g` is the values at its slots
-    /// of the shuffled pool. Each group is summed in pooled order, and the
-    /// groups enter SSB and SSW in the order of their first value in the
-    /// pool, not by label, so a draw that reproduces the observed partition,
-    /// relabelled or not, gives the observed F bit for bit and the `≥` count
-    /// includes it. That order is the argument order for draw 0, which gives
-    /// the analytic F bit for bit.
-    pub(super) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64) -> f64 + '_ {
+    /// of the shuffled pool, in whole numbers of their step where they have one
+    /// ([`whole_steps`]). Each group is summed in pooled order, and the groups
+    /// enter SSB and SSW in the order of their first value in the pool, not by
+    /// label. That is the argument order for draw 0, which gives the analytic F,
+    /// bit for bit where the values have no step.
+    ///
+    /// Bound on the rounding:
+    /// `4ε·(M/s·(2√(F·N/d1) + 2F) + N/d1·ε·(M/s)² + k·F)`, `M` the largest value
+    /// and `s² = SSW/d2`: each mean is off by about ε·M, and s by as much; the k
+    /// groups are summed one by one. No shuffle changes SSB + SSW, so F is an increasing
+    /// function of `Σ (N·S_g − n_g·S)²/n_g`, `S` the sums.
+    pub(super) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
         let n = self.values.len();
         let k = self.sizes.len();
         let (d1, d2) = self.dfs();
@@ -177,7 +190,20 @@ impl Groups {
         let mut end = alloc::vec![0usize; k];
         let mut buf = alloc::vec![0.0; n];
         let mut vars = alloc::vec![Variance::default(); k];
-        move |d| {
+        let given: Vec<f64> = (self.values.iter())
+            .map(|&x| libm::scalbn(x, self.scale_exp))
+            .collect();
+        let steps = whole_steps(&given).map(|mut k| {
+            from_first(&mut k);
+            k
+        });
+        let whole = steps.is_some();
+        let values = steps.unwrap_or_else(|| self.values.clone());
+        let max = max_abs(&values);
+        let whole = whole && sums_fit(n, max);
+        let total = if whole { exact_sum(&values) } else { 0 };
+        let share = n as f64 / d1;
+        move |d, null| {
             draw_permutation(n, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
             for (&i, &g) in idx.iter().zip(&slot) {
                 label[i as usize] = g;
@@ -193,7 +219,7 @@ impl Groups {
                     next += 1;
                 }
             }
-            for (&g, &x) in label.iter().zip(&self.values) {
+            for (&g, &x) in label.iter().zip(&values) {
                 let r = rank[g];
                 buf[end[r]] = x;
                 end[r] += 1;
@@ -202,7 +228,25 @@ impl Groups {
                 *v = Variance::two_pass(&buf[s..e]);
             }
             let (ssb, ssw) = sums_of_squares(&vars);
-            (ssb / d1) / (ssw / d2)
+            let f = (ssb / d1) / (ssw / d2);
+            let m = max / math::sqrt(ssw / d2);
+            let part = 2.0 * m * math::sqrt(f * share) + share * f64::EPSILON * m * m;
+            let abs = 4.0 * f64::EPSILON * part;
+            let rel = 4.0 * f64::EPSILON * (2.0 * m + k as f64);
+            null.push_ratio(f, (abs, rel), || {
+                whole.then(|| {
+                    let mut num = (0.0, 0.0);
+                    for (&s, &e) in start.iter().zip(&end) {
+                        let size = (e - s) as i128;
+                        let dev = dd_i128(n as i128 * exact_sum(&buf[s..e]) - size * total);
+                        num = dd_add(num, dd_div(dd_mul(dev, dev), dd_i128(size)));
+                    }
+                    Exact {
+                        num,
+                        den: (1.0, 0.0),
+                    }
+                })
+            });
         }
     }
 

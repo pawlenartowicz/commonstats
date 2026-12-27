@@ -1099,7 +1099,7 @@
 "seed": 9,
 "n_draws": 2000,
 "exact": false,
-"expected": 0.219,
+"expected": 0.232,
 "null_max": 12.0,
 "failed": 0,
 "scipy": null
@@ -1121,8 +1121,59 @@
 "seed": 10,
 "n_draws": 2000,
 "exact": false,
-"expected": 0.099,
+"expected": 0.1045,
 "null_max": 10.5,
+"failed": 0,
+"scipy": null
+},
+{
+"test": "table",
+"table": [
+[
+5100,
+4900
+],
+[
+4950,
+5150
+]
+],
+"side": "greater",
+"n_perm": 2000,
+"seed": 12,
+"n_draws": 2000,
+"exact": false,
+"expected": 0.0035,
+"null_max": 13.870194059405941,
+"failed": 0,
+"scipy": null
+},
+{
+"test": "table",
+"table": [
+[
+2000,
+1500,
+30
+],
+[
+1900,
+1650,
+25
+],
+[
+40,
+35,
+2
+]
+],
+"side": "greater",
+"n_perm": 2000,
+"seed": 13,
+"n_draws": 2000,
+"exact": false,
+"expected": 0.013,
+"null_max": 26.75900473008396,
 "failed": 0,
 "scipy": null
 },
@@ -3476,7 +3527,7 @@
 "exact": false,
 "expected": 0.5,
 "null_max": null,
-"failed": 3,
+"failed": 0,
 "scipy": null
 },
 {
@@ -3496,9 +3547,9 @@
 "seed": 3,
 "n_draws": 20,
 "exact": false,
-"expected": 1.0,
-"null_max": null,
-"failed": 3,
+"expected": 0.85,
+"null_max": 0.7071067811865476,
+"failed": 0,
 "scipy": null
 },
 {
@@ -3520,7 +3571,7 @@
 "exact": false,
 "expected": 1.0,
 "null_max": null,
-"failed": 3,
+"failed": 0,
 "scipy": null
 },
 {

@@ -6,6 +6,7 @@
 mod common;
 mod continuous;
 mod discrete;
+mod loc_scale;
 mod samplers;
 mod studentized_range;
 

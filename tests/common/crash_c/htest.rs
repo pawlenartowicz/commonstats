@@ -11,9 +11,51 @@ fn fit_err_ok(x: &[f64], e: &StatError) -> Option<String> {
     (!ok).then(|| format!("unexpected fit error {e:?}"))
 }
 
+/// `d`: the differences from 0, up to a common factor.
+fn signed_rank_checks(c: &mut Ctx, lab: &str, f: &OneSample, d: &[f64]) {
+    let h = OneSampleH::SignedRank { mu0: 0.0 };
+    let hl = "OneSampleH::SignedRank { mu0: 0.0 }";
+    let nan = d.iter().any(|v| v.is_nan());
+    let zero = d.iter().all(|&v| v == 0.0);
+    for s in SIDES {
+        for m in [Method::Analytic, PERM20] {
+            cl(
+                c,
+                format!("{lab}.test({hl}, {}, {})", side_lit(s), meth_lit(m)),
+                || twice(|| f.test(h, s, m)),
+                move |r| match r {
+                    // No difference to rank: W⁺ is 0 and p is 0/0.
+                    (Ok(t), Ok(_)) if zero => (t.statistic != 0.0 || !t.p_value.is_nan())
+                        .then(|| format!("{t:?}, documented W⁺ = 0 and p NaN")),
+                    _ if nan => tr_chk(r, Exp::OkNan { df: false }),
+                    _ => tr_chk(r, Exp::Ok),
+                },
+            );
+        }
+    }
+    cl(
+        c,
+        format!("{lab}.ci({hl}, 0.95)"),
+        || f.ci(h, 0.95),
+        |r| {
+            (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}, documented DomainError"))
+        },
+    );
+    for k in KINDS.into_iter().chain([EffectKind::RankBiserial]) {
+        let allowed = matches!(k, EffectKind::Default | EffectKind::RankBiserial);
+        cl(
+            c,
+            format!("{lab}.effect_size({hl}, {k:?})"),
+            || f.effect_size(h, k),
+            move |r| es_chk_nan(nan || zero, allowed, r),
+        );
+    }
+}
+
 /// `x`: the fitted values. NaN is accepted where `x` has NaN or ±inf, or is
 /// constant at `mu0` (0/0); a NaN `mu0` must be `DomainError`.
 fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
+    signed_rank_checks(c, lab, f, x);
     for mu0 in [0.0, 1e308, NAN] {
         let h = OneSampleH::Mean { mu0 };
         let hl = format!("OneSampleH::Mean {{ mu0: {} }}", lit(mu0));
@@ -161,6 +203,7 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
                 // Halved, so a difference past f64::MAX of finite values stays finite.
                 let half: Vec<f64> = a.iter().zip(b).map(|(x, y)| x * 0.5 - y * 0.5).collect();
                 let nf = nonfinite(&half);
+                signed_rank_checks(c, &l, &f, &half);
                 // 0/0: every difference exactly 0 (halving could merge subnormal ones).
                 let zero = a.iter().zip(b).all(|(x, y)| x - y == 0.0);
                 let exp = if nf || zero {
@@ -230,24 +273,24 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
             let same_mean = both_const && a[0] == b[0];
             for (h, hl) in [
                 (
-                    TwoSampleH::MeanDiff {
+                    TwoSampleH::Mean {
                         var: VarAssumption::Equal,
                     },
-                    "TwoSampleH::MeanDiff { var: VarAssumption::Equal }",
+                    "TwoSampleH::Mean { var: VarAssumption::Equal }",
                 ),
                 (
-                    TwoSampleH::MeanDiff {
+                    TwoSampleH::Mean {
                         var: VarAssumption::Welch,
                     },
-                    "TwoSampleH::MeanDiff { var: VarAssumption::Welch }",
+                    "TwoSampleH::Mean { var: VarAssumption::Welch }",
                 ),
-                (TwoSampleH::VarRatio, "TwoSampleH::VarRatio"),
+                (TwoSampleH::Var, "TwoSampleH::Var"),
             ] {
-                let vr = h == TwoSampleH::VarRatio;
+                let vr = h == TwoSampleH::Var;
                 let zero_zero = both_const && (vr || same_mean);
                 let nan_in = a.iter().chain(b).any(|v| v.is_nan());
                 let welch = h
-                    == TwoSampleH::MeanDiff {
+                    == TwoSampleH::Mean {
                         var: VarAssumption::Welch,
                     };
                 let exp = if nf || zero_zero {
@@ -343,6 +386,100 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                     );
                 }
             }
+        }
+    }
+}
+
+/// [`TwoSampleH::Rank`] under its three methods.
+pub(super) fn htest_rank(c: &mut Ctx) {
+    let mut ss = slices();
+    // The sample of 100,000 takes 25 s here; two of 12 reach the same branches.
+    ss.pop();
+    ss.push(data(12, 2));
+    ss.push(data(12, 3).iter().map(|v| v + 1e3).collect());
+    for a in &ss {
+        for b in &ss {
+            if let Ok(f) = TwoSample::fit(a, b) {
+                let lab = format!("TwoSample::fit(&{}, &{}).unwrap()", lits(a), lits(b));
+                rank_checks(c, &lab, &f, a, b);
+            }
+        }
+    }
+}
+
+fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
+    let nan = a.iter().chain(b).any(|v| v.is_nan());
+    let above = |x: &[f64], y: &[f64]| x.iter().all(|&u| y.iter().all(|&v| u > v));
+    let apart = above(a, b) || above(b, a);
+    let tied = constant(a) && constant(b) && a[0] == b[0];
+    for method in [
+        RankMethod::Auto,
+        RankMethod::MannWhitney,
+        RankMethod::BrunnerMunzel,
+    ] {
+        let h = TwoSampleH::Rank { method };
+        let hl = format!("TwoSampleH::Rank {{ method: RankMethod::{method:?} }}");
+        let small = a.len().min(b.len()) < 10;
+        let auto = method == RankMethod::Auto;
+        for m in [Method::Analytic, PERM20] {
+            let analytic = m == Method::Analytic;
+            let mw = method == RankMethod::MannWhitney || auto && analytic && (small || apart);
+            let ran = if mw {
+                RankMethod::MannWhitney
+            } else {
+                RankMethod::BrunnerMunzel
+            };
+            // Mann–Whitney has a statistic and no p for tied data; Brunner–Munzel is ±∞
+            // without df for separated data, and then without an analytic p.
+            let exp = match (nan, mw) {
+                (true, _) => Exp::OkNan { df: !mw },
+                (_, true) => Exp::Ok,
+                _ if tied => Exp::OkNan { df: true },
+                _ if apart => Exp::OkDfNan,
+                _ => Exp::Ok,
+            };
+            let no_p = analytic && !nan && if mw { tied } else { apart };
+            for s in SIDES {
+                cl(
+                    c,
+                    format!("{lab}.test({hl}, {}, {})", side_lit(s), meth_lit(m)),
+                    || twice(|| f.test(h, s, m)),
+                    move |r| match &r.0 {
+                        Ok(t) if t.rank_method != Some(ran) => {
+                            Some(format!("ran {:?}, documented {ran:?}", t.rank_method))
+                        }
+                        Ok(t) if no_p => (t.statistic.is_infinite() == mw || !t.p_value.is_nan())
+                            .then(|| format!("{t:?}, documented without a p")),
+                        _ => tr_chk(r, exp),
+                    },
+                );
+            }
+        }
+        let no_ci = method == RankMethod::MannWhitney || auto && (small || apart);
+        for l in LEVELS {
+            cl(
+                c,
+                format!("{lab}.ci({hl}, {})", lit(l)),
+                || f.ci(h, l),
+                move |r| match r {
+                    r if !no_ci => ci_chk_nan(nan || tied || apart, l, r, None),
+                    Err(e) if is_domain(e) => None,
+                    r => Some(format!("{r:?}, documented DomainError")),
+                },
+            );
+        }
+        for k in [
+            EffectKind::Default,
+            EffectKind::ProbSuperiority,
+            EffectKind::RankBiserial,
+            EffectKind::CohenD,
+        ] {
+            cl(
+                c,
+                format!("{lab}.effect_size({hl}, {})", kind_lit(k)),
+                || f.effect_size(h, k),
+                move |r| es_chk_nan(nan, k != EffectKind::CohenD, r),
+            );
         }
     }
 }

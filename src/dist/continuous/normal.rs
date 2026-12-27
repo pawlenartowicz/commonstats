@@ -1,7 +1,7 @@
 use crate::dist::draws::std_normal_draw;
 use crate::dist::{Bound, ContinuousCdf, ContinuousDensity, Distribution, Sampler};
 use crate::error::{StatError, check_prob};
-use crate::math::{self, loc_scale, positive_normal};
+use crate::math::{self, loc_scale, positive_normal, standardize};
 use crate::rng::RandomSource;
 use crate::special::elementary::erfcx;
 use crate::special::inverse::norm_quantile;
@@ -43,25 +43,14 @@ impl Normal {
         Ok(Normal { mean, sd })
     }
     /// `(x − μ)/(σ√2)`, the erfc argument. Fast path as is; where `x − μ` or
-    /// `σ√2` overflows, `z/√2` with `z` from [`Normal::z`].
+    /// `σ√2` overflows, `z/√2` with `z` from `math::standardize`.
     fn erfc_arg(&self, x: f64) -> f64 {
         let d = x - self.mean;
         let s = self.sd * core::f64::consts::SQRT_2;
         if (d.is_finite() || !x.is_finite()) && s.is_finite() {
             d / s
         } else {
-            self.z(x) / core::f64::consts::SQRT_2
-        }
-    }
-    /// `z = (x − μ)/σ`; where `x − μ` overflows, `2·((x/2 − μ/2)/σ)`, which
-    /// is exact up to the same rounding. `σ·√2` is never formed, so no
-    /// intermediate overflows for any finite `σ`.
-    fn z(&self, x: f64) -> f64 {
-        let d = x - self.mean;
-        if d.is_finite() || !x.is_finite() {
-            d / self.sd
-        } else {
-            2.0 * ((0.5 * x - 0.5 * self.mean) / self.sd)
+            standardize(self.mean, self.sd, x) / core::f64::consts::SQRT_2
         }
     }
     /// `μ + σ·z`; where that is infinite, `2·(μ/2 + (σ/2)·z)`, as `σ·z` alone can overflow while
@@ -122,7 +111,7 @@ impl Distribution for Normal {
 
 impl ContinuousDensity for Normal {
     fn density(&self, x: f64) -> f64 {
-        let z = self.z(x);
+        let z = standardize(self.mean, self.sd, x);
         let e = math::exp(-0.5 * z * z);
         let d = e / (self.sd * math::sqrt(2.0 * core::f64::consts::PI));
         // Past |z| ≈ 37.6 `e` is subnormal or the quotient leaves the normal
@@ -134,7 +123,7 @@ impl ContinuousDensity for Normal {
         }
     }
     fn log_density(&self, x: f64) -> f64 {
-        let z = self.z(x);
+        let z = standardize(self.mean, self.sd, x);
         -0.5 * z * z - math::log(self.sd) - 0.5 * math::log(2.0 * core::f64::consts::PI)
     }
 }
@@ -151,13 +140,13 @@ impl ContinuousCdf for Normal {
     /// kernel as `ln_sf`, on `(μ − x)/σ`. `−∞` at `x = −∞`, `0` at `+∞`, NaN
     /// for a NaN `x`. Matches `scipy.stats.norm(μ, σ).logcdf`.
     fn ln_cdf(&self, x: f64) -> f64 {
-        ln_norm_upper(-self.z(x))
+        ln_norm_upper(-standardize(self.mean, self.sd, x))
     }
     /// `ln sf(x) = ln Φ(−(x − μ)/σ)`, also where the sf underflows; see
     /// `ln_norm_upper`. `0` at `x = −∞`, `−∞` at `+∞`, NaN for a NaN `x`.
     /// Matches `scipy.stats.norm(μ, σ).logsf`.
     fn ln_sf(&self, x: f64) -> f64 {
-        ln_norm_upper(self.z(x))
+        ln_norm_upper(standardize(self.mean, self.sd, x))
     }
     fn quantile(&self, p: f64) -> Result<f64, StatError> {
         check_prob(p)?;

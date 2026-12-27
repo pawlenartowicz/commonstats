@@ -122,7 +122,7 @@ pub fn assert_perm_null(r: &commonstats::TestResult, label: &str) {
         abs: 0.0,
     };
     assert_close(&format!("{label}: null[0]"), null[0], t0, tol);
-    let p = commonstats::resample::min_p_value(&[null]).unwrap();
+    let p = commonstats::resample::min_p_value(&[null], Some(&[&info.null_err])).unwrap();
     assert_eq!(p, r.p_value, "{label}: min_p_value of the null");
     let failed = null[1..].iter().filter(|x| x.is_nan()).count() as u64;
     assert_eq!(failed, info.failed, "{label}: failed");

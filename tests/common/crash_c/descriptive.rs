@@ -169,6 +169,25 @@ pub(super) fn descriptive_fam(c: &mut Ctx) {
             || cov(x, &[1.0], Ddof::Sample),
             |r| (x.len() != 1 && !matches!(r, Err(e) if is_mismatch(e))).then(|| format!("{r:?}")),
         );
+        const QS: [f64; 7] = [0.0, 5e-324, 0.1, 0.5, 0.975, 1.0 - EPS / 2.0, 1.0];
+        cl(
+            c,
+            format!("quantile(&{l}, q) for q in {QS:?}"),
+            || QS.map(|q| quantile(x, q)),
+            |rs| {
+                if let Some(e) = rs.iter().find_map(empty_chk) {
+                    return Some(e);
+                }
+                if x.is_empty() || has_nan {
+                    return None;
+                }
+                let v: Vec<f64> = rs.iter().map(|r| *r.as_ref().unwrap()).collect();
+                nondecr(&v).or_else(|| {
+                    (v[0] != min(x).unwrap() || v[6] != max(x).unwrap())
+                        .then(|| format!("ends {} and {}", lit(v[0]), lit(v[6])))
+                })
+            },
+        );
         cl(
             c,
             format!("describe(&{l})"),

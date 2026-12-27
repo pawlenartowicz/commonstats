@@ -40,6 +40,12 @@ pub(crate) fn dd_int(k: i64) -> Dd {
     (hi, (k as i128 - hi as i128) as f64)
 }
 
+/// `k` as a double-double, exact up to 2¹⁰⁶ and to 2⁻¹⁰⁶ relative above.
+pub(crate) fn dd_i128(k: i128) -> Dd {
+    let hi = k as f64;
+    (hi, (k - hi as i128) as f64)
+}
+
 /// `x + y` as a double-double for `|x| ≥ |y|` (Dekker's Fast2Sum).
 pub(crate) fn quick_two_sum(x: f64, y: f64) -> Dd {
     let s = x + y;

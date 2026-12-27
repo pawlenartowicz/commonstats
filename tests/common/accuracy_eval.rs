@@ -103,6 +103,8 @@ pub fn eval(name: &str, params: &[Arg], x: Arg) -> Result<Val, String> {
         "digamma" => special::digamma(x.f()),
         "erf_inv" => special::erf_inv(x.f()),
         "erfc_inv" => special::erfc_inv(x.f()),
+        "logit" => special::logit(x.f()),
+        "logistic" => special::logistic(x.f()),
         _ => return eval_dist(name, params, x),
     };
     Ok(Val::F(v))
@@ -145,6 +147,38 @@ fn eval_dist(name: &str, params: &[Arg], x: Arg) -> Result<Val, String> {
         "beta" => cont(Beta::new(p(0)?, p(1)?).map_err(e)?, method, x),
         "inversegaussian" => cont(InverseGaussian::new(p(0)?, p(1)?).map_err(e)?, method, x),
         "studentizedrange" => cont(StudentizedRange::new(p(0)?, p(1)?).map_err(e)?, method, x),
+        "studentt_ls" => cont(
+            StudentT::new(p(0)?)
+                .map_err(e)?
+                .loc_scale(p(1)?, p(2)?)
+                .map_err(e)?,
+            method,
+            x,
+        ),
+        "weibull_ls" => cont(
+            Weibull::new(p(0)?, p(1)?)
+                .map_err(e)?
+                .loc_scale(p(2)?, p(3)?)
+                .map_err(e)?,
+            method,
+            x,
+        ),
+        "gamma_ls" => cont(
+            Gamma::new(p(0)?, p(1)?)
+                .map_err(e)?
+                .loc_scale(p(2)?, p(3)?)
+                .map_err(e)?,
+            method,
+            x,
+        ),
+        "beta_ls" => cont(
+            Beta::new(p(0)?, p(1)?)
+                .map_err(e)?
+                .loc_scale(p(2)?, p(3)?)
+                .map_err(e)?,
+            method,
+            x,
+        ),
         "bernoulli" => disc(Bernoulli::new(p(0)?).map_err(e)?, method, x),
         "binomial" => disc(
             Binomial::new(param(params, 0)?.i()?, p(1)?).map_err(e)?,

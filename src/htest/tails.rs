@@ -82,6 +82,31 @@ pub(crate) fn normal_p(z: f64, side: Sidedness) -> f64 {
     }
 }
 
+/// p-value for `side` from the two tails of a discrete statistic, each with
+/// its observed value, `upper` when that value lies above the centre of the
+/// null. Two-sided it is twice the smaller tail, at most 1, and takes the
+/// second tail only where the first is above ½.
+pub(super) fn side_p(
+    side: Sidedness,
+    upper: bool,
+    less: impl Fn() -> f64,
+    greater: impl Fn() -> f64,
+) -> f64 {
+    match side {
+        Sidedness::Less => less(),
+        Sidedness::Greater => greater(),
+        Sidedness::TwoSided => {
+            let p = if upper { greater() } else { less() };
+            // The two tails sum to at least 1, so one up to ½ is the smaller.
+            if p <= 0.5 {
+                2.0 * p
+            } else {
+                (2.0 * if upper { less() } else { greater() }).min(1.0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{f_cdf, f_sf, t_p};

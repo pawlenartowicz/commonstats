@@ -63,6 +63,7 @@ fn gof_ext(observed: &[f64], expected: &[f64]) -> (Ext, Ext) {
 #[non_exhaustive]
 pub enum CountsH<'a> {
     /// The observed counts follow `expected` (Pearson χ² goodness of fit).
+    #[doc(alias("chisq.test", "chisquare"))]
     Gof {
         /// Expected count or proportion of each category, the same length as
         /// the observed counts, rescaled to the observed total (as R's

@@ -19,13 +19,13 @@ use alloc::vec::Vec;
 
 /// Largest work of the exact p-value, by `Halves::cdf` or `inverted_cdf`, in units
 /// of one addition of a row: 0.2 to 0.9 ns each, so about 50 ms.
-const EXACT_MAX_WORK: f64 = 1e8;
+pub(super) const EXACT_MAX_WORK: f64 = 1e8;
 
 /// Largest work of `Halves::cdf` at which `inverted_cdf` is not tried first, 5 ms.
 const QUICK_WORK: f64 = 1e7;
 
 /// Largest number of f64 the exact p-value stores, 32 MB.
-const EXACT_MAX_CELLS: f64 = 4e6;
+pub(super) const EXACT_MAX_CELLS: f64 = 4e6;
 
 /// What one pass over a row costs beside its additions, in additions.
 const PASS_WORK: f64 = 16.0;
@@ -64,16 +64,10 @@ pub(super) fn tied_cdf(u: f64, m: usize, sizes: &[u32]) -> f64 {
     // The U of the smaller sample; the larger one's is the same with the order reversed.
     let flip = m > n - m;
     let m = m.min(n - m);
-    let mut below = 0;
-    let mut group = |&t: &u32| {
-        let twice_rank = 2 * below + u64::from(t) + 1;
-        below += u64::from(t);
-        (twice_rank, t as usize)
-    };
-    let groups: Vec<Group> = if flip {
-        sizes.iter().rev().map(&mut group).collect()
+    let groups = if flip {
+        tie_groups(sizes.iter().rev())
     } else {
-        sizes.iter().map(&mut group).collect()
+        tie_groups(sizes.iter())
     };
     let mut sums = Vec::with_capacity(n + 1);
     sums.push(0);
@@ -107,20 +101,34 @@ pub(super) fn tied_cdf(u: f64, m: usize, sizes: &[u32]) -> f64 {
     halves.cdf()
 }
 
+/// The tie groups of a sample from their sizes in ascending order of value; in
+/// descending order those of the negated sample.
+pub(super) fn tie_groups<'a>(sizes: impl Iterator<Item = &'a u32>) -> Vec<Group> {
+    let mut below = 0;
+    sizes
+        .map(|&t| {
+            let twice_rank = 2 * below + u64::from(t) + 1;
+            below += u64::from(t);
+            (twice_rank, t as usize)
+        })
+        .collect()
+}
+
+pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// The common step of the doubled midranks of `groups`.
 pub(super) fn step(groups: &[Group]) -> u64 {
-    let gcd = |mut a: u64, mut b: u64| {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
     let steps = groups.iter().map(|g| g.0 - groups[0].0);
     steps.fold(0, gcd).max(1)
 }
 
 /// `C(t, 1), …, C(t, most)`, each from the one before.
-fn binomials(t: usize, most: usize) -> impl Iterator<Item = f64> {
+pub(super) fn binomials(t: usize, most: usize) -> impl Iterator<Item = f64> {
     let mut ways = 1.0;
     (1..=most).map(move |j| {
         ways = ways * (t + 1 - j) as f64 / j as f64;
@@ -602,7 +610,7 @@ pub(super) fn mul(a: Complex, b: Complex) -> Complex {
 }
 
 /// `1 − e^(b + it)`, without cancellation at small `b` and `t`.
-fn one_minus(b: f64, t: f64) -> Complex {
+pub(super) fn one_minus(b: f64, t: f64) -> Complex {
     let (r, sin) = (math::exp(b), libm::sin(0.5 * t));
     (2.0 * r * sin * sin - math::expm1(b), -r * libm::sin(t))
 }
@@ -867,6 +875,31 @@ mod tests {
             let got = tied_cdf(u, m, sizes);
             let error = (got / want - 1.0).abs();
             assert!(error < 1e-13, "m={m} u={u}: {error:e}");
+        }
+    }
+
+    // A sample of 20, too large a pool for a transform of the whole sum, 90% of it one
+    // tie group at the bottom: the chances of 0 and 1 values outside that group are
+    // products, and the sums with 2 lie above all those with 1.
+    #[test]
+    fn few_values_outside_a_large_group() {
+        let (m, tied, others) = (20, 360_000u32, 40_000);
+        let sizes = [vec![tied], vec![1; others]].concat();
+        let (fm, ft, fo) = (m as f64, f64::from(tied), others as f64);
+        let none: f64 = (0..m)
+            .map(|i| (ft - i as f64) / (ft + fo - i as f64))
+            .product();
+        let one = none * fm * fo / (ft - fm + 1.0);
+        let u = fm * (ft - fm) / 2.0;
+        // The value at place `i` above the group in place of one from the group.
+        let with = |i: f64| u + ft + i - (ft + 1.0) / 2.0;
+        for (u, want) in [
+            (u, none),
+            (with(fo / 2.0), none + one / 2.0),
+            (with(fo), none + one),
+        ] {
+            let got = tied_cdf(u, m, &sizes);
+            assert!((got / want - 1.0).abs() < 1e-12, "u={u}: {got:e}, {want:e}");
         }
     }
 

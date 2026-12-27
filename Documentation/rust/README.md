@@ -55,6 +55,7 @@ min(xs: &[f64])               -> Result<f64>    // minimum; NaN if any value is 
 max(xs: &[f64])               -> Result<f64>    // maximum; NaN if any value is NaN
 range(xs: &[f64])             -> Result<f64>    // max − min
 median(xs: &[f64])            -> Result<f64>    // type-7 sample median
+quantile(xs: &[f64], q: f64)  -> Result<f64>    // type-7 sample quantile, q from 0 to 1
 mean(xs: &[f64])              -> Result<f64>    // arithmetic mean
 var(xs: &[f64], ddof: Ddof)   -> Result<f64>    // variance; ddof = Sample (n−1) | Population (n)
 sd(xs: &[f64], ddof: Ddof)    -> Result<f64>    // standard deviation; ddof = Sample | Population
@@ -69,15 +70,17 @@ describe(xs: &[f64])          -> Result<Describe> // 5-number summary + moments
 
 ### B. Hypothesis tests, confidence intervals and effect sizes
 
+The `htest` page of the docs says [which test to choose](https://docs.rs/commonstats/latest/commonstats/htest/index.html#choosing-a-test) and [how results differ from R and SciPy](https://docs.rs/commonstats/latest/commonstats/htest/index.html#coming-from-r-or-scipy). A search on docs.rs for the R or SciPy name of a test, such as `wilcox.test`, finds it.
+
 Each test is a fit type. `Type::fit(data)` checks and stores the data once; the fit then answers three questions about a hypothesis `h`:
 
 ```rust
-fit.test(h, side: Sidedness, method: Method) -> Result<TestResult> // statistic, df, df2, p_value, side, perm
+fit.test(h, side: Sidedness, method: Method) -> Result<TestResult> // statistic, df, df2, p_value, side, perm, rank_method
 fit.ci(h, level: f64)                        -> Result<Ci>         // two-sided CI { lower, upper, level }
 fit.effect_size(h, kind: EffectKind)         -> Result<EffectSize> // { kind, value }; kind never Default
 ```
 
-`Sidedness` is `Less`, `Greater` or `TwoSided`; `Greater` means the parameter is above its null value. `Method::Analytic` uses the reference distribution (t, F, χ², exact binomial). `EffectKind::Default` picks the hypothesis's usual measure (`ProbSuperiority`, `RankBiserial` and `OddsRatio` are the kinds of the rank-sum, Brunner–Munzel and Fisher tests), and the returned `EffectSize.kind` names it. Tests without degrees of freedom (Mann–Whitney, Kendall, Kolmogorov–Smirnov, skewness, Fisher, the logistic score test) return `df` = `None`. `Groups` and `Counts` have no `ci`, and `Gof` and `Logistic` have neither `ci` nor `effect_size`. Any other side, CI or effect kind that a hypothesis does not have is a `DomainError`, and so is a NaN hypothesis value (`OneSampleH::Mean { mu0: NaN }`, `ProportionH::Rate { p0: NaN }`).
+`Sidedness` is `Less`, `Greater` or `TwoSided`; `Greater` means the parameter is above its null value. `Method::Analytic` uses the reference distribution (t, F, χ², exact binomial). `EffectKind::Default` picks the hypothesis's usual measure (`ProbSuperiority`, `RankBiserial` and `OddsRatio` are the kinds of the rank tests and Fisher's test), and the returned `EffectSize.kind` names it. Tests without degrees of freedom (Wilcoxon signed-rank, Mann–Whitney, Kendall, Kolmogorov–Smirnov, skewness, Fisher, the logistic score test) return `df` = `None`. `Groups` and `Counts` have no `ci`, and `Gof` and `Logistic` have neither `ci` nor `effect_size`. Any other side, CI or effect kind that a hypothesis does not have is a `DomainError`, and so is a NaN hypothesis value (`OneSampleH::Mean { mu0: NaN }`, `ProportionH::Rate { p0: NaN }`).
 
 `OneSample`, `TwoSample`, `Groups` and `Bivariate` propagate NaN in the data: the statistic, p, CI and effect sizes are NaN (call `nan::complete` or `nan::complete_pairs` first to omit it). A ±∞ value makes t, F, Pearson's r and the standardised effect sizes NaN, while the rank tests, Spearman and Kendall included, take it as the largest or smallest value; a mean difference carries the ∞. Data without spread gives NaN for 0/0 (`[2, 2]` against `[2, 2]`) and ±∞ for a nonzero difference over it, with p from the limit (0, or 1 on the other side) and a CI of width 0.
 
@@ -85,54 +88,57 @@ fit.effect_size(h, kind: EffectKind)         -> Result<EffectSize> // { kind, va
 
 - There are `n_perm` draws in total. Draw 0 is the observed data and draws `1..n_perm` are random, so p = `#{draws with T ≥ T_observed} / n_perm` ≥ `1/n_perm`.
 - `T` is the statistic for `Greater`, its negation for `Less` and its absolute value for `TwoSided`.
-- A draw that ties the observed statistic up to rounding counts, and `perm.null` holds it as the observed value. The `resample` module docs give the width of a tie.
+- A draw equal to the observed statistic on paper counts, however its arithmetic rounds, and `perm.null` holds it as the observed value. Data typed with decimals are compared exactly; for data without a decimal step (logs, residuals), and for `Ols`, draws within the rounding error of the statistic tie. The `resample` module docs have the rule.
 - Sign flips enumerate all `2ⁿ` patterns instead when `n < 64` and `2ⁿ ≤ n_perm`. Then `perm.n_draws = 2ⁿ` and `perm.exact` is true.
 - `statistic` and `df` stay the analytic test's.
-- The draws are the published stream of `draw_permutation` and `draw_sign_flips`.
-- A hypothesis without a permutation column below returns `DomainError`. So does `n_perm` of 0 or above `u32::MAX`, or more draws than memory can hold (16 bytes each during the call).
+- The draws are the published stream of `draw_permutation` and `draw_sign_flips`, except for `TableH::Independence`, which draws whole tables with the observed margins at a cost that does not depend on the counts (rule in the docs of `Table::test`).
+- A hypothesis without a permutation column below returns `DomainError`. So does `n_perm` of 0 or above `u32::MAX`, or more draws than memory can hold (16 bytes each).
 
 The result's `perm` field holds the details:
 
-- `perm.null` holds `T` of every draw in draw order, draw 0 the observed data, NaN for a failed draw. It goes straight into `resample::null_z` and `resample::min_p_value`, and `min_p_value(&[&null])` equals `p_value`.
+- `perm.null` holds `T` of every draw in draw order, draw 0 the observed data, NaN for a failed draw. It goes straight into `resample::null_z` and `resample::min_p_value`.
+- `perm.null_err` holds how far rounding can have moved each value of `null`, 0 where it is exact or ties the observed one. `min_p_value(&[&null], Some(&[&null_err]))` equals `p_value`.
 - `perm.null_max` is the largest `T` among the random draws. It shows how far the observed statistic is past the `1/n_perm` floor.
-- `perm.failed` counts the draws whose statistic is NaN (no spread, or a degenerate OLS design). Each counts as extreme and makes `null_max` +∞. A NaN observed statistic gives p = NaN.
+- `perm.failed` counts the draws whose statistic is NaN (no spread, or a degenerate OLS design). Each counts as extreme and makes `null_max` +∞. A NaN observed statistic gives p = NaN. An infinite draw is not a failed one.
 
-Three tests draw a statistic of their own. For `RankSum` it is U − nA·nB/2, so `null` and `null_max` are on that centred scale while `statistic` is U. For `BrunnerMunzel` it is the statistic itself. For `Ks` it is the side's own statistic (D⁺, D⁻ or D), counted upward on every side, never negated.
+Four tests draw a statistic of their own. For `SignedRank` it is W⁺ less its mean, so `null` and `null_max` are on that centred scale while `statistic` is W⁺. For Mann–Whitney it is U − nA·nB/2, so `null` and `null_max` are on that centred scale while `statistic` is U. For Brunner–Munzel it is the statistic itself, ±∞ for a draw that separates the groups. For `Ks` it is the side's own statistic (D⁺, D⁻ or D), counted upward on every side, never negated.
 
 | Fit | Hypothesis `h` | Test | Sides | Permutation | CI | Effect kinds (default first) |
 |---|---|---|---|---|---|---|
 | `OneSample::fit(x)` | `OneSampleH::Mean { mu0 }` | one-sample t, df n − 1 | all | sign flips of `x − mu0` | t CI of the mean | `CohenD`, `HedgesG`, `Unstandardised` |
 | `OneSample::fit_paired(a, b)` | `OneSampleH::Mean { mu0 }` on `a − b` | paired t | all | sign flips of `a − b − mu0` | t CI of the mean difference | `CohenD` (d_z), `HedgesG`, `Unstandardised` |
-| `TwoSample::fit(a, b)` | `TwoSampleH::MeanDiff { var }`, `var` = `VarAssumption::Equal` (pooled) or `Welch` | two-sample t | all | shuffle the pooled values, first nA are group A | pooled or Welch t CI of `mean(a) − mean(b)` | `CohenD` (pooled sd), `HedgesG`, `GlassDelta { control: Group::A \| Group::B }`, `Unstandardised` |
-| | `TwoSampleH::VarRatio` | F = var(a)/var(b), df nA − 1, df2 nB − 1 | all | — | — | `VarianceRatio` |
-| | `TwoSampleH::RankSum` | Mann–Whitney U of a, df `None`; exact without ties, and with ties where that is quick (always under about 0.5 s), else a saddlepoint approximation (rule in the docs of `TwoSample::test`) | all | shuffle the pooled values, first nA are group A | — | `ProbSuperiority`, `RankBiserial` |
-| | `TwoSampleH::BrunnerMunzel` | Brunner–Munzel t (positive when A tends larger), t df; NaN when separated or all tied | all | shuffle the pooled values, first nA are group A; each draw recomputes the statistic | t CI of P(A > B) + ½·P(A = B), clipped to [0, 1] | `ProbSuperiority`, `RankBiserial` |
-| | `TwoSampleH::Ks` | Kolmogorov–Smirnov D⁺ (`Greater`: CDF of a above b's, as R and SciPy), D⁻ or D, df `None`; p conditional on the pooled values, so ties count; exact while it takes up to about 50 ms, or 0.9 s where the large-sample form would be more than 1% off, else that form (rule in the docs of `TwoSample::test`) | all | relabel the pooled sorted values, first nA shuffled positions are a | — | — |
+| `OneSample::fit(x)`, `OneSample::fit_paired(a, b)` | `OneSampleH::SignedRank { mu0 }` | Wilcoxon signed-rank W⁺, the sum of the ranks of \|d\| over d = x − mu0 > 0 (or a − b − mu0), df `None`; p exact with ties and zeros; zeros keep their place in the ranking, as in R; NaN when every d is 0 | all | sign flips of the ranks | — | `RankBiserial` |
+| `TwoSample::fit(a, b)` | `TwoSampleH::Mean { var }`, `var` = `VarAssumption::Equal` (pooled) or `Welch` | two-sample t | all | shuffle the pooled values, first nA are group A | pooled or Welch t CI of `mean(a) − mean(b)` | `CohenD` (pooled sd), `HedgesG`, `GlassDelta { control: Group::A \| Group::B }`, `Unstandardised` |
+| | `TwoSampleH::Var` | F = var(a)/var(b), df nA − 1, df2 nB − 1 | all | — | — | `VarianceRatio` |
+| | `TwoSampleH::Rank { method: RankMethod::Auto }` | Brunner–Munzel when both groups have at least 10 values and do not separate completely, else Mann–Whitney; `rank_method` of the result names it | all | Brunner–Munzel at every size | where the analytic test is Brunner–Munzel | `ProbSuperiority`, `RankBiserial` |
+| | `TwoSampleH::Rank { method: RankMethod::MannWhitney }` | Mann–Whitney U of a, df `None`; exact without ties, and with ties where that is quick, else an approximation (rule in the docs of `TwoSample::test`) | all | shuffle the pooled values, first nA are group A | — | `ProbSuperiority`, `RankBiserial` |
+| | `TwoSampleH::Rank { method: RankMethod::BrunnerMunzel }` | Brunner–Munzel t (positive when A tends larger), t df; for separated groups ±∞ with df and p NaN, NaN when all tied | all | shuffle the pooled values, first nA are group A; each draw recomputes the statistic; gives a p for separated groups too | t CI of P(A > B) + ½·P(A = B), clipped to [0, 1] | `ProbSuperiority`, `RankBiserial` |
+| | `TwoSampleH::Ks` | Kolmogorov–Smirnov D⁺ (`Greater`: CDF of a above b's, as R and SciPy), D⁻ or D, df `None`; p conditional on the pooled values, so ties count; exact while that is quick, and longer where the large-sample form would be more than 1% off, else that form (rule in the docs of `TwoSample::test`) | all | relabel the pooled sorted values, first nA shuffled positions are a | — | — |
 | `Groups::fit(&[&[f64]])` | `GroupsH::Omnibus` | one-way ANOVA F | `Greater` | shuffle the pooled values, refill the groups in order | — | `EtaSquared`, `OmegaSquared` |
 | `Bivariate::fit(a, b, CorMethod::Pearson)` | `BivariateH::Zero` | t of r, df n − 2 | all | shuffle `b` against `a` | Fisher-z CI of ρ (needs 4 pairs) | `R`, `RSquared` |
-| `Bivariate::fit(a, b, CorMethod::Spearman)` | `BivariateH::Zero` | t of r_s, df n − 2; p exact without ties up to n = 14, above that a corrected t tail (see below), plain t with ties | all | shuffle `b` against `a` | Fisher-z CI with the Bonett–Wright standard error (needs 4 pairs) | `SpearmanRho` |
-| `Bivariate::fit(a, b, CorMethod::Kendall)` | `BivariateH::Zero` | S, concordant minus discordant pairs, df `None`; p exact without ties up to n = 100, else normal with the tie-corrected variance and no continuity correction | all | shuffle `b` against `a` | — | `KendallTauB` |
-| `Table::fit(&[&[f64]])` | `TableH::Independence` | χ² independence (no Yates) | `Greater` | shuffle the column labels of the counted units (integer counts) | — | `CramersV` |
-| | `TableH::FisherExact` | Fisher's exact test of a 2×2 table of whole counts, statistic the top-left count, df `None`; two-sided as R | all | — | conditional CI of the odds ratio | `OddsRatio` |
+| `Bivariate::fit(a, b, CorMethod::Spearman)` | `BivariateH::Zero` | t of r_s, df n − 2; p exact without ties up to n = 20, above that a corrected t tail; with ties exact where that is quick, else an approximation (see below) | all | shuffle `b` against `a` | Fisher-z CI with the Bonett–Wright standard error (needs 4 pairs) | `SpearmanRho` |
+| `Bivariate::fit(a, b, CorMethod::Kendall)` | `BivariateH::Zero` | S, concordant minus discordant pairs, df `None`; p exact without ties up to n = 100, and with ties where that is quick, else an approximation (see below) | all | shuffle `b` against `a` | — | `KendallTauB` |
+| `Table::fit(&[&[f64]])` | `TableH::Independence` | χ² independence (no Yates) | `Greater` | random tables with the observed margins, the law of shuffling the column labels of the counted units (integer counts) | — | `CramersV` |
+| | `TableH::FisherExact` | Fisher's exact test of a 2×2 table of whole counts, statistic the top-left count, df `None`; two-sided as SciPy | all | — | conditional CI of the odds ratio | `OddsRatio` |
 | `Counts::fit(observed)` | `CountsH::Gof { expected }` | χ² goodness of fit | `Greater` | — | — | `CohenW` |
 | `Gof::fit(x)` | `GofH::Skewness` | D'Agostino skewness Z (n ≥ 8), df `None`; NaN on constant data | all | — | — | — |
-| | `GofH::Ks { dist, exact }`, `dist` any `&dyn dist::ContinuousCdf` (the ready-made ones need feature `dist`) | one-sample Kolmogorov–Smirnov D⁺ (`Greater`: ECDF above `dist`'s CDF, as R and SciPy), D⁻ or D, df `None`; one-sided p exact; two-sided p exact by Durbin's matrix or approximate, as `exact: KsExact` says (`Auto`: exact while ⌈n·d⌉ ≤ 100; `Always`; `Never`) | all | — | — | — |
+| | `GofH::Ks { dist, exact }`, `dist` any `&dyn dist::ContinuousCdf` (the ready-made ones need feature `dist`) | one-sample Kolmogorov–Smirnov D⁺ (`Greater`: ECDF above `dist`'s CDF, as R and SciPy), D⁻ or D, df `None`; one-sided p exact; two-sided p as `exact: KsExact` says (`Auto`: within 1e-12 at every n, from a table, Durbin's matrix or an approximation; `Always`: the matrix; `Never`: the approximation) | all | — | — | — |
 | `Proportion::fit(successes, n)` | `ProportionH::Rate { p0 }` | exact binomial (as R `binom.test`), n ≤ 2⁵³ | all | — | Wald CI, clipped to [0, 1] | `Unstandardised` (p̂ − p0) |
 | `Ols::fit(x, n, p, y)` | `OlsH::Columns(&[usize])` | one column: t of its coefficient, df n − p; more: partial F on (k, n − p) | one column: all; more: `Greater` | Smith method: the tested columns residualised against the others, row-shuffled, projected off the others again | one column: t CI of the coefficient | `PartialR2`, `CohenF2` |
 | `Logistic::fit(x, n, p, y)`, `y` of 0 and 1 | `LogisticH::Added(&[f64])` | score z of one column added to `x`, from the fit without it, df `None` | all | — | — | — |
 
-**Spearman's p without ties above n = 14 is this crate's own approximation**, so it differs from SciPy's and R's. It is the t tail plus two terms that give the null distribution the exact 4th and 6th moments of r_s. Largest error of the two-sided p against the exact p:
+**Spearman's p without ties above n = 20 is this crate's own approximation**, so it differs from SciPy's and R's. It is the t tail with the exact 4th and 6th moments of r_s and a series fitted to exact p-values. Largest error of the two-sided p against the exact p:
 
 | n | p ≥ 0.01 | p ≥ 0.001 | p ≥ 1e-4 | p ≥ 1e-6 | p ≥ 1e-8 | p ≥ 1e-10 | plain t near p = 0.01, too small by | plain t near p = 0.001, too small by |
 |---|---|---|---|---|---|---|---|---|
-| 15 | 0.4% | 0.7% | 8% | 44% | 80% | 98% | 17% | 36% |
-| 20 | 0.4% | 0.5% | 5% | 26% | 55% | 79% | 11% | 29% |
+| 21 | 0.02% | 0.05% | 0.07% | 0.3% | 0.6% | 2.1% | 11% | 27% |
+| 24 | 0.02% | 0.02% | 0.10% | 0.2% | 0.3% | 0.6% | 9% | 24% |
 
-At n = 16 the error is 0.8% for p ≥ 0.001. Below 1e-6 the p is too small, never too large. It is not below 2/n!, the p of a perfect order, which is exact.
+For n = 30 to 200 it is within 1.2% of simulated tails down to 1e-10. Next to a perfect order, below 1e-12, p can be hundreds of times too small. It is not below 2/n!, the p of a perfect order, which is exact.
 
-SciPy's p is the plain t: `2.0 * dist::StudentT::new(r.df.unwrap())?.sf(r.statistic.abs())` from the result `r`, with the trait `dist::ContinuousCdf` in scope. R's is an Edgeworth series, which returns 0 for small p. An exact two-sided p, Spearman's or Kendall's, is min(1, 2·smaller tail).
+SciPy's p is the plain t, with ties or without: `2.0 * dist::StudentT::new(r.df.unwrap())?.sf(r.statistic.abs())` from the result `r`, with the trait `dist::ContinuousCdf` in scope. R's is an Edgeworth series, which returns 0 for small p. An exact two-sided p, Spearman's or Kendall's, is min(1, 2·smaller tail).
 
-With few distinct values and a small sample, the t and normal p-values of both rank correlations can be off by about 60% at p = 0.01 (3 levels, n = 10), as in SciPy and R. Use `Method::Permutation` there.
+**With ties, Spearman's and Kendall's p come from the null distribution given the ties in both samples.** SciPy and R use the plain t and the normal there, which can be off by about 60% at p = 0.01 (3 levels, n = 10). The p is exact where the count is quick: always up to 13 pairs, up to about 30 pairs on 3 equally common levels under Spearman and 60 under Kendall, and for thousands of pairs on few levels where one value takes up nearly all of both samples. A sample with two distinct values makes it the rank-sum test of the other sample. Elsewhere p is a sum of Pearson curves with the moments of the null, which is also what Kendall uses without ties above n = 100. Its error is about 0.3% in the median for p ≥ 0.001. The worst cases have one dominant value in each sample, where p can be about half of the true one. With three equally common values in both samples and about 120 pairs, Spearman's is up to 23% off. Below 1e-5 p can be 10 times too small and more. `Method::Permutation` avoids the approximation. The docs of `Bivariate::test` have the full rule and the error tables.
 
 `Ols::fit` takes `x` column-major `n × p` with the intercept column included by the caller (none is added) and propagates NaN: a NaN in `x` or `y` makes every output NaN (drop rows first with `nan::complete_rows`). The fit's methods `coef()`, `se()`, `t()` and `p_values()` (two-sided) give one value per column, and `df_resid()`, `sigma()` and `r_squared()` one for the fit (R² centred when a column is constant, as R `summary.lm` with an intercept; uncentred otherwise). A rank-deficient `x` is a `RankDeficient { column }` error naming the column R's `lm` reports as `NA` (in a dummy trap with the intercept last it names the last dummy, where R reports the intercept); nothing is dropped. Under `Permutation`, a constant tested column (the intercept) is a `DomainError`.
 
@@ -142,11 +148,11 @@ With few distinct values and a small sample, the t and normal p-values of both r
 use commonstats::htest::*; // every fit, hypothesis and option type, and Sidedness
 use commonstats::resample;
 let f = TwoSample::fit(&a, &b)?;
-let h = TwoSampleH::MeanDiff { var: VarAssumption::Welch };
+let h = TwoSampleH::Mean { var: VarAssumption::Welch };
 let r = f.test(h, Sidedness::Greater, Method::Analytic)?; // H1: mean(a) > mean(b)
 f.ci(h, 0.95)?;
 f.effect_size(h, EffectKind::GlassDelta { control: Group::B })?;
-f.test(TwoSampleH::VarRatio, Sidedness::TwoSided, Method::Analytic)?;
+f.test(TwoSampleH::Var, Sidedness::TwoSided, Method::Analytic)?;
 // the same test with a permutation p
 let r = f.test(h, Sidedness::Greater, Method::Permutation { n_perm: 9999, seed: 42 })?;
 let info = r.perm.unwrap();
@@ -159,8 +165,9 @@ p-values across many tests:
 ```rust
 p_adjust_bh(p: &[f64])                     -> Result<Vec<f64>> // Benjamini–Hochberg, as R p.adjust(p, "BH")
 // in `resample`; nulls hold one statistic per draw, draw 0 observed, larger more extreme
-resample::p_fwe(null_max: &[f64], stat: &[f64]) -> Result<Vec<f64>> // #{b : null_max[b] ≥ stat[j]} / B; NaN draws count as extreme, a NaN stat[j] gives NaN
-resample::min_p_value(nulls: &[&[f64]])         -> Result<f64>      // min-p combination of nulls drawn with the same draws
+// err, errs: the rounding error of each value, which sets the ties; with None they are guessed from the spread of the null
+resample::p_fwe(null_max: &[f64], stat: &[f64], err: Option<(&[f64], &[f64])>) -> Result<Vec<f64>> // #{b : null_max[b] ≥ stat[j]} / B; NaN draws count as extreme, a NaN stat[j] gives NaN
+resample::min_p_value(nulls: &[&[f64]], errs: Option<&[&[f64]]>) -> Result<f64> // min-p combination of nulls drawn with the same draws
 resample::null_z(null: &[f64])                  -> Result<f64>      // (s_0 − mean s_{b≥1}) / population sd s_{b≥1}
 resample::sign_flip_draws(n: usize, n_perm: u64) -> (u64, bool)     // (2ⁿ, true) when n < 64 and 2ⁿ ≤ n_perm, else (n_perm, false)
 ```
@@ -218,6 +225,7 @@ dist::Gamma::new(shape: f64, rate: f64)        // Γ(α, β)
 dist::Beta::new(alpha: f64, beta: f64)         // Beta on [0, 1]
 dist::InverseGaussian::new(mean: f64, shape: f64) // IG(μ, λ), variance μ³/λ
 dist::StudentizedRange::new(k: f64, df: f64)  // Tukey's q(k, ν); 1 < k ≤ 1e6, df = ∞ allowed, no moments
+dist::StudentT::new(5.0)?.loc_scale(10.0, 2.0)? // any continuous type: the distribution of loc + scale·X
 
 // multivariate
 dist::MultivariateNormal::new(mean: &[f64], cov: &[f64]) // N_p(μ, Σ), Σ column-major p × p; log_density, density, mahalanobis_sq, entropy, sample(rng, out)
@@ -373,6 +381,8 @@ special::gamma_q(a: f64, x: f64) -> f64 // regularized upper incomplete gamma Q(
 special::beta_reg(a: f64, b: f64, x: f64)     -> f64 // regularized incomplete beta I_x(a, b)
 special::inv_beta_reg(a: f64, b: f64, p: f64) -> f64 // the x with I_x(a, b) = p
 special::logsumexp(xs: &[f64]) -> f64 // ln Σ exp(xᵢ); −∞ for an empty slice
+special::logit(p: f64)     -> f64 // log-odds ln(p/(1 − p)), p in [0, 1]
+special::logistic(x: f64)  -> f64 // 1/(1 + e^(−x)), the inverse of logit
 
 // logs that stay accurate where the value itself underflows
 special::incomplete::ln_gamma_p(a: f64, x: f64) -> f64 // ln P(a, x)
@@ -394,16 +404,17 @@ rng::from_fn(f: F) -> FromFn<F> // F: FnMut() -> u64; any 64-bit generator as a 
 resample::gen_resample_indices(scheme: Scheme, n: usize, draw_id: u64, seed: u64, out: &mut [u32]) -> Result<()>
                           // scheme = Permutation (a shuffle of 0..n) | Bootstrap (n draws with replacement); out.len() must be n
 resample::gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Result<()> // +1.0 or −1.0 per row
-resample::draw_permutation(n: usize, draw: u64, seed: u64, out: &mut [u32]) -> Result<()>  // the tests' draws: draw 0 is the identity, draw d ≥ 1 is gen_resample_indices
+resample::draw_permutation(n: usize, draw: u64, seed: u64, out: &mut [u32]) -> Result<()>  // the tests' draws, except for TableH::Independence: draw 0 is the identity, draw d ≥ 1 is gen_resample_indices
 resample::draw_sign_flips(n: usize, draw: u64, seed: u64, exact: bool, out: &mut [f64]) -> Result<()> // the tests' draws: draw 0 is all +1.0; exact enumerates the 2ⁿ patterns
 resample::run_serial(scheme: Scheme, base: &[&[f64]], n: usize, b: u64, seed: u64, statistic: F, dist: &mut D) -> Result<()>
                           // draws 1..=b on one thread: statistic(base, idx) -> f64 of each draw is folded into dist
 
 resample::NullDist::new(observed: f64, side: Sidedness) -> NullDist // accumulator of a permutation p; finalize() is (#extreme + 1) / (B + 1)
+resample::NullDist::with_error(self, err: f64) -> Result<NullDist> // a bound on the rounding of the statistic: draws within 2·err tie
 resample::BootDist::new(level: f64) -> Result<BootDist>            // accumulator of a percentile bootstrap CI; finalize() is a Ci
 ```
 
-`p_fwe`, `min_p_value`, `null_z` and `sign_flip_draws` are in section B. `run_serial` with `b` draws gives the p of a permutation test with `n_perm = b + 1` and the same seed.
+`p_fwe`, `min_p_value`, `null_z` and `sign_flip_draws` are in section B. `run_serial` with `b` draws gives the p of a permutation test with `n_perm = b + 1` and the same seed, except for `TableH::Independence`, which draws whole tables.
 
 ```rust
 use commonstats::accum::Accumulator;

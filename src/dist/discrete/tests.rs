@@ -1,7 +1,7 @@
 use super::*;
-use crate::dist::discrete::hypergeometric::{hyper_invert, hyper_mode};
 use crate::dist::{Bound, DiscreteMass, Distribution};
 use crate::rng::CommonStatsRng;
+use crate::rng::hypergeometric::{hyper_invert, hyper_mode};
 use crate::special::masses::hyper_inv_mass;
 use crate::special::student::powi;
 use core::cell::Cell;

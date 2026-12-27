@@ -25,7 +25,7 @@ use commonstats::rng::{CommonStatsRng, STREAM_TAG_RESAMPLE, STREAM_TAG_SIGNFLIP}
 use commonstats::special::incomplete::{ln_beta_reg, ln_gamma_p, ln_gamma_q};
 use commonstats::special::{
     beta, beta_reg, digamma, erf, erf_inv, erfc, erfc_inv, gamma, gamma_p, gamma_q, inv_beta_reg,
-    ln_beta, ln_gamma, logsumexp,
+    ln_beta, ln_gamma, logistic, logit, logsumexp,
 };
 use commonstats::transform::{
     Infinities, Ties, box_cox, normal_scores, quantile_map, quantile_normalize, rank, yeo_johnson,
@@ -38,7 +38,7 @@ use self::descriptive::descriptive_fam;
 use self::dist::{dist_lntails, dist_moments, dist_mvn, dist_roundtrip, dist_sample};
 use self::htest::{
     htest_bivariate, htest_counts, htest_groups, htest_ols, htest_onesample, htest_proportion,
-    htest_table, htest_twosample,
+    htest_rank, htest_table, htest_twosample,
 };
 use self::linalg::linalg_fam;
 use self::resample::{resample_fam, rng_fam};
@@ -166,7 +166,7 @@ fn is_mismatch(e: &StatError) -> bool {
 }
 
 /// Check a test result: p in [0,1], statistic not NaN, the permutation
-/// contract (null.len() == n_draws, p >= 1/B, min_p_value(&[&null]) == p),
+/// contract (null.len() == n_draws, p >= 1/B, min_p_value(&[&null], Some(&[&null_err])) == p),
 /// and that both runs (same data, same seed) agree.
 fn tr_chk(
     pair: &(Result<TestResult, StatError>, Result<TestResult, StatError>),
@@ -221,15 +221,19 @@ fn tr_chk(
                 pi.n_draws
             ));
         }
-        match min_p_value(&[&pi.null]) {
+        match min_p_value(&[&pi.null], Some(&[&pi.null_err])) {
             Ok(m) if m.to_bits() != t.p_value.to_bits() && !(m.is_nan() && t.p_value.is_nan()) => {
                 return Some(format!(
-                    "min_p_value(&[&null]) = {} != p {}",
+                    "min_p_value(&[&null], Some(&[&null_err])) = {} != p {}",
                     lit(m),
                     lit(t.p_value)
                 ));
             }
-            Err(e) => return Some(format!("min_p_value(&[&null]) failed: {e:?}")),
+            Err(e) => {
+                return Some(format!(
+                    "min_p_value(&[&null], Some(&[&null_err])) failed: {e:?}"
+                ));
+            }
             _ => {}
         }
     }
@@ -353,6 +357,7 @@ pub const FAMILIES: &[Family] = &[
     ("dist_lntails", dist_lntails),
     ("htest_onesample", htest_onesample),
     ("htest_twosample", htest_twosample),
+    ("htest_rank", htest_rank),
     ("htest_groups", htest_groups),
     ("htest_bivariate", htest_bivariate),
     ("htest_table", htest_table),

@@ -12,6 +12,7 @@ use crate::htest::scale::{scale_down, scale_exp};
 use crate::htest::tails::normal_p;
 use crate::linalg::{RANK_TOL, check_len, cholesky, dot, norm2, qr, solve_lower, solve_lower_t};
 use crate::math;
+use crate::special::logistic;
 use alloc::vec::Vec;
 
 /// The hypothesis of a [`Logistic`] fit.
@@ -65,11 +66,6 @@ pub struct Logistic {
 /// linear predictor by about 1 per step without end, so its deviance needs up
 /// to about 80 steps to settle.
 const MAX_STEPS: usize = 100;
-
-/// `μ = 1 / (1 + e^{−η})`.
-fn probabilities(eta: &[f64]) -> Vec<f64> {
-    eta.iter().map(|&t| 1.0 / (1.0 + math::exp(-t))).collect()
-}
 
 /// The diagonal `μ(1 − μ)` of the weight matrix `W` and the residuals `y − μ`.
 ///
@@ -273,7 +269,7 @@ impl Logistic {
         let (w, r) = weights(&last, y);
         Ok(Logistic {
             coef: f.solve_ls(&last)?,
-            mu: probabilities(&last),
+            mu: last.iter().map(|&t| logistic(t)).collect(),
             separated,
             factor: weighted_factor(&q, &w),
             w,

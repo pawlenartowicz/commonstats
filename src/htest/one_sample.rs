@@ -1,14 +1,17 @@
-//! The one-sample and paired t-test ([`OneSample`]).
+//! The one-sample and paired t-test and Wilcoxon signed-rank test ([`OneSample`]).
 use crate::Sidedness;
 use crate::accum::moments::Variance;
 use crate::descriptive::{Ddof, need_two};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
 use crate::htest::effect::hedges_j;
+use crate::htest::perm::{Exact, Null};
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect,
 };
 use crate::htest::scale::{in_range, scale_down, scale_exp};
+use crate::htest::signed_rank::SignedRanks;
+use crate::htest::steps::{exact_sum, max_abs, whole_steps};
 use crate::htest::tails::t_p;
 use crate::math;
 use crate::{htest::perm, resample::draw_sign_flips};
@@ -28,14 +31,24 @@ fn t_one(s: &Variance, mu0: f64) -> f64 {
 pub enum OneSampleH {
     /// The population mean (of the differences, for a paired fit) equals `mu0`.
     /// `Greater` is the alternative `mean > mu0`.
+    #[doc(alias("t.test", "ttest_1samp", "ttest_rel"))]
     Mean {
         /// The mean under the null hypothesis.
+        mu0: f64,
+    },
+    /// The Wilcoxon signed-rank test: the values (the differences, for a paired
+    /// fit) are symmetric about `mu0`. `Greater` is the alternative that they
+    /// tend to lie above it.
+    #[doc(alias("wilcoxon", "wilcox.test", "signed-rank"))]
+    SignedRank {
+        /// The centre of symmetry under the null hypothesis.
         mu0: f64,
     },
 }
 
 /// One sample, or the differences of paired samples, fitted once for the
-/// one-sample t-test, the t CI of the mean and Cohen's d.
+/// one-sample t-test, the t CI of the mean and Cohen's d, and for the Wilcoxon
+/// signed-rank test and its rank-biserial correlation.
 ///
 /// ```
 /// use commonstats::{EffectKind, Method, OneSample, OneSampleH, Sidedness};
@@ -49,8 +62,12 @@ pub enum OneSampleH {
 /// ```
 #[derive(Debug, Clone)]
 pub struct OneSample {
-    // Kept for the sign-flip permutation null. Scaled by 2^-scale_exp, so
-    // the data's own magnitude never overflows the sums of squares.
+    // Kept for the sign-flip permutation null and the ranks: the values, scaled
+    // by 2^-scale_exp so the data's own magnitude never overflows the sums of
+    // squares, then the two samples of a paired fit, as given. Scaling loses the
+    // smallest values, so a scaled single sample is kept as given too, as a pair
+    // with zeros. One buffer: an analytic paired test pays for a single
+    // allocation.
     x: Vec<f64>,
     s: Variance,
     scale_exp: i32,
@@ -68,6 +85,7 @@ impl OneSample {
     /// # Errors
     /// [`StatError::EmptyInput`] for an empty `x`,
     /// [`StatError::TooFewObservations`] for fewer than 2 values.
+    #[doc(alias = "ttest_1samp")]
     pub fn fit(x: &[f64]) -> Result<OneSample, StatError> {
         need_two(x)?;
         let s = Variance::two_pass(x);
@@ -75,7 +93,11 @@ impl OneSample {
         if in_range(s.var(Ddof::Sample)) {
             return Ok(OneSample { x, s, scale_exp: 0 });
         }
-        Ok(OneSample::scaled(x, 0))
+        let zeros = alloc::vec![0.0; x.len()];
+        let mut f = OneSample::scaled(x.clone(), 0);
+        f.x.extend(x);
+        f.x.extend(zeros);
+        Ok(f)
     }
 
     /// Scale `x` by its largest value; `extra` is a power of two already taken
@@ -100,22 +122,33 @@ impl OneSample {
     /// # Errors
     /// [`StatError::MismatchedLengths`] when `a.len() != b.len()`; otherwise
     /// as [`OneSample::fit`] on the differences.
+    #[doc(alias = "ttest_rel")]
     pub fn fit_paired(a: &[f64], b: &[f64]) -> Result<OneSample, StatError> {
         crate::linalg::check_len(a.len(), 1, b.len())?;
         need_two(a)?;
-        let x: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+        let mut x = Vec::with_capacity(3 * a.len());
+        x.extend(a.iter().zip(b).map(|(x, y)| x - y));
         let s = Variance::two_pass(&x);
-        if in_range(s.var(Ddof::Sample)) {
-            return Ok(OneSample { x, s, scale_exp: 0 });
-        }
         // A difference of finite values that overflows: halve every operand.
         let overflow =
             |((x, y), d): ((&f64, &f64), &f64)| d.is_infinite() && x.is_finite() && y.is_finite();
-        if a.iter().zip(b).zip(&x).any(overflow) {
+        let mut f = if in_range(s.var(Ddof::Sample)) {
+            OneSample { x, s, scale_exp: 0 }
+        } else if a.iter().zip(b).zip(&x).any(overflow) {
             let half = a.iter().zip(b).map(|(x, y)| x * 0.5 - y * 0.5).collect();
-            return Ok(OneSample::scaled(half, 1));
-        }
-        Ok(OneSample::scaled(x, 0))
+            OneSample::scaled(half, 1)
+        } else {
+            OneSample::scaled(x, 0)
+        };
+        f.x.extend_from_slice(a);
+        f.x.extend_from_slice(b);
+        Ok(f)
+    }
+
+    /// The values, and the two samples of a paired fit, `b` after `a` (for one
+    /// sample empty, or the sample and zeros where the values are scaled).
+    fn parts(&self) -> (&[f64], &[f64]) {
+        self.x.split_at(self.s.count() as usize)
     }
 
     /// One-sample t-test: `statistic` = t = (mean − mu0)/(sd/√n) (sd ddof 1),
@@ -125,12 +158,36 @@ impl OneSample {
     /// `t.test(a, b, paired = TRUE, alternative = …)`
     /// (`tests/fixtures/ttests.json`, `tests/fixtures/htest_sides.json`).
     ///
+    /// [`OneSampleH::SignedRank`] is the Wilcoxon signed-rank test: `statistic` =
+    /// W⁺, the sum of the ranks of `|x − mu0|` over the values above `mu0`, `df` and
+    /// `df2` = `None`. Ties get their mean rank. Values equal to `mu0` keep their
+    /// place in the ranking and count for neither side (Pratt 1959), as in R
+    /// 4.6 `wilcox.test`; SciPy's `wilcoxon` drops them by default. p is exact at
+    /// every sample size given the ranks: each value is above or below `mu0` with
+    /// probability ½. Two-sided, it is twice the smaller tail, at most 1. ±inf
+    /// counts as the largest rank. A NaN difference makes the statistic and p
+    /// NaN; where every value equals `mu0`, W⁺ is 0 and p NaN.
+    ///
+    /// Ties are those of the exact differences where the data have a decimal
+    /// step: 0.3 − 0.1 ties with 0.2.
+    ///
+    /// The exact p with ties takes about 5 ms for 270 values, 60 ms for 20,000 and
+    /// 6 s for a million, and up to 3 s where one value or `mu0` itself holds nearly
+    /// all of them. Speed exception: with more than about 100,000 such values and
+    /// more than about 100 others that are nearly all different, the sum is cut
+    /// short, and p has a relative error of up to 1e-5 for 2 million values and
+    /// 1.3e-3 for 5 million.
+    ///
+    /// Matches R `wilcox.test(x, mu = mu0, exact = TRUE)`
+    /// (`tests/fixtures/htest_signedrank.json`).
+    ///
     /// Under `Method::Permutation`: sign flips of
     /// `x − mu0` (of the differences − mu0, paired), each draw's t that of the
     /// flipped values against 0; all `2ⁿ` patterns when `n < 64` and
     /// `2ⁿ ≤ n_perm`.
     /// Matches `scipy.stats.permutation_test(permutation_type='samples')` when
-    /// enumerated (`tests/fixtures/htest_perm.json`).
+    /// enumerated (`tests/fixtures/htest_perm.json`). The signed-rank test flips
+    /// the signs of the ranks, and its draws are W⁺ less its mean.
     ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `mu0`. Under `Permutation`:
@@ -141,14 +198,17 @@ impl OneSample {
         side: Sidedness,
         method: Method,
     ) -> Result<TestResult, StatError> {
-        let OneSampleH::Mean { mu0 } = h;
+        let mu0 = match h {
+            OneSampleH::Mean { mu0 } => mu0,
+            OneSampleH::SignedRank { mu0 } => return self.signed_rank_test(mu0, side, method),
+        };
         check_h(mu0)?;
         let t = t_one(&self.s, libm::scalbn(mu0, -self.scale_exp));
         let df = self.s.count() as f64 - 1.0;
         match method {
             Method::Analytic => Ok(analytic(t, Some(df), None, t_p(t, df, side), side)),
             Method::Permutation { n_perm, seed } => {
-                let n = self.x.len();
+                let n = self.parts().0.len();
                 perm::check(n_perm, n as u64)?;
                 let (b, exact) = crate::resample::sign_flip_draws(n, n_perm);
                 let stat = self.flip_stat(mu0, seed, exact);
@@ -157,24 +217,115 @@ impl OneSample {
         }
     }
 
-    /// The t of sign-flip draw `d` of `x − mu0`, against 0. Draw 0 gives the
-    /// analytic t bit for bit when `mu0 = 0`, and within rounding otherwise
+    /// `x − mu0`, or `a − b − mu0` of a paired fit, in whole numbers of the one
+    /// step of all the values and `mu0`; `None` where they have none.
+    fn whole_differences(&self, mu0: f64) -> Option<Vec<f64>> {
+        let (x, pair) = self.parts();
+        let n = x.len();
+        let mut v = if pair.is_empty() { x } else { pair }.to_vec();
+        v.push(mu0);
+        let mut k = whole_steps(&v)?;
+        let mu0 = k.pop()?;
+        let (x, b) = k.split_at_mut(n);
+        x.iter_mut().for_each(|x| *x -= mu0);
+        x.iter_mut().zip(b).for_each(|(x, b)| *x -= *b);
+        k.truncate(n);
+        Some(k)
+    }
+
+    /// `x − mu0`, or `a − b − mu0` of a paired fit, up to a common factor: whole
+    /// where the values have one step, so that equal differences of decimals are
+    /// equal here, else rounded.
+    fn differences(&self, mu0: f64) -> Vec<f64> {
+        self.whole_differences(mu0).unwrap_or_else(|| {
+            let (x, pair) = self.parts();
+            if pair.is_empty() {
+                // Unscaled values are far too small for an overflow here.
+                return x.iter().map(|x| x - mu0).collect();
+            }
+            let (a, b) = pair.split_at(x.len());
+            let pairs = || a.iter().zip(b);
+            let d: Vec<f64> = pairs().map(|(a, b)| a - b - mu0).collect();
+            let overflow = |((a, b), d): ((&f64, &f64), &f64)| {
+                d.is_infinite() && a.is_finite() && b.is_finite() && mu0.is_finite()
+            };
+            if pairs().zip(&d).any(overflow) {
+                // Quarters, which can round the smallest subnormals to 0.
+                let mu0 = 0.25 * mu0;
+                return pairs().map(|(a, b)| 0.25 * a - 0.25 * b - mu0).collect();
+            }
+            d
+        })
+    }
+
+    fn signed_rank_test(
+        &self,
+        mu0: f64,
+        side: Sidedness,
+        method: Method,
+    ) -> Result<TestResult, StatError> {
+        check_h(mu0)?;
+        let ranks = SignedRanks::new(&self.differences(mu0));
+        match method {
+            Method::Analytic => Ok(analytic(ranks.w(), None, None, ranks.p(side), side)),
+            Method::Permutation { n_perm, seed } => {
+                let n = self.parts().0.len();
+                perm::check(n_perm, n as u64)?;
+                let (b, exact) = crate::resample::sign_flip_draws(n, n_perm);
+                let mut signs = alloc::vec![0.0; n];
+                perm::result(ranks.w(), None, None, side, b, exact, |d, null| {
+                    draw_sign_flips(n, d, seed, exact, &mut signs)
+                        .expect("buffer of length n; exact only when n < 64 and d < 2^n");
+                    null.push(ranks.flipped(&signs), 0.0, || None);
+                })
+            }
+        }
+    }
+
+    /// The t of sign-flip draw `d` of `x − mu0`, against 0, in whole numbers of
+    /// their step where they have one. Draw 0 gives the analytic t: bit for bit
+    /// where they have none and `mu0 = 0`, within rounding otherwise
     /// (`x − mu0` is formed once, the analytic t subtracts `mu0` from the
-    /// mean). Flipping the centred values keeps the full flip of an
-    /// enumeration exactly `−t`, so the two-sided count includes it.
-    pub(super) fn flip_stat(&self, mu0: f64, seed: u64, exact: bool) -> impl FnMut(u64) -> f64 {
-        let mu0 = libm::scalbn(mu0, -self.scale_exp);
-        let y: Vec<f64> = self.x.iter().map(|&x| x - mu0).collect();
-        let n = y.len();
+    /// mean).
+    ///
+    /// Bound on the rounding: `4ε·(M/se·(1 + |t|/√n) + |t|)`, `M` the largest
+    /// value that enters a difference. No flip changes Σx², so t is an
+    /// increasing function of the sum.
+    pub(super) fn flip_stat(
+        &self,
+        mu0: f64,
+        seed: u64,
+        exact: bool,
+    ) -> impl FnMut(u64, &mut Null) + '_ {
+        let steps = self.whole_differences(mu0);
+        let whole = steps.is_some();
+        let down = |x: f64| libm::scalbn(x, -self.scale_exp);
+        let mu0 = down(mu0);
+        let (x, pair) = self.parts();
+        let n = x.len();
+        let y = steps.unwrap_or_else(|| x.iter().map(|&x| x - mu0).collect());
+        let max = if whole {
+            max_abs(&y)
+        } else if pair.is_empty() {
+            max_abs(x) + math::fabs(mu0)
+        } else {
+            let (a, b) = pair.split_at(n);
+            down(max_abs(a)) + down(max_abs(b)) + math::fabs(mu0)
+        };
+        let root = math::sqrt(n as f64);
         let mut signs = alloc::vec![0.0; n];
         let mut z = alloc::vec![0.0; n];
-        move |d| {
+        move |d, null| {
             draw_sign_flips(n, d, seed, exact, &mut signs)
                 .expect("buffer of length n; exact only when n < 64 and d < 2^n");
             for ((zi, &s), &yi) in z.iter_mut().zip(&signs).zip(&y) {
                 *zi = s * yi;
             }
-            t_one(&Variance::two_pass(&z), 0.0)
+            let s = Variance::two_pass(&z);
+            let t = t_one(&s, 0.0);
+            let abs = 4.0 * f64::EPSILON * max / (s.sd(Ddof::Sample) / root);
+            let rel = abs / root + 4.0 * f64::EPSILON;
+            null.push_ratio(t, (abs, rel), || whole.then(|| Exact::whole(exact_sum(&z))));
         }
     }
 
@@ -185,10 +336,15 @@ impl OneSample {
     /// R `t.test(x)$conf.int` (`tests/fixtures/ttests.json`).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a NaN `mu0`;
-    /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1).
+    /// [`StatError::DomainError`] for a NaN `mu0` and for
+    /// [`OneSampleH::SignedRank`]; [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1).
     pub fn ci(&self, h: OneSampleH, level: f64) -> Result<Ci, StatError> {
-        let OneSampleH::Mean { mu0 } = h;
+        let mu0 = match h {
+            OneSampleH::Mean { mu0 } => mu0,
+            OneSampleH::SignedRank { .. } => {
+                return Err(StatError::DomainError("the signed-rank test has no CI"));
+            }
+        };
         check_h(mu0)?;
         check_level(level)?;
         let n = self.s.count() as f64;
@@ -205,6 +361,8 @@ impl OneSample {
     /// (mean − mu0)/sd, sd ddof 1; [`EffectKind::HedgesG`] = d·J(n − 1)
     /// (±0 at n = 2, where J(1) = 0, also for d = ±inf);
     /// [`EffectKind::Unstandardised`] = mean − mu0.
+    /// [`OneSampleH::SignedRank`] has only [`EffectKind::RankBiserial`] =
+    /// (W⁺ − W⁻)/(W⁺ + W⁻), W⁻ the rank sum of the values below `mu0`.
     ///
     /// Hedges' g matches R `effectsize::hedges_g(x, mu = mu0)` and, paired,
     /// `hedges_g(a, b, paired = TRUE)` (`tests/fixtures/htest_effects.json`).
@@ -212,7 +370,16 @@ impl OneSample {
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `mu0` and for any other kind.
     pub fn effect_size(&self, h: OneSampleH, kind: EffectKind) -> Result<EffectSize, StatError> {
-        let OneSampleH::Mean { mu0 } = h;
+        let mu0 = match h {
+            OneSampleH::Mean { mu0 } => mu0,
+            OneSampleH::SignedRank { mu0 } => {
+                check_h(mu0)?;
+                return effect(kind, EffectKind::RankBiserial, |k| {
+                    let ranks = || SignedRanks::new(&self.differences(mu0));
+                    (k == EffectKind::RankBiserial).then(|| ranks().rank_biserial())
+                });
+            }
+        };
         check_h(mu0)?;
         let diff = self.s.mean_minus(libm::scalbn(mu0, -self.scale_exp), 0.0);
         let d = diff / self.s.sd(Ddof::Sample);

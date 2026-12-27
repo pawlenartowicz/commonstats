@@ -14,10 +14,11 @@
 //! [`from_fn`]. Only [`CommonStatsRng`] carries the `(seed, draw_id)`
 //! reproducibility contract, and the resampling functions use it alone.
 
-#[cfg(feature = "dist")]
 use crate::math::{count_f64, pow2};
 use core::num::NonZeroU32;
 use rand_philox::Philox;
+
+pub(crate) mod hypergeometric;
 
 /// Domain-separation tag XOR'd into `draw_id` so the resample stream never
 /// collides with the other tagged streams (sign flips, the RLRT null,
@@ -207,7 +208,6 @@ impl<F: FnMut() -> u64> RandomSource for FromFn<F> {
 }
 
 /// [`CommonStatsRng::uniform`] on any source.
-#[cfg(feature = "dist")]
 #[inline]
 pub(crate) fn uniform<R: RandomSource + ?Sized>(rng: &mut R) -> f64 {
     plus_half(rng.next_u32().into()) * (1.0 / 4_294_967_296.0)
@@ -239,7 +239,6 @@ pub(crate) fn tail_uniform<R: RandomSource + ?Sized>(rng: &mut R) -> (bool, f64)
 /// [`uniform`]'s grid, and within 2⁻¹⁰ of 0 or 1 (1 draw in 512) a second word
 /// splits its cell, so both ends resolve to 2⁻⁶⁵. A cell keeps its probability, so the law is
 /// exact; a probability `P` inside is off by at most 2⁻³²/`P`, 2.4e-7, relative.
-#[cfg(feature = "dist")]
 #[inline]
 pub(crate) fn uniform_fine_ends<R: RandomSource + ?Sized>(rng: &mut R) -> (bool, f64) {
     let w = rng.next_u32();
@@ -250,7 +249,6 @@ pub(crate) fn uniform_fine_ends<R: RandomSource + ?Sized>(rng: &mut R) -> (bool,
     }
 }
 
-#[cfg(feature = "dist")]
 #[cold]
 #[inline(never)]
 fn split_cell<R: RandomSource + ?Sized>(rng: &mut R, w: u32) -> (bool, f64) {
@@ -262,12 +260,10 @@ fn split_cell<R: RandomSource + ?Sized>(rng: &mut R, w: u32) -> (bool, f64) {
 pub(crate) const TWO_M52: f64 = f64::EPSILON;
 
 /// 2⁻⁶⁴.
-#[cfg(feature = "dist")]
 const TWO_M64: f64 = pow2(-64);
 
 /// `m + ½`, exact, for `m < 2⁵²`: the bits of `2⁵² + m`, less `2⁵² − ½`. Not `m as f64 + 0.5`: on
 /// x86 that is `cvtsi2sd`, which also waits for the old value of its register, here the last draw.
-#[cfg(feature = "dist")]
 #[inline(always)]
 pub(crate) fn plus_half(m: u64) -> f64 {
     const TWO52: f64 = pow2(52);
@@ -285,7 +281,6 @@ pub(crate) fn uniform64_of(w: u64) -> f64 {
 }
 
 /// The mapping behind [`tail_uniform`], on an explicit word.
-#[cfg(feature = "dist")]
 #[inline]
 pub(crate) fn tail_uniform_of(w: u64) -> (bool, f64) {
     let upper = w >> 63 == 1;

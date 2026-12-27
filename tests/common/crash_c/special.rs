@@ -407,6 +407,48 @@ pub(super) fn special_gamma(c: &mut Ctx) {
             },
         );
     }
+    // The switch points of `logit` and the ends of both ranges.
+    let ps = [
+        0.0,
+        5e-324,
+        1e-300,
+        0.25 - EPS / 8.0,
+        0.25,
+        0.5,
+        0.75,
+        0.75 + EPS / 2.0,
+        1.0 - EPS / 2.0,
+        1.0,
+    ];
+    cl(
+        c,
+        "logit over the sorted grid".into(),
+        || ps.map(logit),
+        |v| nondecr(v),
+    );
+    let xs = [
+        f64::NEG_INFINITY,
+        -f64::MAX,
+        -746.0,
+        -745.0,
+        -710.0,
+        -708.0,
+        -1.0,
+        -5e-324,
+        0.0,
+        5e-324,
+        1.0,
+        37.0,
+        710.0,
+        f64::MAX,
+        INF,
+    ];
+    cl(
+        c,
+        "logistic over the sorted grid".into(),
+        || xs.map(logistic),
+        |v| nondecr(v),
+    );
 }
 
 pub(super) fn special_incgamma(c: &mut Ctx) {

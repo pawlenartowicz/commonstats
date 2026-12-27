@@ -7,6 +7,53 @@
 //! `GofH::Ks`, the one-sample Kolmogorov–Smirnov test against a distribution,
 //! takes any `ContinuousCdf`, and the feature adds the ready-made ones.
 //!
+//! ## Choosing a test
+//!
+//! | Question | Data | Fit and hypothesis |
+//! |---|---|---|
+//! | Do the means differ? | two groups | [`TwoSample::fit`], [`TwoSampleH::Mean`] with [`VarAssumption::Welch`], which does not assume equal variances |
+//! | Does one group tend to have larger values? | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::Auto`]: Brunner–Munzel when both groups have at least 10 values and do not separate completely, else Mann–Whitney |
+//! | The same, at a level such as 0.001 with small groups | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::MannWhitney`] |
+//! | Does the mean difference differ from 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::Mean`] |
+//! | Do the differences tend to one side of 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] |
+//!
+//! ```
+//! use commonstats::htest::*;
+//!
+//! let a = [5.1, 4.9, 6.2, 5.5, 5.8];
+//! let b = [6.1, 5.9, 7.0, 6.5, 6.8];
+//! let two = TwoSample::fit(&a, &b)?;
+//! let (side, method) = (Sidedness::TwoSided, Method::Analytic);
+//!
+//! let means = two.test(TwoSampleH::Mean { var: VarAssumption::Welch }, side, method)?;
+//! assert!((means.p_value - 0.015_578_914_185_812_5).abs() < 1e-14); // R: t.test(a, b)
+//!
+//! // Fewer than 10 values in a group, so `Auto` runs Mann–Whitney.
+//! let ranks = two.test(TwoSampleH::Rank { method: RankMethod::Auto }, side, method)?;
+//! assert_eq!(ranks.rank_method, Some(RankMethod::MannWhitney));
+//! assert!((ranks.p_value - 8.0 / 252.0).abs() < 1e-15); // R: wilcox.test(a, b)
+//!
+//! let before = [1.0, 2.5, 3.0, 4.5, 5.0, 6.0, 7.5, 8.0];
+//! let after = [1.0, 1.5, 3.5, 2.5, 5.0, 3.0, 6.0, 8.5];
+//! let pairs = OneSample::fit_paired(&before, &after)?;
+//! let signed = pairs.test(OneSampleH::SignedRank { mu0: 0.0 }, side, method)?;
+//! assert!((signed.p_value - 7.0 / 32.0).abs() < 1e-15); // R: wilcox.test(before, after, paired = TRUE)
+//! # Ok::<(), commonstats::StatError>(())
+//! ```
+//!
+//! ## Coming from R or SciPy
+//!
+//! | Their call | The call here | What differs here |
+//! |---|---|---|
+//! | R `wilcox.test(a, b)` | [`TwoSampleH::Rank`] with [`RankMethod::MannWhitney`] | R uses the normal approximation when a group has 50 values or more. Where the p here is computed exactly, it equals R's with `exact = TRUE`. |
+//! | SciPy `mannwhitneyu(a, b)` | [`TwoSampleH::Rank`] with [`RankMethod::MannWhitney`] | SciPy uses the normal approximation with ties, or when both groups have more than 8 values. |
+//! | SciPy `brunnermunzel(a, b)` | [`TwoSampleH::Rank`] with [`RankMethod::BrunnerMunzel`] | The statistic has the opposite sign: here it is positive when `a` tends to have larger values. |
+//! | R `wilcox.test(a, b, paired = TRUE)` | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] | Zero differences are treated the same. R uses the normal approximation from 50 pairs. It ranks the rounded differences, so equal differences of decimal data, such as 0.3 − 0.1 and 0.2, can miss their tie. |
+//! | SciPy `wilcoxon(a, b)` | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] | SciPy drops zero differences by default, and for a two-sided test it reports the smaller of W⁺ and W⁻. Here zeros keep their place in the ranking, and the statistic is W⁺. |
+//! | SciPy `ttest_ind(a, b)` | [`TwoSampleH::Mean`] | SciPy's default is Student's t. Here [`VarAssumption::default`] is Welch, as in R's `t.test`. |
+//!
+//! ## What the accuracy table covers
+//!
 //! The table below covers the null distributions of the rank-sum and
 //! Kolmogorov–Smirnov p-values: the exact Mann–Whitney U and two-sample
 //! Smirnov D without ties, and the one-sample D⁺ and D under `KsExact::Auto`.
@@ -17,7 +64,8 @@
 //! Speed exception for the rank-sum p-value with ties, where it comes from a
 //! Fourier inversion (rule in the docs of [`TwoSample::test`]): the absolute error
 //! is below 1e-14, so the relative error is above 1e-12 for small p, up to 1e-5 at
-//! p = 1e-9.
+//! p = 1e-9. For the largest samples the ranks are rounded, and it is an
+//! approximation.
 //!
 //! <!-- accuracy:begin -->
 //! ## Accuracy
@@ -26,14 +74,16 @@
 //!
 //! | Function | bulk / all |
 //! |---|---|
-//! | `RankSum exact: P(U ≤ k)` | 1.1e-16 / 1.1e-16 |
-//! | `RankSum exact: P(U > k)` | 1.1e-16 / 1.1e-16 |
+//! | `Mann–Whitney exact: P(U ≤ k)` | 3.6e-14 / 3.6e-14 |
+//! | `Mann–Whitney exact: P(U > k)` | 7.8e-14 / 7.8e-14 |
 //! | `TwoSampleH::Ks: P(D > k/lcm(m, n))` | 9.2e-15 / 9.2e-15 |
 //! | `Kolmogorov limit: P(K > z)` | 1.1e-15 / 1.9e-14 |
 //! | `GofH::Ks one-sided: P(D⁺ ≥ d)` | 8.6e-16 / 2.3e-15 |
-//! | `GofH::Ks two-sided: P(D ≥ d)` | 8.0e-16 / 2.9e-15 |
+//! | `GofH::Ks two-sided: P(D ≥ d)` | 1.7e-13 / 1.8e-13 |
 //!
+//! - Exception for `Mann–Whitney exact` when `min(m, n) >= 22 and m + n >= 58 and U within 3.3 sd of its mean and p < 0.1`: speed exception, p is ½ less a Fourier sum with an absolute error of about 1e-16; counting takes 2 to 20 times longer (worst relative error 7.8e-14 over 10 rows, 6.2e-13 over 264,000 other points).
 //! - Exception for `GofH::Ks one-sided: P(D⁺ ≥ d)` when `n == 32 and x / scale < 0.01`: the sf steps backwards by one ulp between neighbouring points near sf 0.99 at n = 32, x = 7.8e-3 (libm build only) (1 point).
+//! - Exception for `GofH::Ks two-sided: P(D ≥ d)` when `n >= 12 and n·d² < 3.7 and p < 0.015`: speed exception, p is 1 − cdf there and the cdf comes from stored series; the exact matrix costs 14 to 230 times more at n = 17 to 80 (worst relative error 1.8e-13 over 7 rows, 3.4e-13 over 1.3 million random points).
 //! <!-- accuracy:end -->
 mod anova;
 mod chi2;
@@ -44,6 +94,7 @@ mod fisher;
 mod gof;
 mod ks;
 mod logistic;
+mod mann_whitney_table;
 mod ols;
 mod one_sample;
 mod padjust;
@@ -51,10 +102,19 @@ mod perm;
 mod proportion;
 mod rank;
 mod rank_few;
+mod rank_fourier;
 mod rank_ties;
 pub(crate) mod rankcor;
+mod rankcor_count;
+mod rankcor_ties;
 mod result;
 mod scale;
+mod signed_rank;
+mod signed_rank_table;
+mod spearman_fit_table;
+mod spearman_table;
+mod steps;
+mod stored_p;
 mod tails;
 mod two_sample;
 
@@ -69,7 +129,7 @@ pub use one_sample::{OneSample, OneSampleH};
 pub use padjust::p_adjust_bh;
 pub use proportion::{Proportion, ProportionH};
 pub use result::{Ci, EffectKind, EffectSize, Group, Method, PermInfo, TestResult};
-pub use two_sample::{TwoSample, TwoSampleH, VarAssumption};
+pub use two_sample::{RankMethod, TwoSample, TwoSampleH, VarAssumption};
 
 /// The null distributions behind the rank-sum, Kolmogorov–Smirnov, Spearman
 /// and Kendall p-values, at given sizes and without data, for
@@ -80,7 +140,7 @@ pub mod null {
     use crate::Sidedness;
 
     /// `P(U ≤ k)` of the Mann–Whitney U of samples of sizes `m` and `n` with
-    /// no ties: the `Less` p-value of `TwoSampleH::RankSum` at `U = k`.
+    /// no ties: the `Less` p-value of `RankMethod::MannWhitney` at `U = k`.
     pub fn mann_whitney_cdf(k: f64, m: usize, n: usize) -> f64 {
         super::rank::rank_sum_p(k, m, n, &[], Sidedness::Less)
     }

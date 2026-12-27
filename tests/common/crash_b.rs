@@ -316,6 +316,23 @@ fn srange(c: &mut Ctx, k: f64, df: f64) -> Option<CD> {
         lns: Some(Box::new(move |x| d.ln_sf(x))),
     })
 }
+/// `d.loc_scale(loc, scale)` of a `d` named `l`.
+fn rescaled<T: Cont + Copy + 'static>(
+    c: &mut Ctx,
+    l: &str,
+    d: Result<T, StatError>,
+    loc: f64,
+    scale: f64,
+) -> Option<CD> {
+    let l = format!("{l}?.loc_scale({}, {})", lit(loc), lit(scale));
+    let d = ctor(c, &l, || d?.loc_scale(loc, scale))?;
+    Some(CD {
+        l: l + "?",
+        d: Box::new(d),
+        lnc: Some(Box::new(move |x| d.ln_cdf(x))),
+        lns: Some(Box::new(move |x| d.ln_sf(x))),
+    })
+}
 fn poisson(c: &mut Ctx, l: f64) -> Option<DD> {
     dplain(c, format!("Poisson::new({})", lit(l)), || Poisson::new(l))
 }
@@ -1148,6 +1165,8 @@ fn b2_special(c: &mut Ctx) {
         ("gamma", sp::gamma),
         ("ln_gamma", sp::ln_gamma),
         ("digamma", sp::digamma),
+        ("logit", sp::logit),
+        ("logistic", sp::logistic),
     ] {
         call(
             c,
@@ -2494,6 +2513,24 @@ fn b8_other(c: &mut Ctx) {
     }
 }
 
+fn b8_loc_scale(c: &mut Ctx) {
+    for &s in &G7 {
+        for loc in [0.0, -1.0, 1e300, -MAX] {
+            let ds = [
+                rescaled(c, "StudentT::new(1.5)", StudentT::new(1.5), loc, s),
+                rescaled(c, "Gamma::new(2.5, 1.0)", Gamma::new(2.5, 1.0), loc, s),
+                rescaled(c, "Beta::new(2.0, 3.0)", Beta::new(2.0, 3.0), loc, s),
+            ];
+            for d in ds.into_iter().flatten() {
+                let near = [-2.0, 0.0, 0.3, 1.0 - 1e-6, 1.0, 40.0].map(|z| loc + s * z);
+                cont_suite(c, &d, &REAL, &PS);
+                cont_suite(c, &d, &near, &PS);
+                nan_suite(c, &d);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- B9 slice statistics
 
 const X0: [f64; 8] = [0.5, -1.0, 2.0, 3.5, -0.25, 4.0, 1.0, -2.5];
@@ -2993,5 +3030,6 @@ pub const FAMILIES: &[Family] = &[
     ("b8_beta", b8_beta),
     ("b8_f", b8_f),
     ("b8_other", b8_other),
+    ("b8_loc_scale", b8_loc_scale),
     ("b9", b9),
 ];

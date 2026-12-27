@@ -61,7 +61,7 @@
 //! let g1 = [89., 88., 97., 92.];
 //! let g2 = [84., 79., 81., 83.];
 //! let fit = TwoSample::fit(&g1, &g2).unwrap();
-//! let h = TwoSampleH::MeanDiff { var: VarAssumption::Welch };
+//! let h = TwoSampleH::Mean { var: VarAssumption::Welch };
 //! let r = fit.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
 //! assert!(r.p_value < 0.05);
 //! ```
@@ -75,6 +75,11 @@ extern crate alloc;
 // (HashSet, println!); doctests and `tests/` are separate crates and get it for free.
 #[cfg(any(test, feature = "std"))]
 extern crate std;
+
+/// The code blocks of `README.md`, run as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 pub mod accum;
 mod dd;
@@ -97,11 +102,11 @@ pub use sidedness::Sidedness;
 
 pub use descriptive::{
     Ddof, Describe, count, cov, describe, kendall_tau, kurtosis_excess, max, mean, median, min,
-    pearson, range, sd, skewness, spearman, sum, var,
+    pearson, quantile, range, sd, skewness, spearman, sum, var,
 };
 pub use htest::{
     Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Gof, GofH,
     Group, Groups, GroupsH, KsExact, Logistic, LogisticH, Method, Ols, OlsH, OneSample, OneSampleH,
-    PermInfo, Proportion, ProportionH, Table, TableH, TestResult, TwoSample, TwoSampleH,
-    VarAssumption, p_adjust_bh,
+    PermInfo, Proportion, ProportionH, RankMethod, Table, TableH, TestResult, TwoSample,
+    TwoSampleH, VarAssumption, p_adjust_bh,
 };

@@ -7,17 +7,49 @@
 
 **Everyday statistics, accurate over the whole f64 range: descriptives, classical tests, distributions, density, transforms and resampling.**
 
-Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. Avoids usull 'extreme' values inaccuracies. Speed usually match or beats other packages. Build for WASM. See the [accuracy summary](accuracy_summary.md).
+Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. It avoids the usual inaccuracies at extreme values. Its speed usually matches or beats other packages. Built for WASM. See the [accuracy summary](accuracy_summary.md).
+
+## Features
+
+### Separate fit and inference layers
+
+`fit` checks and stores the data. `test`, `ci` and `effect_size` read from the fit, so one fit answers all of them:
+
+```rust
+use commonstats::htest::*;
+
+let a = [5.1, 4.9, 6.2, 5.5, 5.8];
+let b = [6.1, 5.9, 7.0, 6.5, 6.8];
+let fit = TwoSample::fit(&a, &b).unwrap();
+let h = TwoSampleH::Mean { var: VarAssumption::Welch };
+
+let result = fit.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
+let ci = fit.ci(h, 0.95).unwrap();
+let d = fit.effect_size(h, EffectKind::Default).unwrap(); // Cohen's d
+println!("t = {}, p = {}", result.statistic, result.p_value);
+println!("95% CI [{}, {}], d = {}", ci.lower, ci.upper, d.value);
+
+// The same test with a permutation p-value, from 9999 label shuffles, the observed split included.
+let perm = Method::Permutation { n_perm: 9999, seed: 42 };
+let r = fit.test(h, Sidedness::TwoSided, perm).unwrap();
+println!("permutation p = {}", r.p_value);
+```
+
+The [crate guide](Documentation/rust/README.md) lists which tests have a permutation p-value, a confidence interval and an effect size.
+
+### Automatic method selection
+
+P-values of the rank, correlation and Kolmogorov–Smirnov tests are exact where the computation is short and approximate elsewhere, with the error in the docs. For two groups, `RankMethod::Auto` uses Brunner–Munzel when both have at least 10 values and do not separate completely, otherwise Mann–Whitney. `TestResult::rank_method` names the test that ran. Either test can also be chosen by name.
 
 ## What's in it
 
 ### **Descriptives**
 
-mean, variance, median, skewness, kurtosis, covariance, correlation (Pearson, Spearman, Kendall).
+mean, variance, median, quantiles, skewness, kurtosis, covariance, correlation (Pearson, Spearman, Kendall).
 
 ### **Hypothesis tests** 
 
-t-tests (one-sample, two-sample, Welch, paired), F-test of two variances, one-way ANOVA, rank tests (Mann–Whitney, Brunner–Munzel), Kolmogorov–Smirnov (one- and two-sample), D'Agostino's skewness test, χ² tests (independence, goodness of fit), Fisher's exact test, exact binomial test, correlation tests (Pearson, Spearman, Kendall), linear regression (OLS: coefficient t-tests and the partial F of a set of columns) and logistic regression (score test of an added column). Tests are one- or two-sided and come with effect sizes and confidence intervals, where these apply. Benjamini–Hochberg adjusted p-values are also included. Fit the data once, then ask the fit for a test, a confidence interval or an effect size.
+t-tests (one-sample, two-sample, Welch, paired), F-test of two variances, one-way ANOVA, rank tests (Wilcoxon signed-rank, Mann–Whitney, Brunner–Munzel), Kolmogorov–Smirnov (one- and two-sample), D'Agostino's skewness test, χ² tests (independence, goodness of fit), Fisher's exact test, exact binomial test, correlation tests (Pearson, Spearman, Kendall), linear regression (OLS: coefficient t-tests and the partial F of a set of columns) and logistic regression (score test of an added column). Tests are one- or two-sided and come with effect sizes and confidence intervals, where these apply. Benjamini–Hochberg adjusted p-values are also included.
 
 ### **Linear algebra** 
 
@@ -25,7 +57,7 @@ least squares with rank detection, residuals and the coefficient covariance; Cho
 
 ### **Distributions** 
 
-(feature `dist`) continuous and discrete distributions with CDF, quantile, density and sampling, from the built-in seeded generator or any other (`rng::RandomSource`, `rng::from_fn`).
+(feature `dist`) continuous and discrete distributions with CDF, quantile, density and sampling, a location and scale for every continuous one (`.loc_scale(loc, scale)`), from the built-in seeded generator or any other (`rng::RandomSource`, `rng::from_fn`).
 
 ### **Density**
 
@@ -61,32 +93,6 @@ commonstats = { version = "0.5", features = ["bit-parity"] }
 ```
 
 By default (std), float math uses the host's math library: faster (exp about 2x, pow about 4x on x86_64 Linux), but results may differ between hosts by about an ulp. bit-parity uses libm everywhere for the same bits on every host. It takes priority over std for the whole build, so libraries should leave the choice to the final application. Without std, use default-features = false. Float math then uses libm.
-
-## Example
-
-```rust
-use commonstats::htest::*;
-use commonstats::mean;
-
-let a = [5.1, 4.9, 6.2, 5.5, 5.8];
-let b = [6.1, 5.9, 7.0, 6.5, 6.8];
-let m = mean(&a).unwrap();
-let fit = TwoSample::fit(&a, &b).unwrap();
-let h = TwoSampleH::MeanDiff { var: VarAssumption::Welch };
-let result = fit.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
-let ci = fit.ci(h, 0.95).unwrap();
-let d = fit.effect_size(h, EffectKind::Default).unwrap(); // Cohen's d
-println!("mean {m}, t = {}, p = {}", result.statistic, result.p_value);
-println!("95% CI [{}, {}], d = {}", ci.lower, ci.upper, d.value);
-```
-
-The same test takes its p-value from 9999 label shuffles (the observed split included) instead of the t distribution:
-
-```rust
-let perm = Method::Permutation { n_perm: 9999, seed: 42 };
-let r = fit.test(h, Sidedness::TwoSided, perm).unwrap();
-println!("permutation p = {}", r.p_value);
-```
 
 ## Documentation
 

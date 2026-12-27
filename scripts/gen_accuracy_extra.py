@@ -4,10 +4,11 @@
 # dependencies = ["mpmath"]
 # ///
 """Write tests/fixtures/accuracy_extra.json: reference points, in the format of the other accuracy_*.json files,
-for the functions the sampled set has no rows for: `logsumexp` and the moments of the distributions. Each truth is
-the closed form evaluated in mpmath at 400 digits, written to 20 significant digits (about 1 ulp of f64 or better).
-`k` = Σ|θ·∂f/∂θ| over the real-valued inputs (integer parameters are exact), the condition scale the pass rule
-uses. Inputs are seeded and fixed.
+for the functions the sampled set has no rows for: `logsumexp`, `logit`, `logistic`, the moments of the distributions and
+`loc_scale`.
+Each truth is the closed form evaluated in mpmath at 400 digits (`loc_scale` at 60), written to 20 significant digits
+(about 1 ulp of f64 or better). `k` = Σ|θ·∂f/∂θ| over the real-valued inputs (integer parameters are exact), the
+condition scale the pass rule uses. Inputs are seeded and fixed.
 
     uv run scripts/gen_accuracy_extra.py
 """
@@ -141,6 +142,68 @@ EDGES = [("normal", [0.0, 1e200]), ("normal", [0.0, 1e-170]), ("chisquared", [1.
 DRAWS = 20
 
 
+def _t_tail(nu, z):
+    p = mp.betainc(nu / 2, mp.mpf(1) / 2, 0, nu / (nu + z**2), regularized=True) / 2
+    return (p, 1 - p) if z < 0 else (1 - p, p)
+
+
+# name: (`(cdf, sf)` and log density of the wrapped type at z, seeded draw of its parameters, seeded draw of z)
+RESCALED = {
+    "studentt_ls": (_t_tail,
+                    lambda nu, z: mp.loggamma((nu + 1) / 2) - mp.loggamma(nu / 2) - mp.log(nu * mp.pi) / 2
+                    - (nu + 1) / 2 * mp.log1p(z**2 / nu),
+                    lambda r: [10 ** r.uniform(-0.3, 3)], lambda r, a: r.choice([-1, 1]) * 10 ** r.uniform(-2, 1.5)),
+    "weibull_ls": (lambda k, lam, z: (-mp.expm1(-(z / lam)**k), mp.exp(-(z / lam)**k)),
+                   lambda k, lam, z: mp.log(k / lam) + (k - 1) * mp.log(z / lam) - (z / lam)**k,
+                   lambda r: [10 ** r.uniform(-0.3, 1), 10 ** r.uniform(-2, 2)],
+                   lambda r, a: a[1] * (10 ** r.uniform(-3, 2)) ** (1 / a[0])),
+    "gamma_ls": (lambda a, b, z: (mp.gammainc(a, 0, b * z, regularized=True),
+                                  mp.gammainc(a, b * z, mp.inf, regularized=True)),
+                 lambda a, b, z: a * mp.log(b) + (a - 1) * mp.log(z) - b * z - mp.loggamma(a),
+                 lambda r: [10 ** r.uniform(-0.3, 3), 10 ** r.uniform(-2, 2)],
+                 lambda r, a: a[0] / a[1] * 10 ** (r.uniform(-1, 1) / (1 + a[0] ** 0.5 / 4))),
+    "beta_ls": (lambda a, b, z: (mp.betainc(a, b, 0, z, regularized=True),
+                                 mp.betainc(b, a, 0, 1 - z, regularized=True)),
+                lambda a, b, z: (a - 1) * mp.log(z) + (b - 1) * mp.log1p(-z) - mp.log(mp.beta(a, b)),
+                lambda r: [10 ** r.uniform(-0.3, 1.5), 10 ** r.uniform(-0.3, 1.5)],
+                lambda r, a: 0.9 * 10 ** r.uniform(-3, 0)),
+}
+
+
+def rescaled():
+    """`D.loc_scale(loc, scale)` as `<type>_ls`, parameters those of D, then loc and scale."""
+    r = random.Random(20261229)
+    out = []
+    for ty, (tails, log_pdf, shapes, draw_z) in RESCALED.items():
+        forms = {
+            "cdf": lambda *v: tails(*v[:-3], (v[-1] - v[-3]) / v[-2])[0],
+            "sf": lambda *v: tails(*v[:-3], (v[-1] - v[-3]) / v[-2])[1],
+            "log_density": lambda *v: log_pdf(*v[:-3], (v[-1] - v[-3]) / v[-2]) - mp.log(v[-2]),
+        }
+        ln = lambda p, q: mp.log(p) if p < 0.5 else mp.log1p(-q)
+        forms["ln_cdf"] = lambda *v: ln(forms["cdf"](*v), forms["sf"](*v))
+        forms["ln_sf"] = lambda *v: ln(forms["sf"](*v), forms["cdf"](*v))
+        forms["pdf"] = lambda *v: mp.exp(forms["log_density"](*v))
+        for i in range(2 * DRAWS):
+            a = shapes(r)
+            loc, scale = r.uniform(-1e3, 1e3), 10 ** r.uniform(-3, 3)
+            z = draw_z(r, a)
+            # Every other Beta point is 1e-8 to 0.1 of the scale below the upper end, where the density is not checked.
+            near_end = ty == "beta_ls" and i % 2 == 1
+            if near_end:
+                z = 1 - 10 ** r.uniform(-8, -1)
+            x = loc + scale * z
+            xs = [mp.mpf(v) for v in [*a, loc, scale, x]]
+            for m in ["cdf", "sf", "ln_cdf", "ln_sf"] + ([] if near_end else ["pdf", "log_density"]):
+                with mp.workdps(60):
+                    v = forms[m](*xs)
+                    k = cond(forms[m], xs, [True] * len(xs))
+                cap = m.startswith("l") and abs(v) > 1 and v > -708
+                out.append({"fn": f"{ty}.{m}", "params": [arg(v_) for v_ in [*a, loc, scale]], "x": arg(x),
+                            "truth": digits20(v), "k": repr(float(k)), "cap": bool(cap), "regime": "loc_scale"})
+    return out
+
+
 def moments():
     r = random.Random(20261222)
     cases = [(ty, draw(r)) for ty, (_, _, _, draw) in TYPES.items() for _ in range(DRAWS)] + EDGES
@@ -177,8 +240,31 @@ def logsumexp():
     return out
 
 
+def log_odds():
+    r = random.Random(20261226)
+    logit = [r.uniform(0.45, 0.55) for _ in range(50)]
+    logit += [r.uniform(0.01, 0.99) for _ in range(50)]
+    logit += [10 ** r.uniform(-307, -2) for _ in range(50)]
+    logit += [1 - 10 ** r.uniform(-15.9, -2) for _ in range(50)]
+    logistic = [r.uniform(-708, 40) for _ in range(100)] + [r.uniform(-745, -708.4) for _ in range(50)]
+    out = []
+    for fn, xs in [("logit", logit), ("logistic", logistic)]:
+        for x in xs:
+            t = mp.mpf(x)
+            if fn == "logit":
+                v, k = mp.log(t / (1 - t)), 1 / (1 - t)
+            else:
+                v = 1 / (1 + mp.exp(-t))
+                k = abs(t) * v * (1 - v)
+            out.append({"fn": fn, "params": [], "x": repr(x), "truth": digits20(v), "k": repr(float(k)),
+                        "cap": False, "regime": "log_odds"})
+    return out
+
+
 def main():
     pts = logsumexp() + moments()
+    pts += log_odds()
+    pts += rescaled()
     OUT.write_text("[\n" + ",\n".join(json.dumps(p) for p in pts) + "\n]\n")
     print(f"{OUT.name}: {len(pts)} entries")
 

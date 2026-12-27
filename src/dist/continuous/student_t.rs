@@ -11,7 +11,7 @@ use crate::special::student;
 
 /// Student's t distribution with `df` degrees of freedom.
 ///
-/// Convention: standard (location 0, scale 1). Mean defined for `df>1`,
+/// Convention: standard (location 0, scale 1); [`ContinuousDensity::loc_scale`] gives the others. Mean defined for `df>1`,
 /// variance `df>2`, skewness `df>3`, excess kurtosis `df>4`. The cdf and sf take
 /// finite sums at whole `df ≤ 50` (even `df` for `|x| < 1e6`, odd `df > 1` for
 /// `|x| < 2`), elsewhere a series in `df/(df + x²)` or an expansion in `erfc`, and

@@ -4,8 +4,8 @@
 use commonstats::htest::null;
 use commonstats::resample::draw_permutation;
 use commonstats::{
-    Bivariate, BivariateH, CorMethod, EffectKind, Method, Sidedness, StatError, TestResult,
-    kendall_tau, spearman,
+    Bivariate, BivariateH, CorMethod, EffectKind, Method, RankMethod, Sidedness, StatError,
+    TestResult, TwoSample, TwoSampleH, kendall_tau, spearman,
 };
 use serde::Deserialize;
 
@@ -50,16 +50,13 @@ fn exact_cdf(n: usize, half: &[u64]) -> Vec<f64> {
 fn spearman_exact_null() {
     let mut points = 0;
     for (n, half) in load::<Null>("rankcor_null").spearman_counts {
-        if n > 14 {
-            continue;
-        }
         for (q, want) in exact_cdf(n, &half).into_iter().enumerate() {
             let got = null::spearman_cdf(q as f64, n);
             assert_close(&format!("n {n} q {q}"), got, want, rel(3e-16));
             points += 1;
         }
     }
-    assert_eq!(points, 1831);
+    assert_eq!(points, 7332);
 }
 
 #[test]
@@ -74,42 +71,51 @@ fn spearman_corrected_tail_matches_mpmath() {
         let tol = (1e-14 + f64::EPSILON * t2).min(1e-12);
         assert_close(&format!("n {n} q {q}"), got, want, rel(tol));
     }
-    assert_eq!(rows.len(), 148);
+    assert_eq!(rows.len(), 129);
 }
 
-/// The bounds of the table in `Bivariate::test`: the largest error of the
-/// two-sided p, relative to the exact one, over the p at or above each level.
-/// Below 1e-6 the p is never too large, and that of a perfect order is exact.
+/// Exact counts at n = 21 to 24 and simulated tails at n = 30 to 200, the
+/// latter within 4 of their standard errors more. A perfect order is exact.
+/// The counts come from a matrix permanent, the tails from importance sampling
+/// with a fixed seed; no script here makes the file again.
 #[test]
-fn spearman_corrected_tail_error_against_exact() {
-    let counts = load::<Null>("rankcor_null").spearman_counts;
-    for (n, bound) in [
-        (15, [0.0039, 0.0072, 0.080, 0.44, 0.80, 0.99]),
-        (16, [0.0041, 0.0082, 0.070, 0.38, 0.74, 0.96]),
-        (17, [0.0041, 0.0075, 0.062, 0.34, 0.69, 0.92]),
-        (18, [0.0040, 0.0067, 0.057, 0.31, 0.64, 0.88]),
-        (19, [0.0039, 0.0057, 0.053, 0.28, 0.59, 0.84]),
-        (20, [0.0037, 0.0046, 0.050, 0.26, 0.55, 0.80]),
+fn spearman_fitted_tail_error() {
+    let rows = load::<Vec<(usize, f64, f64, f64)>>("spearman_tail");
+    for &(n, q, want, se) in &rows {
+        let off = (null::spearman_cdf(q, n) / want - 1.0).abs();
+        let bounds = [
+            (1e-3, 3e-4),
+            (1e-4, 9e-4),
+            (1e-6, 2e-3),
+            (1e-8, 4e-3),
+            (1e-10, 0.012),
+            (1e-12, 0.25),
+        ];
+        let bound = match bounds.iter().find(|b| want >= b.0) {
+            _ if q == 0.0 => 1e-15,
+            Some(b) => b.1,
+            None => 1.0,
+        };
+        assert!(off <= bound + 4.0 * se, "n {n} q {q} p {want:e}: {off:e}");
+    }
+    assert_eq!(rows.len(), 180);
+}
+
+/// p falls as the statistic moves outwards, over the whole lattice and in the
+/// far tail of large samples.
+#[test]
+fn spearman_p_is_monotone() {
+    for n in [
+        20, 21, 22, 25, 30, 40, 60, 100, 170, 200, 1000, 30_000, 1_000_000,
     ] {
-        let (_, half) = counts.iter().find(|c| c.0 == n).unwrap();
-        let mut worst = [0.0f64; 6];
-        for (q, p) in exact_cdf(n, half).into_iter().enumerate() {
-            let ratio = null::spearman_cdf(q as f64, n) / p;
-            let e = (ratio - 1.0).abs();
-            if q == 0 {
-                assert!(e < 1e-15, "n {n}: perfect order off by {e:e}");
-            }
-            if 2.0 * p < 1e-6 {
-                assert!(ratio < 1.0 + 1e-15, "n {n} q {q}: p too large, {ratio}");
-            }
-            for (w, level) in worst.iter_mut().zip([1e-2, 1e-3, 1e-4, 1e-6, 1e-8, 1e-10]) {
-                if (level..=0.5).contains(&(2.0 * p)) || p > 0.5 {
-                    *w = w.max(e);
-                }
-            }
-        }
-        for (w, b) in worst.iter().zip(bound) {
-            assert!(*w <= b, "n {n}: {worst:?}");
+        let m = n as f64;
+        let half = ((m * m * m - m) / 12.0).floor();
+        let steps = half.min(20_000.0);
+        let mut last = null::spearman_cdf(0.0, n);
+        for i in 1..=steps as usize {
+            let p = null::spearman_cdf((half * i as f64 / steps).round(), n);
+            assert!(p >= last && p < 0.6, "n {n} step {i}: {last:e} {p:e}");
+            last = p;
         }
     }
 }
@@ -169,31 +175,36 @@ fn samples_match_the_definitions() {
                 [1.0, c.tau]
             );
         }
+        let (s, pa, pb) = all_pairs(&c.a, &c.b);
+        assert_eq!(s, c.s, "{l}");
+        let tied = pa.min(pb) < n * (n - 1.0) / 2.0;
+        // From the Pearson curve in mpmath, p down to 1e-40; the kurtosis, a
+        // difference from 3, moves it by z⁴ times its error. Without ties one
+        // rounding of t moves the tail by t² ε.
+        let curve = l.starts_with("ties, n") && n >= 60.0;
         for (i, side) in SIDES.into_iter().enumerate() {
             let r = sp.test(BivariateH::Zero, side, AN).unwrap();
             assert_eq!((r.df, r.df2, r.side), (Some(n - 2.0), None, side), "{l}");
-            // The documented way to SciPy's p, which R and SciPy give with ties.
-            #[cfg(feature = "dist")]
-            if l.starts_with("ties") && side == Sidedness::TwoSided {
-                use commonstats::dist::{ContinuousCdf, StudentT};
-                let t = StudentT::new(r.df.unwrap()).unwrap();
-                assert_close(l, 2.0 * t.sf(r.statistic.abs()), r.p_value, rel(1e-14));
-            }
             if t.is_infinite() {
                 assert_eq!(r.statistic, t, "{l}");
             } else {
                 assert_close(l, r.statistic, t, rel(2e-15));
             }
             let label = format!("{l}: spearman {side:?}");
-            // One rounding of t moves the tail by t² ε.
-            let tol = (1e-14 + f64::EPSILON * t * t).min(1e-12);
+            let tol = match l.as_str() {
+                // Too many arrangements to count: the approximation, against the
+                // exact p.
+                "ties, n 30, 4 levels" => 0.1,
+                _ if curve => 1e-12,
+                _ if !tied => (1e-14 + f64::EPSILON * t * t).min(1e-12),
+                _ => 1e-14,
+            };
             assert_close(&label, r.p_value, c.spearman_p[i], rel(tol));
             let r = ke.test(BivariateH::Zero, side, AN).unwrap();
             assert_eq!((r.statistic, r.df2, r.side), (c.s, None, side), "{l}");
             assert!(r.df.is_none());
             let label = format!("{l}: kendall {side:?}");
-            // At heavy ties z is 18, and a tail has the condition z².
-            let tol = if l.starts_with("heavy") { 1e-13 } else { 1e-14 };
+            let tol = if curve { 1e-12 } else { 1e-14 };
             assert_close(&label, r.p_value, c.kendall_p[i], rel(tol));
         }
         for &(level, lower, upper) in &c.ci {
@@ -284,6 +295,257 @@ fn kendall_counts_match_all_pairs() {
     }
 }
 
+fn p(a: &[f64], b: &[f64], m: CorMethod, side: Sidedness) -> f64 {
+    test(a, b, m, side, AN).p_value
+}
+
+/// The values 0, 1, … repeated by the group sizes.
+fn grouped(sizes: &[usize]) -> Vec<f64> {
+    let of = |(i, &t): (usize, &usize)| std::iter::repeat_n(i as f64, t);
+    sizes.iter().enumerate().flat_map(of).collect()
+}
+
+fn negated(v: &[f64]) -> Vec<f64> {
+    v.iter().map(|x| -x).collect()
+}
+
+/// `v` in the order of permutation draw `k`.
+fn shuffled(v: &[f64], k: u64) -> Vec<f64> {
+    let mut idx = vec![0u32; v.len()];
+    draw_permutation(v.len(), k, 11, &mut idx).unwrap();
+    idx.into_iter().map(|i| v[i as usize]).collect()
+}
+
+/// Shares of the orders, counted by hand.
+#[test]
+fn ties_hand_values() {
+    let twelve = grouped(&[2; 6]);
+    let (a, b) = (
+        [1.0, 1.0, 2.0, 3.0, 3.0, 4.0],
+        [2.0, 1.0, 4.0, 2.0, 3.0, 4.0],
+    );
+    let (c, d) = ([1.0, 1.0, 1.0, 2.0, 3.0], [1.0, 2.0, 3.0, 3.0, 3.0]);
+    let [sp, ke] = RANKED;
+    let pairs = 1.336112447223558e-7;
+    for (a, b, m, want) in [
+        (&a[..], &b[..], sp, [14.0 / 15.0, 7.0 / 60.0, 7.0 / 30.0]),
+        (&a, &b, ke, [14.0 / 15.0, 1.0 / 9.0, 2.0 / 9.0]),
+        (&c, &d, sp, [1.0, 0.3, 0.6]),
+        (&c, &d, ke, [1.0, 0.3, 0.6]),
+        (&twelve, &twelve, sp, [1.0, pairs, 2.0 * pairs]),
+        (&twelve, &twelve, ke, [1.0, pairs, 2.0 * pairs]),
+    ] {
+        for (side, want) in SIDES.into_iter().zip(want) {
+            assert_close(
+                &format!("{a:?} {m:?} {side:?}"),
+                p(a, b, m, side),
+                want,
+                rel(1e-14),
+            );
+        }
+    }
+}
+
+/// Valz (1990), example 2.1: 69/4200 for S ≥ 20 with tie groups 3 4 3 and
+/// 2 3 3 2. van de Wiel and Di Bucchianico (2001): two upper tails of r_s, in
+/// four digits (the first is 0.20476, cut off).
+#[test]
+fn published_values() {
+    let greater = |a: &[f64], b: &[f64], m| p(a, b, m, Sidedness::Greater);
+    let (a, b) = (grouped(&[3, 4, 3]), grouped(&[2, 3, 3, 2]));
+    let mut found = false;
+    for k in 0..2000 {
+        let b = shuffled(&b, k);
+        if all_pairs(&a, &b).0 == 20.0 {
+            let got = greater(&a, &b, CorMethod::Kendall);
+            assert_close("Valz", got, 69.0 / 4200.0, rel(1e-14));
+            found = true;
+            break;
+        }
+    }
+    assert!(found);
+    for (a, b, want) in [
+        (
+            [2.0, 2.0, 2.0, 6.0, 6.0, 6.0, 6.0, 6.0, 9.5, 9.5],
+            [6.0, 2.0, 6.0, 2.0, 6.0, 2.0, 6.0, 9.5, 6.0, 9.5],
+            0.20476,
+        ),
+        (
+            [2.0, 2.0, 2.0, 5.0, 5.0, 5.0, 8.0, 8.0, 8.0, 10.0],
+            [1.5, 5.5, 8.0, 1.5, 3.5, 5.5, 10.0, 8.0, 3.5, 8.0],
+            0.1211,
+        ),
+    ] {
+        let got = greater(&a, &b, CorMethod::Spearman);
+        assert!((got - want).abs() < 5e-5, "{got} {want}");
+    }
+}
+
+/// A sample with two distinct values makes both statistics the rank sum of the
+/// other sample.
+#[test]
+fn two_levels_equal_rank_sum() {
+    for n in [12, 60] {
+        for levels in [4, n] {
+            let a = shuffled(&grouped(&[n / 3, n - n / 3]), 1);
+            let b = shuffled(&grouped(&vec![n / levels; levels]), 2);
+            let of = |v: f64| -> Vec<f64> {
+                a.iter()
+                    .zip(&b)
+                    .filter(|(x, _)| **x == v)
+                    .map(|(_, y)| *y)
+                    .collect()
+            };
+            let two = TwoSample::fit(&of(1.0), &of(0.0)).unwrap();
+            for side in SIDES {
+                let want = two
+                    .test(
+                        TwoSampleH::Rank {
+                            method: RankMethod::MannWhitney,
+                        },
+                        side,
+                        AN,
+                    )
+                    .unwrap()
+                    .p_value;
+                for m in RANKED {
+                    assert_eq!(p(&a, &b, m, side), want, "{n} {levels} {side:?}");
+                    assert_eq!(p(&b, &a, m, side), want, "{n} {levels} {side:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Swapped samples have the same p; with one of them negated `Less` and
+/// `Greater` change places.
+#[test]
+fn ties_symmetries() {
+    for (a, b) in [
+        (&[3, 2, 5][..], &[1, 4, 2, 3][..]),
+        (&[12, 8, 4, 6], &[2, 9, 7, 5, 7]),
+        // Counted in one order of the groups, too costly in the other.
+        (&[27, 6, 2, 34], &[20, 18, 28, 3]),
+        (&[40, 60, 70, 30], &[90, 20, 30, 25, 35]),
+        (&[180, 5, 9, 6], &[4, 180, 1, 1, 1, 13]),
+        (&[1500, 3, 3], &[4, 1495, 7]),
+    ] {
+        let a = grouped(a);
+        for k in [1, 2, 3] {
+            let b = shuffled(&grouped(b), k);
+            for m in RANKED {
+                let [less, greater, two] = SIDES.map(|s| p(&a, &b, m, s));
+                let label = format!("{} values, {m:?}, draw {k}", a.len());
+                assert!(less + greater >= 1.0 - 1e-12, "{label}");
+                for (a, b, want) in [
+                    (&b, &a, [less, greater, two]),
+                    (&a, &negated(&b), [greater, less, two]),
+                    (&negated(&a), &b, [greater, less, two]),
+                    (&negated(&a), &negated(&b), [less, greater, two]),
+                ] {
+                    for (side, want) in SIDES.into_iter().zip(want) {
+                        assert_close(&label, p(a, b, m, side), want, rel(1e-12));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ties_nan_and_infinities() {
+    let a = [1.0, 1.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+    let mut b = [2.0, 1.0, 1.0, 3.0, 2.0, 4.0, 3.0];
+    let inf = |v: &[f64]| -> Vec<f64> {
+        let end = |&x: &f64| match x {
+            1.0 => f64::NEG_INFINITY,
+            4.0 => f64::INFINITY,
+            x => x,
+        };
+        v.iter().map(end).collect()
+    };
+    for m in RANKED {
+        for side in SIDES {
+            assert_eq!(p(&a, &b, m, side), p(&inf(&a), &inf(&b), m, side));
+        }
+    }
+    b[6] = f64::NAN;
+    for m in RANKED {
+        for side in SIDES {
+            assert!(p(&a, &b, m, side).is_nan() && p(&b, &a, m, side).is_nan());
+        }
+    }
+}
+
+#[test]
+fn ties_large_samples() {
+    let mut heavy = vec![5; 5];
+    heavy.insert(2, 99_975);
+    for sizes in [&[234, 233, 233][..], &[20_000; 5], &heavy] {
+        let a = grouped(sizes);
+        for b in [shuffled(&a, 1), a.clone(), negated(&a)] {
+            for m in RANKED {
+                for side in SIDES {
+                    let p = p(&a, &b, m, side);
+                    // The far tails of the balanced samples are below the f64 range.
+                    let least = if sizes[0] == 5 {
+                        f64::MIN_POSITIVE
+                    } else {
+                        0.0
+                    };
+                    assert!((least..=1.0).contains(&p), "{sizes:?} {m:?} {side:?} {p}");
+                }
+            }
+        }
+    }
+}
+
+/// From the ascending order one distinct value at a time moves in among the
+/// equal ones, which lowers the statistic.
+#[test]
+fn ties_p_is_monotone() {
+    for equal in [170, 970, 4975] {
+        let odd = if equal == 4975 { 25 } else { 30 };
+        let mut sizes = vec![1; odd + 1];
+        sizes[0] = equal;
+        let a = grouped(&sizes);
+        let mut b = a.clone();
+        for m in RANKED {
+            b.clone_from(&a);
+            let (mut last_p, mut last_s) = (0.0, f64::INFINITY);
+            for i in 0..odd {
+                let r = test(&a, &b, m, Sidedness::Greater, AN);
+                assert!(r.statistic <= last_s, "{equal} {m:?} {i}");
+                assert!(r.p_value > 0.0 && r.p_value >= last_p, "{equal} {m:?} {i}");
+                (last_p, last_s) = (r.p_value, r.statistic);
+                b.swap(equal + i, i);
+            }
+        }
+    }
+}
+
+/// p is 1 at the smallest score there is, also where that score is likely.
+#[test]
+fn ties_ends() {
+    for (a, b) in [
+        ([4959, 41], [4948, 52]),
+        ([20, 5], [18, 7]),
+        ([300, 200], [310, 190]),
+    ] {
+        let one_large = |[equal, odd]: [usize; 2]| {
+            let mut sizes = vec![1; odd + 1];
+            sizes[0] = equal;
+            grouped(&sizes)
+        };
+        let (a, mut b) = (one_large(a), one_large(b));
+        b.reverse();
+        for m in RANKED {
+            assert_eq!(p(&a, &b, m, Sidedness::Greater), 1.0, "{m:?}");
+            assert_eq!(p(&a, &negated(&b), m, Sidedness::Less), 1.0, "{m:?}");
+        }
+    }
+}
+
 /// 100,000 pairs: the pair counts pass 2³², the range of `usize` on wasm32,
 /// in all pairs, in the discordant pairs (descending order) and in the ties.
 #[test]
@@ -306,12 +568,12 @@ fn kendall_above_2_pow_32_pairs() {
     assert_eq!(s_tau_p(&descending), (-all, -1.0, 0.0));
     let (s, tau, p) = s_tau_p(&halves);
     assert_eq!((s, tau), (-50_000.0, -50_000.0 / all));
-    // mpmath: erfc(|S|/√(2·n(n−1)(2n+5)/18)).
-    assert_close("halves", p, 0.996_215_343_793_671_4, rel(1e-14));
+    // mpmath: the Pearson type I curve with the variance and kurtosis of S.
+    assert_close("halves", p, 0.996_215_429_704_475_2, rel(1e-14));
     let (s, tau, p) = s_tau_p(&tied);
     assert_eq!((s, tau), (free, free / (all * free).sqrt()));
-    // Var(S) = (n² − 1)/3: the untied value has a uniform rank.
-    assert_close("tied", p, 0.083_267_600_300_982_54, rel(1e-14));
+    // The untied value has a uniform rank, here the largest of 100,000.
+    assert_close("tied", p, 2e-5, rel(1e-14));
     // Draw 0 is the observed S.
     let one = Method::Permutation { n_perm: 1, seed: 1 };
     let r = test(&a, &halves, CorMethod::Kendall, Sidedness::Greater, one);

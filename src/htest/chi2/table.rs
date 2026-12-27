@@ -2,15 +2,17 @@
 use super::ext::{Ext, excl_sums, ext_sum, sqrt_ratio};
 use super::{EXACT_BELOW, chi2_sf, scale_down, term_inexact, total_out_of_range};
 use crate::Sidedness;
+use crate::dd::{dd_add, dd_div, dd_i128, dd_mul};
 use crate::error::StatError;
 use crate::htest::ci::check_level;
 use crate::htest::fisher::fisher2;
+use crate::htest::perm::{self, Exact, Null};
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, no_scheme, upper_only,
 };
 use crate::htest::scale::scale_exp;
 use crate::math;
-use crate::{htest::perm, resample::draw_permutation};
+use crate::rng::{CommonStatsRng, hypergeometric::hypergeometric_draw};
 use alloc::vec::Vec;
 
 /// `(rows, cols)` of a contingency `table`: `TooFewObservations` for fewer than 2
@@ -138,14 +140,57 @@ fn chi2_table(
     (Ext::plain(chi2, k), Ext::plain(grand, k))
 }
 
+/// The χ² of a table of whole counts over its total: `Σ (o·N − r·c)²/(r·c)`,
+/// up to a factor common to every table with its margins.
+fn exact_chi2(cells: &[f64], row_tot: &[f64], col_tot: &[f64], grand: f64) -> Exact {
+    let whole = |x: f64| i128::from(x as i64);
+    let mut num = (0.0, 0.0);
+    for (row, &ri) in cells.chunks_exact(col_tot.len()).zip(row_tot) {
+        for (&o, &cj) in row.iter().zip(col_tot) {
+            let rc = whole(ri) * whole(cj);
+            if rc > 0 {
+                let d = dd_i128(whole(o) * whole(grand) - rc);
+                num = dd_add(num, dd_div(dd_mul(d, d), dd_i128(rc)));
+            }
+        }
+    }
+    Exact {
+        num,
+        den: (1.0, 0.0),
+    }
+}
+
+/// Fill the row-major `table` with a random table of whole counts that has the
+/// row totals `row_tot` and the column totals `left`, each with the probability
+/// that shuffling the column labels of the units gives it. `left` ends at 0.
+fn random_table(table: &mut [f64], row_tot: &[f64], left: &mut [i64], rng: &mut CommonStatsRng) {
+    // The units not yet placed: those of this row and the rows below.
+    let mut units: i64 = left.iter().sum();
+    for (row, &r) in table.chunks_exact_mut(left.len()).zip(row_tot) {
+        // This row's units not yet placed, and the units of the columns from j on.
+        let (mut need, mut pool) = (r as i64, units);
+        units -= need;
+        for (cell, l) in row.iter_mut().zip(left.iter_mut()) {
+            // The last column and the last row have one outcome, which takes no word.
+            let x = hypergeometric_draw(pool, *l, need, rng);
+            *cell = x as f64;
+            pool -= *l;
+            *l -= x;
+            need -= x;
+        }
+    }
+}
+
 /// The hypothesis of a [`Table`] fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TableH {
     /// Rows and columns are independent (Pearson χ², no Yates correction).
+    #[doc(alias("chisq.test", "chi2_contingency"))]
     Independence,
     /// Fisher's exact test of a 2×2 table: the odds ratio is 1, given both
     /// margins.
+    #[doc(alias("fisher.test", "fisher_exact"))]
     FisherExact,
 }
 
@@ -221,20 +266,24 @@ impl Table {
     /// Matches `scipy.stats.chi2_contingency(correction=False)` and R
     /// `chisq.test(m, correct = FALSE)` (`tests/fixtures/chi2.json`).
     ///
-    /// Under `Method::Permutation`: the table is
-    /// expanded row-major into one (row, column) pair per counted unit (cell
-    /// (0, 0) first, each cell repeated by its count), the column labels are
-    /// shuffled over the units, and each draw's χ² is that of the rebuilt
-    /// table (both margins stay fixed). Checked against a per-draw replay of
-    /// the published stream (`tests/fixtures/htest_perm.json`).
+    /// Under `Method::Permutation`: each draw's χ² is that of a table with the
+    /// law that shuffling the column labels of the counted units gives, both
+    /// margins fixed. The table is drawn cell by cell and not unit by unit, so
+    /// a draw costs O(r·c) whatever the counts: row by row, and within a row
+    /// column by column, cell (i, j) is hypergeometric given the cells before
+    /// it (the law of Patefield 1981, AS 159, and of R `r2dtable`), and the
+    /// last cell of a row and the last row are what the margins leave. Draw `d`
+    /// takes its words from [`CommonStatsRng::new`]`(seed, d)`. Checked against
+    /// a per-draw replay (`tests/fixtures/htest_perm.json`).
     ///
     /// `TableH::FisherExact`: with the table `[[a, b], [c, d]]`, `statistic`
     /// = a, `df` = `None`, `df2` = `None`, p from the hypergeometric of a given
     /// both margins, over `max(0, a − d) ..= min(a + b, a + c)`.
     /// `Greater` is the upper tail (odds ratio above 1), `Less` the lower, and
-    /// `TwoSided` sums every mass at most the observed one times `1 + 1e-7`
-    /// (R's rule, so masses tied in exact arithmetic are not split by
-    /// rounding). Each tail is summed from its own masses, never as 1 minus
+    /// `TwoSided` sums every mass at most the observed one times `1 + 1e-14`
+    /// (SciPy's rule, so masses tied in exact arithmetic are not split by
+    /// rounding; R's factor `1 + 1e-7` also counts a larger mass that lies that
+    /// close, and gives p = 1 for `[[1, 0], [19999998, 20000000]]`, exact 0.5). Each tail is summed from its own masses, never as 1 minus
     /// the other, and each mass is in Loader's saddle-point form with its
     /// exponent as a double-double, ε-relative; a p below the f64 range
     /// is 0. Cost: each sum runs from the mode or from a outward (the mass is
@@ -314,35 +363,34 @@ impl Table {
         Ok(())
     }
 
-    /// The χ² of draw `d`: unit `u` keeps its row and takes the column of
-    /// unit `π_d[u]`. Rebuilt counts are exact integers, so draw 0 gives the
-    /// fitted table and the analytic χ² bit for bit. Needs integer counts
-    /// with a total ≤ `u32::MAX`.
-    pub(in crate::htest) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64) -> f64 + '_ {
+    /// The χ² of draw `d`: draw 0 is the fitted table, and any other a random
+    /// table with its margins (see [`Table::test`]). Draw 0 gives the analytic
+    /// χ² bit for bit, or up to rounding where `chi2_table` leaves the plain
+    /// sum. Needs integer counts with a total ≤ `u32::MAX`.
+    ///
+    /// Bound on the rounding: `4ε·(cells·χ² + √(χ²·N))`. The terms are summed
+    /// one by one; an expected count is off by about ε·e, which moves its term by
+    /// 2ε·|o − e|, and `Σ|o − e| ≤ √(χ²·N)`.
+    pub(in crate::htest) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
         let cols = self.cols;
-        let n = self.grand as usize;
-        let col_of: Vec<u32> = self
-            .cells
-            .iter()
-            .enumerate()
-            .flat_map(|(c, &k)| core::iter::repeat_n((c % cols) as u32, k as usize))
-            .collect();
         let (row_tot, col_tot, grand) = margins(&self.cells, cols);
-        let mut idx = alloc::vec![0u32; n];
-        let mut table = alloc::vec![0.0; self.cells.len()];
-        move |d| {
-            draw_permutation(n, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
-            table.fill(0.0);
-            let mut u = 0;
-            for (c, &k) in self.cells.iter().enumerate() {
-                let row = c - c % cols;
-                let k = k as usize;
-                for &i in &idx[u..u + k] {
-                    table[row + col_of[i as usize] as usize] += 1.0;
+        let mut table = self.cells.clone();
+        let mut left = alloc::vec![0i64; cols];
+        move |d, null| {
+            if d == 0 {
+                table.copy_from_slice(&self.cells);
+            } else {
+                let mut rng = CommonStatsRng::new(seed, d);
+                for (l, &c) in left.iter_mut().zip(&col_tot) {
+                    *l = c as i64;
                 }
-                u += k;
+                random_table(&mut table, &row_tot, &mut left, &mut rng);
             }
-            chi2_cells(&table, &row_tot, &col_tot, grand).0
+            let chi2 = chi2_cells(&table, &row_tot, &col_tot, grand).0;
+            let err = 4.0 * f64::EPSILON * (table.len() as f64 * chi2 + math::sqrt(chi2 * grand));
+            null.push(chi2, err, || {
+                Some(exact_chi2(&table, &row_tot, &col_tot, grand))
+            });
         }
     }
 
@@ -425,5 +473,85 @@ impl Table {
         effect(kind, EffectKind::CramersV, |e| {
             (e == EffectKind::CramersV).then(|| sqrt_ratio(self.chi2, self.grand_ext, k))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draws(cells: &[f64], cols: usize, n: u64, mut each: impl FnMut(&[f64])) {
+        let (rows, columns, _) = margins(cells, cols);
+        let mut t = alloc::vec![0.0; cells.len()];
+        for d in 1..=n {
+            let mut left: Vec<i64> = columns.iter().map(|&c| c as i64).collect();
+            random_table(&mut t, &rows, &mut left, &mut CommonStatsRng::new(5, d));
+            let (r, c, _) = margins(&t, cols);
+            assert!(
+                r == rows && c == columns && t.iter().all(|&x| x >= 0.0),
+                "{t:?}"
+            );
+            each(&t);
+        }
+    }
+
+    /// Every table with the margins of [[2, 1, 2], [1, 3, 0], [1, 0, 2]] at its
+    /// probability, `Π rᵢ!·Π cⱼ! / (N!·Π cells!)`.
+    #[test]
+    fn random_tables_have_the_shuffle_law() {
+        const N: u64 = 200_000;
+        let cells = [2.0, 1.0, 2.0, 1.0, 3.0, 0.0, 1.0, 0.0, 2.0];
+        let mut seen = std::collections::BTreeMap::new();
+        draws(&cells, 3, N, |t| {
+            let key: Vec<u8> = t.iter().map(|&x| x as u8).collect();
+            *seen.entry(key).or_insert(0u32) += 1;
+        });
+        let fact = |x: f64| (1..=x as u32).map(f64::from).product::<f64>();
+        let (rows, columns, grand) = margins(&cells, 3);
+        let base = rows
+            .iter()
+            .chain(&columns)
+            .map(|&x| fact(x))
+            .product::<f64>()
+            / fact(grand);
+        let (mut total, mut chi2) = (0.0, 0.0);
+        for (t, &count) in &seen {
+            let p = base / t.iter().map(|&x| fact(f64::from(x))).product::<f64>();
+            let e = p * N as f64;
+            total += p;
+            chi2 += (f64::from(count) - e) * (f64::from(count) - e) / e;
+        }
+        // All of them are seen, and χ² is within 5 sd of its df.
+        assert!((total - 1.0).abs() < 1e-12, "{total}");
+        let df = seen.len() as f64 - 1.0;
+        assert!(
+            (chi2 - df).abs() < 5.0 * math::sqrt(2.0 * df),
+            "{chi2} on {df}"
+        );
+    }
+
+    /// Counts in the hundreds of millions: margins kept, and the mean χ² of the
+    /// null, `df·N/(N − 1)`.
+    #[test]
+    fn huge_counts_keep_margins_and_mean() {
+        let cells = [3e8, 2e8, 1e8, 4e8, 1e8, 9e8];
+        let (rows, columns, grand) = margins(&cells, 3);
+        let (mut sum, n) = (0.0, 20_000);
+        draws(&cells, 3, n, |t| {
+            sum += chi2_cells(t, &rows, &columns, grand).0
+        });
+        // The χ² of 2 df has sd 2.
+        assert!(
+            (sum / n as f64 - 2.0).abs() < 5.0 * 2.0 / math::sqrt(n as f64),
+            "{sum}"
+        );
+    }
+
+    #[test]
+    fn empty_rows_and_columns_stay_empty() {
+        let cells = [0.0, 0.0, 0.0, 3.0, 0.0, 4.0, 2.0, 0.0, 5.0];
+        draws(&cells, 3, 200, |t| {
+            assert!(t[..3].iter().chain([&t[4], &t[7]]).all(|&x| x == 0.0));
+        });
     }
 }

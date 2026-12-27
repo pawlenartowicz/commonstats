@@ -176,9 +176,6 @@ fn compress(centroids: &mut Vec<Centroid>, total: f64, delta: f64) {
 /// position `pos[i] = Σ_{j<i} w[j] + w[i]/2`; we interpolate the mean at the
 /// target rank `r = q·total` between the two bracketing midpoints.
 fn quantile_interior(centroids: &[Centroid], total: f64, min: f64, max: f64, q: f64) -> f64 {
-    if centroids.len() == 1 {
-        return centroids[0].mean;
-    }
     let r = q * total;
     let mut cum = 0.0_f64; // Σ_{j<i} w[j] at the start of centroid i
     let mut prev_pos = 0.0_f64;
@@ -651,6 +648,29 @@ mod tests {
             merged.centroids.iter().map(|c| c.weight).sum::<f64>(),
             10_000.0
         );
+    }
+
+    /// δ ≤ 2 leaves one centroid; `quantile` still inverts `cdf` through it.
+    #[test]
+    fn one_centroid_interpolates() {
+        for delta in [1.0, 2.0] {
+            let mut d = TDigest::new(delta).unwrap();
+            for i in 0..=1000 {
+                d.update(i as f64);
+            }
+            let r = d.finalize();
+            assert_eq!(r.centroids.len(), 1);
+            for q in [0.1, 0.5, 0.9] {
+                let x = r.quantile(q).unwrap();
+                assert!((x - 1000.0 * q).abs() < 1e-9, "δ {delta}, q {q}: {x}");
+                assert!((r.cdf(x) - q).abs() < 1e-12, "δ {delta}, q {q}");
+            }
+        }
+        for v in [42.0, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut d = TDigest::empty();
+            d.update(v);
+            assert_eq!(d.quantile(0.3), Ok(v));
+        }
     }
 
     #[test]

@@ -8,13 +8,16 @@ use crate::dd::Dd;
 use crate::error::StatError;
 use crate::htest::ci::z_crit;
 use crate::math;
+use crate::rng::hypergeometric::hyper_mode;
 use crate::special::incomplete::{EXP_M700, value_of_parts};
-use crate::special::masses::{hyper_saddle, hyper_saddle_base};
+use crate::special::masses::{hyper_mass_parts, hyper_saddle_base};
 use alloc::vec::Vec;
 
-/// R's two-sided rule counts a mass as no larger than the observed one up to
-/// this factor, so masses equal in exact arithmetic are not split by rounding.
-pub(super) const REL_ERR: f64 = 1.0 + 1e-7;
+/// The two-sided p counts a mass as no larger than the observed one up to this
+/// factor, as SciPy, so masses equal on paper are not split by rounding: they
+/// come out within 5e-16 of each other, for totals up to 8e15 and sds up to 1e7.
+/// R's factor, `1 + 1e-7`, also counts larger masses that lie that close.
+const REL_ERR: f64 = 1.0 + 1e-14;
 
 /// A sum stops once its rest is at most this share of it: far below half an
 /// ulp, so it is the sum over the whole support.
@@ -101,16 +104,14 @@ impl Fisher2 {
         if self.lo == self.hi {
             return (1.0, 0.0);
         }
-        let (e, f) = hyper_saddle(self.base, self.big_n, self.kk, self.n, j);
+        let (m, e) = hyper_mass_parts(self.base, self.big_n, self.kk, self.n, j);
         // `E_lo ≤ −1` only where the mass is 0.
-        (math::sqrt(f) * (1.0 + e.1).max(0.0), e.0)
+        (m * (1.0 + e.1).max(0.0), e.0)
     }
 
     /// A mode, `⌊(n+1)(K+1)/(N+2)⌋` in the support.
     fn mode(&self) -> i64 {
-        // i128: the product reaches 2¹⁰⁶.
-        let m = (self.n as i128 + 1) * (self.kk as i128 + 1) / (self.big_n as i128 + 2);
-        (m as i64).clamp(self.lo, self.hi)
+        hyper_mode(self.big_n, self.kk, self.n).clamp(self.lo, self.hi)
     }
 
     /// `mass(j + step)/mass(j)`, `step = ±1`, from the pmf.

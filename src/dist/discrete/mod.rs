@@ -34,9 +34,10 @@
 //! | Poisson | 2.2e-15 / 2.9e-15 | 1.9e-16 / 2.1e-16 | 3.0e-15 / 3.0e-15 | 2.6e-15 / 2.6e-15 | 0.0e+00 / 0.0e+00 |
 //! | Geometric | 8.3e-16 / 4.5e-15 | 1.3e-16 / 2.8e-16 | 1.3e-16 / 2.2e-16 | 6.5e-16 / 1.1e-13 | 0.0e+00 / 0.0e+00 |
 //! | NegBinomial | 3.7e-16 / 3.5e-15 | 1.8e-16 / 9.8e-16 | 7.9e-15 / 1.7e-14 | 2.1e-14 / 2.1e-14 | 0.0e+00 / 0.0e+00 |
-//! | Hypergeometric | 4.3e-16 / 5.1e-16 | 2.2e-16 / 6.0e-16 | 6.4e-16 / 9.0e-16 | 6.5e-16 / 8.0e-16 | 0.0e+00 / 0.0e+00 |
+//! | Hypergeometric | 9.9e-16 / 9.9e-16 | 2.2e-16 / 6.0e-16 | 6.4e-16 / 9.0e-16 | 6.5e-16 / 8.0e-16 | 0.0e+00 / 0.0e+00 |
 //!
 //! - Exception for `Geometric.cdf` when `p <= 1e-15`: quantile(cdf(k)) gives k + 1: the quantile is exact for its input, but the f64 cdf there is up to 1 ulp high while neighbouring cdf values are about 4.5 ulps apart (cdf(693147180559945) is 0.5000000000000001, true 0.50000000000000004551) (2 points).
+//! - `Hypergeometric` mass: the worst over every table with `N ≤ 255`, not over the reference values.
 //! <!-- accuracy:end -->
 
 mod bernoulli;
@@ -56,7 +57,7 @@ pub use poisson::Poisson;
 use crate::dist::DiscreteCdf;
 use crate::error::{StatError, check_prob};
 use crate::math;
-use crate::special::elementary::stirling_del;
+use crate::rng::hypergeometric::{count_from_end, floor_i64, ln_fact_ratio_stirling};
 use crate::special::incomplete::value_of_parts;
 
 /// Cornish–Fisher guess for the `p`-quantile of a distribution with the given
@@ -229,39 +230,6 @@ fn subnormal_margin((m, e, upper): (f64, f64, bool), p: f64) -> f64 {
 /// which its grid moves by ≤ 2⁻³² absolute whatever the variance.
 const FINE_U_FROM: f64 = 1e6;
 
-/// `lnΓ(m+1) − lnΓ(k+1) + d·ln m` for `m ≥ 8`, `k ≥ 0` an integer (as an
-/// f64, so a caller's saturated `i64` draw never enters), and `d = k − m`
-/// supplied without cancellation; `del_m = δ(m)`. With
-/// Stirling's `lnΓ(x+1) = (x+½)·ln x − x + ½·ln 2π + δ(x)` (`δ` =
-/// `stirling_del`) it equals `d − (k+½)·ln(k/m) + δ(m) − δ(k)`, which never
-/// forms the two log-gammas of size `m·ln m`; absolute error ≈ ε·|d|. `ln(k/m)`
-/// is `log1p(d/m)` near `k = m`; below `m/2` the quotient `k/m` is formed
-/// directly, as it has no cancellation there and `1 + d/m` would round to 0
-/// once `k/m < ε`. `k < 8` is outside `δ`'s range and takes the log-gammas
-/// directly: there the value is ≈ −m, so their ε·m·ln m rounding is small
-/// relative to it.
-fn ln_fact_ratio_stirling(m: f64, del_m: f64, k: f64, d: f64) -> f64 {
-    if k < 8.0 {
-        crate::special::ln_gamma(m + 1.0) - crate::special::ln_gamma(k + 1.0) + d * math::log(m)
-    } else {
-        let ln_km = if d < -0.5 * m {
-            math::log(k / m)
-        } else {
-            libm::log1p(d / m)
-        };
-        d - (k + 0.5) * ln_km + del_m - stirling_del(k)
-    }
-}
-
-/// `⌊x⌋` as an `i64` (saturating) and as an f64. By casts: baseline x86-64 has no rounding
-/// instruction, so `math::floor` is a call there.
-#[inline(always)]
-fn floor_i64(x: f64) -> (i64, f64) {
-    let t = x as i64;
-    let t = t.saturating_sub(i64::from(t as f64 > x));
-    (t, t as f64)
-}
-
 /// Mean below which `Binomial` (of the rarer outcome) and `Poisson` draw by inversion: the measured
 /// crossover with their rejection samplers.
 const INVERT_BELOW: f64 = 25.0;
@@ -307,26 +275,6 @@ fn invert_from_0(end: bool, t: f64, a: f64, r: f64) -> i64 {
     } else {
         walk::<16>(&INV, t, a, r)
     }
-}
-
-/// The largest `i < N` with `Σ_{j≥i} f(j) ≥ t`, else 0; `f` is called with 1, 2, …. Summed from the
-/// far end, as a sum from the front cannot resolve a tail below its own rounding.
-#[cold]
-#[inline(never)]
-fn count_from_end<const N: usize>(t: f64, mut f: impl FnMut(usize) -> f64) -> i64 {
-    let mut v = [0.0; N];
-    for (i, x) in v.iter_mut().enumerate().skip(1) {
-        *x = f(i);
-    }
-    let (mut s, mut i) = (0.0, N - 1);
-    while i > 0 {
-        s += v[i];
-        if s >= t {
-            break;
-        }
-        i -= 1;
-    }
-    i as i64
 }
 
 #[cfg(test)]

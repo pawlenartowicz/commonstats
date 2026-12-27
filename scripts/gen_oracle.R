@@ -45,6 +45,7 @@ dispatch <- function(func, a) {
     "desc_var"     = var(a),     # sample, ddof=1
     "desc_sd"      = sd(a),      # sample, ddof=1
     "desc_median"  = median(a),
+    "desc_quantile" = quantile(a[-1], a[1], type = 7, names = FALSE),
     "desc_cov"     = { n <- as.integer(a[1]); cov(a[2:(n+1)], a[(n+2):(2*n+1)]) },
     "desc_pearson" = { n <- as.integer(a[1]); cor(a[2:(n+1)], a[(n+2):(2*n+1)]) },
 
@@ -140,6 +141,8 @@ dispatch <- function(func, a) {
     # --- htest_rank area. [alt, nA, a..., b...] and [nA, a..., b...].
     "wilcox_stat"      = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; unname(wilcox.test(x, y)$statistic) },
     "wilcox_alt"       = { na<-a[3]; x<-a[4:(3+na)]; y<-a[(4+na):length(a)]; wilcox.test(x, y, alternative=ALT[a[1]+1], exact=a[2]==1)$p.value },
+    # htest_signedrank area: [alt, d...].
+    "signed_rank"      = wilcox.test(a[-1], alternative=ALT[a[1]+1], exact=TRUE)$p.value,
     # Brunner-Munzel: R is called with (b, a), so its estimate is this crate's
     # p_hat. R's less/greater are this crate's greater/less (statistic sign).
     "bm_alt"           = { na<-a[2]; x<-a[3:(2+na)]; y<-a[(3+na):length(a)]; brunnermunzel::brunnermunzel.test(y, x, alternative=ALT[a[1]+1])$p.value },

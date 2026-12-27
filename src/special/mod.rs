@@ -1,5 +1,6 @@
 //! Special functions: gamma, beta, error functions, their incomplete and inverse
-//! forms, digamma and log-sum-exp.
+//! forms, digamma, log-sum-exp, and the log-odds `logit` with its inverse
+//! `logistic`.
 //!
 //! <!-- accuracy:begin -->
 //! ## Accuracy
@@ -21,6 +22,7 @@
 pub mod elementary;
 pub mod incomplete;
 pub mod inverse;
+mod ln_factorial_table;
 pub(crate) mod masses;
 pub mod misc;
 pub(crate) mod saddle;
@@ -29,4 +31,4 @@ pub(crate) mod student;
 pub use elementary::{beta, erf, erfc, gamma, ln_beta, ln_gamma};
 pub use incomplete::{beta_reg, gamma_p, gamma_q};
 pub use inverse::{erf_inv, erfc_inv, inv_beta_reg};
-pub use misc::{digamma, logsumexp};
+pub use misc::{digamma, logistic, logit, logsumexp};

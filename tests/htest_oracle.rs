@@ -11,7 +11,7 @@ const AN: Method = Method::Analytic;
 fn f_test_var(a: &[f64], b: &[f64]) -> TestResult {
     TwoSample::fit(a, b)
         .unwrap()
-        .test(TwoSampleH::VarRatio, TWO, AN)
+        .test(TwoSampleH::Var, TWO, AN)
         .unwrap()
 }
 use serde::Deserialize;
@@ -79,7 +79,7 @@ fn ttests_match_scipy() {
                     VarAssumption::Welch
                 };
                 let fit = TwoSample::fit(&f.a, &f.b).unwrap();
-                let h = TwoSampleH::MeanDiff { var };
+                let h = TwoSampleH::Mean { var };
                 (fit.test(h, TWO, AN).unwrap(), fit.ci(h, 0.95).unwrap())
             }
             other => panic!("unknown row {other}"),
@@ -95,7 +95,7 @@ fn ttests_match_scipy() {
     let d = TwoSample::fit(&f.a, &f.b)
         .unwrap()
         .effect_size(
-            TwoSampleH::MeanDiff {
+            TwoSampleH::Mean {
                 var: VarAssumption::Equal,
             },
             EffectKind::Default,
@@ -219,7 +219,8 @@ struct CorNear {
 /// 1 − r² from 0.5 down to 1e-27 against mpmath. t is a sum of rounded
 /// residuals, so it keeps its digits however close |r| is to 1, and so do the
 /// p of every side, the CI ends, and the permutation draws: the mirrored
-/// arrangement of evenly spaced x ties the observed |t| exactly.
+/// arrangement of evenly spaced x ties the observed |t| exactly. The draws take
+/// the typed decimals exactly (2.001 is 2001/1000), and so does their reference.
 #[test]
 fn correlation_near_one() {
     let rows: Vec<CorNear> = load("htest_cor_near");
@@ -685,7 +686,7 @@ fn mean_tests_ignore_a_common_shift() {
         }
         out.push(one.effect_size(h1, EffectKind::CohenD).unwrap().value);
         for var in [VarAssumption::Equal, VarAssumption::Welch] {
-            let h = TwoSampleH::MeanDiff { var };
+            let h = TwoSampleH::Mean { var };
             let (r, ci) = (two.test(h, TWO, AN).unwrap(), two.ci(h, 0.95).unwrap());
             let d = two.effect_size(h, EffectKind::CohenD).unwrap();
             out.extend([r.statistic, r.p_value, ci.lower, ci.upper, d.value]);

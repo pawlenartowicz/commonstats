@@ -391,3 +391,52 @@ fn negbinomial_mean_size_extremes() {
     let nb = NegBinomial::from_mean_size(1e308, 1e308).unwrap();
     assert!((nb.mean().unwrap() / 1e308 - 1.0).abs() < 1e-15);
 }
+
+/// At the largest and smallest `N` of each form of the mass, against exact binomials.
+#[test]
+fn hypergeometric_mass_across_its_forms() {
+    #[rustfmt::skip]
+    let rows = [
+        (255, 100, 127, 50, 0.10189201749521404, -2.283841678473415, 0.5708467934146411, 0.429153206585359),
+        (255, 127, 127, 0, 4.4377732820560884e-74, -168.9011441439654, 4.4377732820560884e-74, 1.0),
+        (255, 127, 128, 127, 4.4377732820560884e-74, -168.9011441439654, 1.0, 0.0),
+        (256, 100, 128, 50, 0.10189201749521404, -2.283841678473415, 0.550946008747607, 0.449053991252393),
+        (256, 127, 128, 1, 1.8176009919981224e-70, -160.58343901426502, 1.8178246141674138e-70, 1.0),
+        (1023, 300, 200, 58, 0.0687018054721697, -2.6779797995726726, 0.49247780599469293, 0.5075221940053071),
+        (1023, 511, 512, 0, 4.463035912707128e-307, -705.3977943167934, 4.463035912707128e-307, 1.0),
+        (1023, 300, 200, 120, 1.744974543838763e-24, -54.70530226436713, 1.0, 3.9259533079606195e-25),
+        (1024, 300, 200, 58, 0.06877189429862864, -2.6769601306083755, 0.496439208021724, 0.5035607919782761),
+        (1024, 512, 512, 0, 2.231517956353564e-307, -706.0909414973534, 2.231517956353564e-307, 1.0),
+    ];
+    for (nn, kk, n, k, mass, ln_mass, cdf, sf) in rows {
+        let h = Hypergeometric::new(nn, kk, n).unwrap();
+        for (what, got, want) in [
+            ("mass", h.mass(k), mass),
+            ("log_mass", h.log_mass(k), ln_mass),
+            ("cdf", h.cdf(k), cdf),
+            ("sf", h.sf(k), sf),
+        ] {
+            assert!(
+                got == want || rel_err(got, want) < 2e-15,
+                "{what} {nn} {kk} {n} {k}: {got:e}, want {want:e}"
+            );
+        }
+    }
+    for nn in [255, 256, 1023, 1024] {
+        for (kk, n) in [(nn / 3, nn / 4), (nn / 2, nn / 2), (nn - 2, 5)] {
+            let h = Hypergeometric::new(nn, kk, n).unwrap();
+            let sum: f64 = (0..=n).map(|k| h.mass(k)).sum();
+            assert!((sum - 1.0).abs() < 1e-14, "{nn} {kk} {n}: {sum}");
+            for k in [n * kk / nn, (n * kk / nn + 3).min(n)] {
+                assert_eq!(h.quantile(h.cdf(k)).unwrap(), k, "{nn} {kk} {n} {k}");
+            }
+        }
+    }
+    let h = Hypergeometric::new(255, 127, 127).unwrap();
+    assert_eq!(h.quantile(1e-310).unwrap(), 0);
+    let h = Hypergeometric::new(1023, 511, 512).unwrap();
+    assert_eq!(
+        (h.quantile(4e-307).unwrap(), h.quantile(1e-306).unwrap()),
+        (0, 1)
+    );
+}

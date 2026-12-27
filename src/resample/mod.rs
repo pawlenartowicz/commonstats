@@ -4,20 +4,30 @@
 //!
 //! **Ties.** Every permutation p-value counts the draws with `T ≥ T_0`, `T_0`
 //! the observed statistic. Two draws that are equal on paper can differ in
-//! their last bits, because each sums the data in its own order, so a draw ties
-//! `T_0`, and counts, when it is below it by at most
-//! `max(1e-6·min(s, |T_0| + m), 100ε·|T_0|)`, with `s` the population sd of the
-//! draws, `m` the 99th percentile of `|T|` (below 101 draws the second largest),
-//! both over the finite draws with the observed one, and `ε = 2⁻⁵²`. The width
-//! follows the unit of the statistic. The tests of [`crate::htest`] whose
-//! statistic has a df (t, F, χ²) know that unit, about 1, and take a width of
-//! at least `1e-6`. [`NullDist`], [`p_fwe`] and [`min_p_value`] take a
-//! statistic of unknown unit: where 99% of the draws or more tie, at 0 or
-//! elsewhere, `s` and `m` are only rounding, and draws that tie `T_0` on
-//! paper can count as distinct. From
-//! `|T_0| ≥ m` on it is at most `2e-6·|T_0|`; a smaller `T_0` in a null whose
-//! values span many orders of magnitude can tie values distinct from it, which
-//! raises a p that is already large.
+//! their last bits, because each sums the data in its own order, and two that
+//! are not can come out as the same f64.
+//!
+//! The tests of [`crate::htest`] bound the rounding of every draw. A draw
+//! further from `T_0` than the two bounds together is on the side its f64 says.
+//! For a closer one the data decide:
+//!
+//! - Values that are whole numbers of a decimal step (3.2 is 32 steps of 0.1;
+//!   the step is `1/(m·10^d)`, `m` up to 12, `d` up to 15, with fewer than 2⁴³
+//!   steps in any value) are taken as those whole numbers, so a typed 0.1 is
+//!   exactly 0.1, from an f32 too. The two draws are then compared by exact
+//!   sums, and a tie is a relative difference of at most 1e-28. [`crate::Ols`]
+//!   has no exact comparison.
+//! - Otherwise, and for `Ols`, a draw inside the bounds is a tie.
+//!
+//! [`NullDist`], [`p_fwe`] and [`min_p_value`] take a statistic they did not
+//! compute. Given its rounding error, they tie two values no further apart than
+//! the sum of their errors. Without it, a draw ties `T_0` when it is below it by
+//! at most `max(1e-6·min(s, |T_0| + m), 100ε·|T_0|)`, with `s` the population sd
+//! of the draws, `m` the 99th percentile of `|T|` (below 101 draws the second
+//! largest), both over the finite draws with the observed one, and `ε = 2⁻⁵²`.
+//! That is a guess. It takes distinct values closer than 1e-6 of the spread for
+//! ties, which raises p. Where 99% of the draws or more tie, `s` and `m` are only
+//! rounding, and draws that tie `T_0` on paper can count as distinct.
 mod dist;
 mod pvalue;
 pub(crate) mod tie;
@@ -159,7 +169,8 @@ pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Res
 /// [`gen_resample_indices`]`(Scheme::Permutation, n, d, seed)`, a Fisher–Yates
 /// shuffle on the published Philox stream keyed by `(seed, d)`. A test with
 /// `n_perm` draws runs draws `0..n_perm`, so its p counts the observed
-/// statistic once.
+/// statistic once. `TableH::Independence` draws whole tables instead
+/// ([`crate::Table::test`]).
 ///
 /// `n`: number of rows. `draw`: the draw index. `seed`: the run seed. `out`:
 /// caller-owned buffer, **its length must equal `n`**.
@@ -263,7 +274,8 @@ pub fn draw_sign_flips(
 /// draw 0 is the identity, see [`draw_permutation`]); the identity itself is
 /// not run. So with [`NullDist`]'s p rule `(count + 1)/(b + 1)`, `run_serial`
 /// with `b` draws gives the p of a permutation test with `n_perm = b + 1` and
-/// the same seed. `Scheme::Bootstrap` uses the same numbering.
+/// the same seed, except for `TableH::Independence`, which draws whole tables
+/// ([`crate::Table::test`]). `Scheme::Bootstrap` uses the same numbering.
 ///
 /// `statistic(base, idx)` is supplied by the caller: `base` is the
 /// immutable column set, `idx` the current draw's row indices; it returns the

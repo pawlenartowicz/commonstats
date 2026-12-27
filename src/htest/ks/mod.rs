@@ -3,6 +3,7 @@
 //! large-sample form, the Kolmogorov limit, and the one-sample finite-n Smirnov
 //! (one-sided) and Kolmogorov (two-sided) distributions.
 
+mod ks_table;
 mod one_sample;
 mod two_sample;
 mod two_sample_limit;

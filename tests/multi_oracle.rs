@@ -121,16 +121,22 @@ mod resample {
     fn p_fwe_counts_the_max_null() {
         let null = [0.5, 2.0, 1.0, 3.0, 2.0];
         let stat = [2.0, 3.0, 0.0, 3.5, f64::NAN];
-        let p = p_fwe(&null, &stat).unwrap();
+        let p = p_fwe(&null, &stat, None).unwrap();
         assert_eq!(p[..4], [3.0 / 5.0, 1.0 / 5.0, 1.0, 0.0]);
         assert!(p[4].is_nan());
-        assert_eq!(p_fwe(&null, &[]).unwrap(), Vec::<f64>::new());
+        assert_eq!(p_fwe(&null, &[], None).unwrap(), Vec::<f64>::new());
         // A NaN draw counts as extreme for every stat, whatever its sign bit.
         for nan in [f64::NAN, -f64::NAN, runtime_nan()] {
             let null = [1.0, 2.0, nan, 3.0];
-            assert_eq!(p_fwe(&null, &[2.5, 0.0, 9.0]).unwrap(), [0.5, 1.0, 0.25]);
+            assert_eq!(
+                p_fwe(&null, &[2.5, 0.0, 9.0], None).unwrap(),
+                [0.5, 1.0, 0.25]
+            );
         }
-        assert!(matches!(p_fwe(&[], &stat), Err(StatError::DomainError(_))));
+        assert!(matches!(
+            p_fwe(&[], &stat, None),
+            Err(StatError::DomainError(_))
+        ));
     }
 
     /// `min_p_value` by its definition, `O(K·B²)`, NaN draws counted as
@@ -174,7 +180,7 @@ mod resample {
             vec![&b[..], &c[..]],
             vec![&d[..], &b[..]],
         ] {
-            let got = min_p_value(&nulls).unwrap();
+            let got = min_p_value(&nulls, None).unwrap();
             assert_eq!(got, direct_min_p(&nulls), "K = {}", nulls.len());
             checked += 1;
         }
@@ -185,22 +191,25 @@ mod resample {
             (&c, 6.0 / 7.0),
             (&d, 6.0 / 7.0),
         ] {
-            assert_eq!(min_p_value(&[&s[..]]).unwrap(), own);
+            assert_eq!(min_p_value(&[&s[..]], None).unwrap(), own);
             assert_eq!(own, direct_min_p(&[&s[..]]));
             checked += 1;
         }
         assert_eq!(checked, 8);
         // A NaN observed draw in any null gives NaN.
         let e = [runtime_nan(), 1.0, 2.0, 0.5, 0.9, 2.0, 0.7];
-        assert!(min_p_value(&[&a[..], &e[..]]).unwrap().is_nan());
-        assert!(min_p_value(&[&e[..]]).unwrap().is_nan());
-        assert!(matches!(min_p_value(&[]), Err(StatError::DomainError(_))));
+        assert!(min_p_value(&[&a[..], &e[..]], None).unwrap().is_nan());
+        assert!(min_p_value(&[&e[..]], None).unwrap().is_nan());
         assert!(matches!(
-            min_p_value(&[&[][..]]),
+            min_p_value(&[], None),
+            Err(StatError::DomainError(_))
+        ));
+        assert!(matches!(
+            min_p_value(&[&[][..]], None),
             Err(StatError::DomainError(_))
         ));
         assert_eq!(
-            min_p_value(&[&a[..], &b[..6]]),
+            min_p_value(&[&a[..], &b[..6]], None),
             Err(StatError::MismatchedLengths { a: 7, b: 6 })
         );
     }
@@ -212,5 +221,53 @@ mod resample {
         assert_eq!(sign_flip_draws(10, 1024), (1024, true));
         assert_eq!(sign_flip_draws(10, 1023), (1023, false));
         assert_eq!(sign_flip_draws(0, 1), (1, true));
+    }
+
+    /// With errors, values no further apart than the sum of theirs tie, and
+    /// nothing else does; a bad error is refused.
+    #[test]
+    fn errors_set_the_ties() {
+        let null = [1.0, 1.0 - 2.5e-9, 1.0 - 1e-7, 0.0, runtime_nan()];
+        let err = [1e-9, 2e-9, 2e-9, 0.0, 0.0];
+        // 1 − 2.5e-9 ties 1 with an error of 1e-9 and not without one.
+        let p = p_fwe(&null, &[1.0, 1.0], Some((&err, &[1e-9, 0.0]))).unwrap();
+        assert_eq!(p, [3.0 / 5.0, 2.0 / 5.0]);
+        // Per draw 3/5, 3/5, 4/5, 1 and 0 (NaN): three are at most the first.
+        assert_eq!(min_p_value(&[&null], Some(&[&err])).unwrap(), 3.0 / 5.0);
+        // An infinite value ties only with itself.
+        let inf = [f64::INFINITY, 1e300, f64::NEG_INFINITY];
+        let e = [f64::INFINITY, 1.0, f64::INFINITY];
+        assert_eq!(
+            p_fwe(&inf, &inf, Some((&[1.0; 3], &e))).unwrap(),
+            [1.0 / 3.0, 2.0 / 3.0, 1.0]
+        );
+
+        let ok: &[f64] = &[0.0; 5];
+        for bad in [-1e-9, f64::NAN] {
+            let bad: &[f64] = &[0.0, 0.0, bad, 0.0, 0.0];
+            for err in [(bad, ok), (ok, bad)] {
+                assert!(matches!(
+                    p_fwe(&null, &null, Some(err)),
+                    Err(StatError::DomainError(_))
+                ));
+            }
+            assert!(matches!(
+                min_p_value(&[&null], Some(&[bad])),
+                Err(StatError::DomainError(_))
+            ));
+        }
+        let short: &[f64] = &[0.0; 4];
+        for err in [(short, ok), (ok, short)] {
+            assert!(matches!(
+                p_fwe(&null, &null, Some(err)),
+                Err(StatError::MismatchedLengths { .. })
+            ));
+        }
+        for errs in [&[short][..], &[ok, ok]] {
+            assert!(matches!(
+                min_p_value(&[&null], Some(errs)),
+                Err(StatError::MismatchedLengths { .. })
+            ));
+        }
     }
 }

@@ -2,12 +2,15 @@
 use crate::Sidedness;
 use crate::error::{StatError, check_prob};
 use crate::htest::ci::{check_level, z_crit};
-use crate::htest::fisher::REL_ERR;
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect, no_scheme,
 };
 use crate::math::{self, MAX_EXACT_INT};
 use crate::special::masses;
+
+/// The two-sided p counts a mass as no larger than the observed one up to this
+/// factor, as R and SciPy, so masses equal on paper are not split by rounding.
+const REL_ERR: f64 = 1.0 + 1e-7;
 
 /// `(P(X ≤ k), P(X > k))` for X ~ Binomial(n, p), any integer `k`, the smaller
 /// tail evaluated directly (`special::masses::binom_tails`).
@@ -89,6 +92,7 @@ fn binom_two_sided(x: f64, n: f64, p: f64) -> f64 {
 #[non_exhaustive]
 pub enum ProportionH {
     /// The success probability is `p0`. `Greater` is the alternative `p > p0`.
+    #[doc(alias("binom.test", "binomtest"))]
     Rate {
         /// The success probability under the null hypothesis, in [0, 1].
         p0: f64,

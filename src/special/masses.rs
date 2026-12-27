@@ -1,12 +1,14 @@
 //! Binomial, Poisson and hypergeometric masses, and the binomial tails.
 //!
 //! At counts up to `DIRECT_MAX` the binomial and Poisson masses are the plain product of powers and
-//! factorials, for speed; above it they take the saddle-point forms of `saddle`.
+//! factorials and the hypergeometric one a quotient of factorials, for speed; above it they take the saddle-point
+//! forms of `saddle`, the hypergeometric one only from `N` = 1024, with stored `ln n!` between.
 #![cfg_attr(not(feature = "dist"), allow(dead_code))]
 
 use crate::dd::{Dd, dd_add, dd_neg, pow_carry, quick_two_sum, two_prod, two_sum};
 use crate::math;
 use crate::special::incomplete::{beta_reg_parts, pq_from_parts, value_of_dd, value_of_parts};
+use crate::special::ln_factorial_table::LN_FACT;
 use crate::special::saddle::{bd0, bd0_f64, binom_dev, binom_saddle, stirlerr};
 
 /// Largest `|E|` at which the binomial mass `e^{E}` at `k = 0` or `k = n`
@@ -16,11 +18,12 @@ const MASS_DD_FROM: f64 = 5.0;
 
 /// Largest count of the direct products [`binom_direct`] and
 /// [`poisson_direct`]: to it their rounding, `≈ (n/4 + 23)·ε/2`, is below 1e-14.
+/// Also the largest `N` of [`hyper_direct`].
 const DIRECT_MAX: usize = 255;
 
 /// `i!/64^i`, correctly rounded but for ≈ 1e-30 relative: a double-double
 /// product. The scale keeps `i!` in the f64 range past 170 and cancels in
-/// `n!/(k!·(n − k)!)`. All are in (2⁻⁸⁹, 2¹⁴⁶).
+/// `n!/(k!·(n − k)!)` and in [`hyper_direct`]. All are in (2⁻⁸⁹, 2¹⁴⁶).
 static FACT: [f64; DIRECT_MAX + 1] = {
     let mut t = [1.0; DIRECT_MAX + 1];
     let (mut hi, mut lo) = (1.0, 0.0);
@@ -202,8 +205,12 @@ fn binom_tail_sum(k: f64, rest: f64, p: f64) -> (f64, bool) {
 /// The `k`-free part of [`hyper_saddle`] for the hypergeometric of `n` draws
 /// from `N` (`big_n`): `(s, flip, E₃, f₃)`, with `s` the smaller of `n/N`,
 /// `(N−n)/N`, `flip` set when it is `(N−n)/N`, and `(E₃, f₃)` the third
-/// binomial `b(n; N, p)`, for the caller to keep.
+/// binomial `b(n; N, p)`, for the caller to keep. Zeros below `N` = 1024, where [`LN_FACT`] serves and nothing
+/// reads them.
 pub(crate) fn hyper_saddle_base(big_n: i64, n: i64) -> (f64, bool, Dd, f64) {
+    if big_n < LN_FACT.len() as i64 {
+        return (0.0, false, (0.0, 0.0), 0.0);
+    }
     let flip = n > big_n - n;
     let (a3, b3, s) = if flip {
         (big_n - n, n, (big_n - n) as f64 / big_n as f64)
@@ -222,6 +229,9 @@ pub(crate) fn hyper_saddle_base(big_n: i64, n: i64) -> (f64, bool, Dd, f64) {
 /// cancel). `p = n/N` puts all three near their modes; each `b` in
 /// `binom_saddle` form with `s` attached to the drawn or undrawn counts.
 /// The three `½·ln(2π·a·b/n)` terms combine into `F`, one product.
+///
+/// Below `N` = 1024 instead `F = 1` and `E` the sum of nine stored `ln n!`: the high parts are multiples of 2⁻³², so
+/// their sum is exact, and the low parts give `E` within 1e-24.
 pub(crate) fn hyper_saddle(
     (s, flip, e3, f3): (f64, bool, Dd, f64),
     big_n: i64,
@@ -231,6 +241,17 @@ pub(crate) fn hyper_saddle(
 ) -> (Dd, f64) {
     let (a1, b1) = (k, kk - k);
     let (a2, b2) = (n - k, big_n - kk - n + k);
+    if big_n < LN_FACT.len() as i64 {
+        let sum = |is: &[i64]| {
+            is.iter().fold((0.0, 0.0), |(h, l), &i| {
+                let (hi, lo) = LN_FACT[i as usize & (LN_FACT.len() - 1)];
+                (h + hi, l + lo)
+            })
+        };
+        let num = sum(&[kk, big_n - kk, n, big_n - n]);
+        let den = sum(&[big_n, a1, b1, a2, b2]);
+        return ((num.0 - den.0, num.1 - den.1), 1.0);
+    }
     let f = |a: i64, b: i64| {
         let (a, b) = if flip { (b, a) } else { (a, b) };
         binom_saddle(a as f64, b as f64, s)
@@ -239,19 +260,29 @@ pub(crate) fn hyper_saddle(
     (dd_add(dd_add(e1, e2), dd_neg(e3)), f3 / (f1 * f2))
 }
 
+/// `(num, den)` with the hypergeometric mass `f(k) = num/den`, for `k` in the support and `N = big_n ≤ DIRECT_MAX`:
+/// the factorials of the four margins of the 2×2 table over `N!` and those of its four cells, from [`FACT`]. Nine
+/// rounded factors: the quotient is within 9.9e-16 relative and a normal f64 for every such table.
+#[inline(always)]
+fn hyper_direct(big_n: i64, kk: i64, n: i64, k: i64) -> (f64, f64) {
+    let f = |i: i64| FACT[i as usize & DIRECT_MAX];
+    let num = (f(kk) * f(big_n - kk)) * (f(n) * f(big_n - n));
+    let den = f(big_n) * ((f(k) * f(kk - k)) * (f(n - k) * f(big_n - kk - n + k)));
+    (num, den)
+}
+
 /// `1/f(k)` of the hypergeometric, `k` in the support and `d = k − K·n/N` at most 1 in size,
-/// `0 < K, n < N`, in plain f64 (within 2e-15 relative) for the sampler. To `N = DIRECT_MAX` the quotient of factorials.
+/// `0 < K, n < N`, in plain f64 (within 2e-15 relative) for the sampler. To `N = DIRECT_MAX` the quotient [`hyper_direct`].
 /// Above, Stirling's formula for all nine: the powers combine into `Π (E/O)^O` over the four cells of the 2×2 table,
 /// `O` the count and `E` its expectation, so the exponent is a sum of `bd0(O, E)` and `δ`.
 pub(crate) fn hyper_inv_mass(big_n: i64, kk: i64, n: i64, k: i64, d: f64) -> f64 {
     const TAU: f64 = core::f64::consts::TAU;
+    if big_n <= DIRECT_MAX as i64 {
+        let (num, den) = hyper_direct(big_n, kk, n, k);
+        return den / num;
+    }
     let cells = [k, kk - k, n - k, big_n - kk - n + k];
     let margins = [kk, big_n - kk, n, big_n - n];
-    if big_n <= DIRECT_MAX as i64 {
-        let f = |i: i64| FACT[i as usize & DIRECT_MAX];
-        let p = |[a, b, c, d]: [i64; 4]| (f(a) * f(b)) * (f(c) * f(d));
-        return f(big_n) * p(cells) / p(margins);
-    }
     let nf = big_n as f64;
     let (mut e, mut num, mut den) = (stirlerr(nf), TAU * nf, 1.0);
     // `O − E` is `d` for all four but for the sign.
@@ -273,13 +304,11 @@ pub(crate) fn hyper_inv_mass(big_n: i64, kk: i64, n: i64, k: i64, d: f64) -> f64
     math::sqrt(num / den) * math::exp(e)
 }
 
-/// The hypergeometric mass at `k` in the support, support of two or more
-/// points, given [`hyper_saddle_base`]: `√F·e^{E}` from [`hyper_saddle`], the
-/// exponent kept as a double-double, so the mass keeps ≈ ε relative even
-/// where `ln f(k)` nears −745 (as `exp` of an f64 log it would carry
-/// `|ln f|·ε`). `value_of_dd` rescales where `e^{E_hi}` alone would be
-/// subnormal. `shift` is added to the exponent (0, or 700 so that a tail sum
-/// keeps subnormal terms whole).
+/// The hypergeometric mass at `k` in the support, support of two or more points, given [`hyper_saddle_base`]:
+/// `m·e^{E}` of [`hyper_mass_parts`]. The exponent stays a double-double, so the mass keeps ≈ ε relative even where
+/// `ln f(k)` nears −745 (as `exp` of an f64 log it would carry `|ln f|·ε`). `value_of_dd` rescales where `e^{E_hi}`
+/// alone would be subnormal. `shift` is added to the exponent (0, or 700 so that a tail sum keeps subnormal terms
+/// whole).
 pub(crate) fn hyper_mass(
     base: (f64, bool, Dd, f64),
     big_n: i64,
@@ -288,8 +317,27 @@ pub(crate) fn hyper_mass(
     k: i64,
     shift: f64,
 ) -> f64 {
+    let (m, e) = hyper_mass_parts(base, big_n, kk, n, k);
+    value_of_dd(m, (e.0 + shift, e.1))
+}
+
+/// `(m, E)` with the hypergeometric mass `f(k) = m·e^{E}`, arguments as for [`hyper_mass`]: the quotient
+/// [`hyper_direct`] with `E = 0` to `N = DIRECT_MAX`, above it `m = √F` and `E` of [`hyper_saddle`]. The form depends
+/// on `N` alone, so all masses of one distribution come from the same one.
+#[inline]
+pub(crate) fn hyper_mass_parts(
+    base: (f64, bool, Dd, f64),
+    big_n: i64,
+    kk: i64,
+    n: i64,
+    k: i64,
+) -> (f64, Dd) {
+    if big_n <= DIRECT_MAX as i64 {
+        let (num, den) = hyper_direct(big_n, kk, n, k);
+        return (num / den, (0.0, 0.0));
+    }
     let (e, f) = hyper_saddle(base, big_n, kk, n, k);
-    value_of_dd(math::sqrt(f), (e.0 + shift, e.1))
+    (math::sqrt(f), e)
 }
 
 #[cfg(test)]

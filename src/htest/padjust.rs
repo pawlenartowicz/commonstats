@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 /// let q = p_adjust_bh(&[0.01, 0.04, 0.03, 0.5]).unwrap();
 /// assert_eq!(q, [0.04, 0.04 * (4.0 / 3.0), 0.04 * (4.0 / 3.0), 0.5]);
 /// ```
+#[doc(alias("p.adjust", "false_discovery_control"))]
 pub fn p_adjust_bh(p: &[f64]) -> Result<Vec<f64>, StatError> {
     if p.iter().any(|x| !(0.0..=1.0).contains(x)) {
         return Err(StatError::DomainError(

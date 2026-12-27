@@ -5,8 +5,8 @@
 //! scripts/gen_oracle.py descriptives — mpmath truth, scipy+R cross-check.
 use commonstats::nan::{complete, complete_pairs};
 use commonstats::{
-    Ddof, StatError, count, cov, describe, kurtosis_excess, mean, median, pearson, sd, skewness,
-    var,
+    Ddof, StatError, count, cov, describe, kurtosis_excess, mean, median, pearson, quantile, sd,
+    skewness, var,
 };
 use serde::Deserialize;
 
@@ -34,6 +34,13 @@ struct UnaryCase {
     median: f64,
     skewness: f64,
     kurtosis: f64,
+    quantiles: Vec<QuantileCase>,
+}
+
+#[derive(Deserialize)]
+struct QuantileCase {
+    q: f64,
+    expected: f64,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +77,10 @@ fn descriptives_match_oracle() {
         assert_close(&format!("{lbl} median"), got_med, c.median, TOL);
         assert_close(&format!("{lbl} skewness"), got_skew, c.skewness, TOL);
         assert_close(&format!("{lbl} kurtosis"), got_kurt, c.kurtosis, TOL);
+        for k in &c.quantiles {
+            let got = quantile(&c.xs, k.q).unwrap();
+            assert_close(&format!("{lbl} quantile({})", k.q), got, k.expected, TOL);
+        }
     }
     for (i, c) in f.binary.iter().enumerate() {
         let lbl = format!("binary[{i}]");
@@ -185,6 +196,7 @@ fn batch_propagates_nan() {
         ("skewness", skewness(&xs).unwrap()),
         ("kurtosis_excess", kurtosis_excess(&xs).unwrap()),
         ("median", median(&xs).unwrap()),
+        ("quantile", quantile(&xs, 0.0).unwrap()),
         ("min", commonstats::min(&xs).unwrap()),
         ("max", commonstats::max(&xs).unwrap()),
         ("range", commonstats::range(&xs).unwrap()),
@@ -239,6 +251,9 @@ fn inf_is_ordinary() {
     assert_eq!((d.q1, d.median, d.q3), (-inf, 1.5, inf));
     let d = describe(&[-inf, inf]).unwrap();
     assert!(d.q1.is_nan() && d.median.is_nan() && d.q3.is_nan());
+    assert_eq!(quantile(&[-inf, 0.0, 1.0, 2.0], 0.25).unwrap(), -inf);
+    let e = |q| quantile(&[-inf, inf], q).unwrap();
+    assert!(e(0.0) == -inf && e(0.5).is_nan() && e(1.0) == inf);
 }
 
 #[test]
@@ -267,4 +282,17 @@ fn variance_of_a_long_vector() {
     let want = (n * sq - sum * sum) as f64 / (n * n) as f64 / (8_388_608.0 * 8_388_608.0);
     let got = commonstats::var(&xs, commonstats::Ddof::Population).unwrap();
     assert!((got / want - 1.0).abs() < 1e-14, "{got} {want}");
+}
+
+#[test]
+fn quantile_errors() {
+    for q in [-0.1, 1.1, f64::NAN] {
+        for xs in [&[1.0, 2.0][..], &[]] {
+            assert!(matches!(
+                quantile(xs, q),
+                Err(StatError::ProbabilityOutOfRange(_))
+            ));
+        }
+    }
+    assert_eq!(quantile(&[], 0.5), Err(StatError::EmptyInput));
 }

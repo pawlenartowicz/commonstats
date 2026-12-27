@@ -5,7 +5,7 @@
 
 Areas: special htest dist density transform descriptives dist_extreme htest_fits htest_perm htest_rank multi linalg
 linalg_scales htest_ols htest_ols_weird htest_ols_large htest_cor_near htest_logistic htest_logistic_skewed
-htest_rankcor.
+htest_rankcor htest_signedrank.
 mpmath/scipy/numpy/statsmodels/Rscript are *generation-time* tools only — never crate or CI dependencies (CI runs only
 `cargo test` against the committed fixtures).
 
@@ -22,8 +22,8 @@ The values of the distributions and special functions themselves are checked by
 `tests/accuracy.rs`; `special` here covers only logsumexp, and `dist` /
 `dist_extreme` only the moments. `dist_extreme` is mpmath only.
 """
-import itertools, json, os, math, sys, subprocess, tempfile, warnings
-from bisect import bisect_right
+import itertools, json, os, math, re, sys, subprocess, tempfile, warnings
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 import numpy as np
 from scipy import special as sp
@@ -993,8 +993,8 @@ def gen_transform():
 def gen_descriptives():
     """Three-source oracle fixtures for the exported descriptive statistics.
 
-    Covers mean, var (both ddof), sd (both ddof), median, skewness (g1),
-    kurtosis (excess), cov, and pearson.  R is n/a for skewness and kurtosis
+    Covers mean, var (both ddof), sd (both ddof), median, quantiles (type 7),
+    skewness (g1), kurtosis (excess), cov, and pearson.  R is n/a for skewness and kurtosis
     (no base-R function); those are scipy-only in the gate.  `sum`, `count`,
     `min`, `max`, and `range` return exact integers / comparisons, so they get
     no floating-point oracle fixture: `range` is tested inline in
@@ -1009,10 +1009,11 @@ def gen_descriptives():
         m = _h_mean(xs_)
         return mp.fsum([(mp.mpf(x) - m)**2 for x in xs_]) / len(xs_)
 
-    def mp_median(xs_):
+    def mp_quantile(xs_, q):
+        # type 7 at the exact f64 q
         s = sorted(mp.mpf(x) for x in xs_)
         n = len(s)
-        h = mp.mpf(n - 1) / 2
+        h = (n - 1) * mp.mpf(q)
         lo, hi = int(mp.floor(h)), int(mp.ceil(h))
         return s[lo] + (h - lo) * (s[hi] - s[lo])
 
@@ -1061,6 +1062,8 @@ def gen_descriptives():
     xs_b = [1.0, 2.0, 3.0, 4.0, 5.0]
     ys_b = [2.0, 1.0, 4.0, 3.0, 6.0]
 
+    QS = [0.0, 0.025, 0.1, 0.25, 1 / 3, 0.9, 0.975, 1.0]
+
     # R jobs (R n/a for var_pop / sd_pop / skewness / kurtosis)
     rj, ri = [], {}
     def addj(key, func, args):
@@ -1070,6 +1073,8 @@ def gen_descriptives():
         addj(f"{tag}_var",    "desc_var",    v)
         addj(f"{tag}_sd",     "desc_sd",     v)
         addj(f"{tag}_median", "desc_median", v)
+        for q in QS:
+            addj(f"{tag}_q{q}", "desc_quantile", [q] + v)
     nb = len(xs_b)
     addj("bin_cov",     "desc_cov",     [nb] + xs_b + ys_b)
     addj("bin_pearson", "desc_pearson", [nb] + xs_b + ys_b)
@@ -1085,9 +1090,10 @@ def gen_descriptives():
         t_vp    = mp_var_pop(v)
         t_sds   = mp.sqrt(t_vs)
         t_sdp   = mp.sqrt(t_vp)
-        t_med   = mp_median(v)
+        t_med   = mp_quantile(v, 0.5)
         t_skew  = mp_skewness(v)
         t_kurt  = mp_kurtosis(v)
+        t_q     = [mp_quantile(v, q) for q in QS]
 
         sp_mean  = float(np.mean(v))
         sp_vs    = float(np.var(v, ddof=1))
@@ -1097,6 +1103,8 @@ def gen_descriptives():
         sp_med   = float(np.median(v))
         sp_skew  = float(st.skew(v))     # bias=True (Fisher g1, biased)
         sp_kurt  = float(st.kurtosis(v)) # fisher=True, bias=True (excess, biased)
+        sp_q     = [float(np.quantile(v, q, method="linear")) for q in QS]
+        r_q      = [R[f"{tag}_q{q}"] for q in QS]
 
         gate += [
             (f"{tag}/mean",       t_mean, {"scipy": sp_mean, "r": R[f"{tag}_mean"]}),
@@ -1108,6 +1116,7 @@ def gen_descriptives():
             (f"{tag}/skewness",   t_skew, {"scipy": sp_skew, "r": None}),
             (f"{tag}/kurtosis",   t_kurt, {"scipy": sp_kurt, "r": None}),
         ]
+        gate += [(f"{tag}/quantile({q})", t, {"scipy": a, "r": b}) for q, t, a, b in zip(QS, t_q, sp_q, r_q)]
         unary_records.append({
             "xs":         v,
             "mean":       _f64(t_mean),
@@ -1128,6 +1137,8 @@ def gen_descriptives():
                 "skewness":   _xc1(t_skew, sp_skew),
                 "kurtosis":   _xc1(t_kurt, sp_kurt),
             },
+            "quantiles": [{"q": q, "expected": _f64(t), "xcheck": _xc(t, a, b)}
+                          for q, t, a, b in zip(QS, t_q, sp_q, r_q)],
         })
 
     t_cov = mp_cov(xs_b, ys_b)
@@ -1547,6 +1558,59 @@ def _check_stream():
     assert _gen_signs(12, 5, 77) == [1., -1., 1., 1., -1., -1., -1., 1., 1., 1., -1., -1.]
 
 
+def _hypergeometric(nn, kk, n, rng):
+    """One hypergeometric draw by the rule of the crate's sampler, exact or in mpmath: the
+    minority colour and the smaller sample; below sd 15 inversion in the order mode, +1, −1, +2, …;
+    from there Stadlober's HRUA, whose squeezes only shorten the test `2·ln x ≤ ln f(k)/f(mode)`."""
+    g, m = min(kk, nn - kk), min(n, nn - n)
+    k = 0
+    if g and m:
+        mode = (m + 1) * (g + 1) // (nn + 2)
+        var = Fraction((nn - m) * m * g * (nn - g), nn * nn * (nn - 1))
+        if var < 225:
+            w, end = rng.u32(), False
+            u = Fraction(2 * w + 1, 2 ** 33)
+            if (w + 2 ** 22) % 2 ** 32 < 2 ** 23:    # within 2^-10 of 0 or 1: a second word
+                w = w << 32 | rng.u32()
+                end = w >> 63 == 1
+                u = Fraction(2 * ((_M64 - w) if end else w) + 1, 2 ** 65)
+            f = lambda j: Fraction(math.comb(g, j) * math.comb(nn - g, m - j), math.comb(nn, m)) \
+                if 0 <= j <= min(g, m) else Fraction(0)
+            order = [mode] + [j for i in range(1, min(g, m) + 1) for j in (mode + i, mode - i)]
+            u, s = 1 - u if end else u, Fraction(0)
+            for j in order:
+                s += f(j)
+                if f(j) and s >= u:
+                    k = j
+                    break
+        else:
+            lf = lambda j: -mp.fsum(mp.loggamma(i + 1) for i in (j, g - j, m - j, nn - g - m + j))
+            sd = mp.sqrt(mp.mpf(var.numerator) / var.denominator + mp.mpf(1) / 2)
+            off = mp.mpf(1) / 2 - (mode - mp.mpf(g * m) / nn)
+            d1, d2 = 2 * mp.sqrt(2 / mp.e), 3 - 2 * mp.sqrt(3 / mp.e)
+            cap = min(m + 1, g + 1, mode + int(off + 16 * sd))
+            while True:
+                x, y = (mp.mpf(2 * rng.u32() + 1) / 2 ** 33 for _ in range(2))
+                k = mode + int(mp.floor(off + (d1 * sd + d2) * (y - mp.mpf(1) / 2) / x))
+                if 0 <= k < cap and 2 * mp.log(x) <= lf(k) - lf(mode):
+                    break
+    k = m - k if kk > nn - kk else k
+    return k if n < nn - n else kk - k
+
+
+def _random_table(table, draw, seed):
+    """Draw `draw` ≥ 1 of the independence null: the cells row-major, each hypergeometric given
+    those before it, both margins fixed."""
+    rng, left, out = _Stream(seed, draw, _TAG_RESAMPLE), [sum(c) for c in zip(*table)], []
+    for row in table:
+        need, pool = sum(row), sum(left)
+        for j, c in enumerate(left):
+            x = _hypergeometric(pool, c, need, rng) if pool else 0
+            out.append(x)
+            pool, left[j], need = pool - c, c - x, need - x
+    return out
+
+
 def _p_t_one(z):
     n = len(z); m = mp.fsum(z) / n
     v = mp.fsum([(x - m) ** 2 for x in z]) / (n - 1)
@@ -1712,17 +1776,16 @@ def gen_htest_perm():
 
     def table_case(table, n_perm, seed):
         cols = len(table[0]); cells = [c for r in table for c in r]
-        rows_u, cols_u = [], []
-        for c, k in enumerate(cells):
-            rows_u += [c // cols] * k; cols_u += [c % cols] * k
-        def stat(idx):
-            t = [0] * len(cells)
-            for u, i in enumerate(idx):
-                t[rows_u[u] * cols + cols_u[i]] += 1
-            return _p_chi2(t, cols)
-        shuffle_case("table", len(rows_u), n_perm, seed, stat, {"table": table})
+        stats = [_p_chi2(cells, cols)] + [_p_chi2(_random_table(table, d, seed), cols) for d in range(1, n_perm)]
+        p, null_max = _perm_p(stats, "greater")
+        cases.append({"test": "table", "table": table, "side": "greater", "n_perm": n_perm, "seed": seed,
+                      "n_draws": n_perm, "exact": False, "expected": p, "null_max": null_max,
+                      "failed": 0, "scipy": None})
     table_case([[3, 1, 4], [1, 5, 2]], 2000, 9)
     table_case([[5, 1], [2, 6]], 2000, 10)
+    # Cells drawn by rejection (sd above 15), and some by either method.
+    table_case([[5100, 4900], [4950, 5150]], 2000, 12)
+    table_case([[2000, 1500, 30], [1900, 1650, 25], [40, 35, 2]], 2000, 13)
 
     def ranksum_case(a, b, n_perm, seed):
         pool = a + b
@@ -1742,11 +1805,14 @@ def gen_htest_perm():
         pool = a + b
         def stat(idx):
             s = [pool[i] for i in idx]
-            t = _bm_truth(s[:len(a)], s[len(a):])[0]
-            return mp.nan if t is None else t
+            t, _, p_hat, _ = _bm_truth(s[:len(a)], s[len(a):])
+            if t is not None:
+                return t
+            # Both variances 0: ±∞ for a separated split, 0/0 for an all-tied one.
+            return mp.inf if p_hat == 1 else -mp.inf if p_hat == 0 else mp.nan
         shuffle_case("bm", len(pool), n_perm, seed, stat, {"a": a, "b": b})
     bm_case(normals(8), normals(9, 0.4), 999, 11)
-    # Some splits are all tied, some separated: those draws are NaN.
+    # The splits {1, 1, 1} | {2, 2, 2} and the reverse are separated: those draws are ±∞.
     bm_case([1.0, 1.0, 2.0], [1.0, 2.0, 2.0], 20, 3)
 
     def ks2_case(a, b, n_perm, seed):
@@ -2389,8 +2455,8 @@ def gen_htest_ks1():
                          "truth": t is not None, "_t": t})
 
     ws = (0.1, 0.3, 0.5, 0.754, 2, 2.6, 2.7, 4, 5.9, 10, 18)
-    # n = 3000 and 1e4: one point each side of ⌈n·d⌉ = 100, where the
-    # two-sided test switches from Durbin's matrix to the approximation.
+    # n = 3000 and 1e4: one point each side of ⌈n·d⌉ = 100, the end of
+    # Durbin's matrix under `KsExact::Auto`.
     plan = [(n, ws, True) for n in (1, 2, 5, 50, 140, 141, 1000, 100000)]
     plan += [(3000, (2, 4), False), (10000, (0.3, 1.5), False)]
     for n, ws_n, edges in plan:
@@ -2468,7 +2534,7 @@ def _fisher_weights(a, b, c, d):
 
 def _fisher_truth(a, b, c, d, level, guess):
     """p for each side, the conditional MLE and the CI of the odds ratio from
-    the definition: R's two-sided rule (masses at most d_obs·(1 + 1e-7)), the
+    the definition: the two-sided rule (masses at most d_obs·(1 + 1e-14)), the
     MLE where the noncentral mean is x, the CI ends where the upper / lower
     noncentral tail is α = (1 − level)/2; roots by `mp.findroot` on ln ψ from
     `guess` (SciPy's values). +∞ is returned as None."""
@@ -2477,7 +2543,7 @@ def _fisher_truth(a, b, c, d, level, guess):
     i = x - lo
     if exact:
         tot = sum(w)
-        two = sum(v for v in w if v <= w[i] * (1 + Fraction(1, 10 ** 7)))
+        two = sum(v for v in w if v <= w[i] * (1 + Fraction(1, 10 ** 14)))
         ps = {"less": Fraction(sum(w[:i + 1]), tot), "greater": Fraction(sum(w[i:]), tot),
               "two_sided": Fraction(two, tot)}
         ps = {s: mp.mpf(v.numerator) / v.denominator for s, v in ps.items()}
@@ -2485,7 +2551,7 @@ def _fisher_truth(a, b, c, d, level, guess):
     else:
         tot = mp.fsum(w)
         ps = {"less": mp.fsum(w[:i + 1]) / tot, "greater": mp.fsum(w[i:]) / tot,
-              "two_sided": mp.fsum(v for v in w if v <= w[i] * (1 + mp.mpf("1e-7"))) / tot}
+              "two_sided": mp.fsum(v for v in w if v <= w[i] * (1 + mp.mpf("1e-14"))) / tot}
     def nc(t):
         e = [v * mp.exp(t * (j - i)) for j, v in enumerate(w)]
         z = mp.fsum(e)
@@ -3068,7 +3134,10 @@ def gen_htest_cor_near():
     """The correlation test and its Fisher-z CI for |r| from 0.7 up to 1
     (htest_cor_near.json): `u` = 1 − r² exact from the stored f64 pairs, then t,
     p and the CI ends at 60 digits; for n ≤ 8 also the permutation p and largest
-    t of 2000 draws of the published stream, from the exact t of each draw."""
+    t of 2000 draws of the published stream, from the exact t of each draw. The
+    draws take values typed with decimals as those decimals (2.001 is 2001/1000)
+    where both samples are below 2**43 steps of a power of ten, and as stored
+    elsewhere."""
     rng = np.random.default_rng(20261222)
     a4 = np.arange(1.0, 5.0)
     data = [(f"one point off by {d:g}", a4, a4 + [0, d, 0, 0]) for d in (0.5, 1e-1, 1e-3, 1e-5, 1e-7, 1e-8, 1e-10, 1e-13)]
@@ -3081,9 +3150,14 @@ def gen_htest_cor_near():
     a = rng.normal(size=20)
     data.append(("far from 0", 1000 + a, 1e6 + 3 * a + 1e-3 * rng.normal(size=20)))
     out = []
-    for name, a, b in data:
-        n = len(a)
-        fa, fb = ([Fraction(float(v)) for v in w] for w in (a, b))
+
+    def typed(w):
+        f = [Fraction(repr(float(v))) for v in w]
+        step = math.lcm(*(v.denominator for v in f))
+        return f if all(abs(v * step) < 2**43 for v in f) else None
+
+    def t_of(fa, fb):
+        n = len(fa)
         ma, mb = sum(fa) / n, sum(fb) / n
         da, db = [v - ma for v in fa], [v - mb for v in fb]
         saa, sbb = sum(v * v for v in da), sum(v * v for v in db)
@@ -3095,6 +3169,11 @@ def gen_htest_cor_near():
             t = mp.inf if q is None else mp.sqrt(mp.mpf(q.numerator) / q.denominator)
             return u, t if sab >= 0 else -t
 
+        return u_t, db
+
+    for name, a, b in data:
+        n = len(a)
+        u_t, db = t_of(*([Fraction(float(v)) for v in w] for w in (a, b)))
         u, t = u_t(db)
         um = mp.mpf(u.numerator) / u.denominator
         z = mp.sign(t) * mp.log((1 + mp.sqrt(1 - um)) / mp.sqrt(um))
@@ -3105,6 +3184,9 @@ def gen_htest_cor_near():
             half = mp.sqrt(2) * mp.erfinv(mp.mpf(level)) / mp.sqrt(n - 3)
             row["ci"].append([level, float(mp.tanh(z - half)), float(mp.tanh(z + half))])
         if n <= 8:
+            ta, tb = typed(a), typed(b)
+            if ta and tb:
+                u_t, db = t_of(ta, tb)
             seen = {}
             stats = []
             for d in range(2000):
@@ -3208,11 +3290,12 @@ def gen_htest_logistic_skewed():
 # ===========================================================================
 # Area: htest_rankcor — Spearman's and Kendall's tests. Writes rankcor_null.json
 # (the null distributions by size) and htest_rankcor.json (samples). Truth is
-# from the definitions: orders counted in Python integers, midranks and pairs in
-# rationals, the t and normal tails and the corrected Spearman tail in mpmath.
-# SciPy and R are cross-checks where they compute the same p. They do not for an
-# exact Spearman p (R's is 0 for a perfect order from n = 10, SciPy's is the t
-# tail) nor for R's upper Kendall tail near 0 (a difference from 1).
+# from the definitions: orders counted in Python integers, with ties too,
+# midranks and pairs in rationals, the corrected Spearman tail and the Pearson
+# curve in mpmath. SciPy and R are cross-checks where they compute the same p:
+# Kendall's without ties up to n = 100. They do not for an exact Spearman p (R's
+# is 0 for a perfect order from n = 10, SciPy's is the t tail), for R's upper
+# Kendall tail near 0 (a difference from 1), nor with ties (t and normal tails).
 # ===========================================================================
 def _spearman_counts(n):
     """Permutations of n by Σ(i − π(i))²/2 = 0, 1, …, as one polynomial in z held
@@ -3253,7 +3336,8 @@ def _spearman_upper(q, n):
     the beta on (−1, 1) with the variance 1/(n−1), times 1 plus the degree 4 and 6
     terms of its orthogonal polynomials (Gegenbauer, λ = (n−3)/2) that make the 4th
     and 6th moments those of r_s; integrated from x, half a step below
-    r_s = 1 − 12q/(n³−n). Not below 1/n!, the tail of the one perfect order."""
+    r_s = 1 − 12q/(n³−n). The two terms are an exponent beside the series of
+    src/htest/spearman_fit_table.rs. Not below 1/n!, the tail of the one perfect order."""
     x = 1 - mp.mpf(12 * q + 6) / (n ** 3 - n)
     m4, m6 = (mp.mpf(m.numerator) / m.denominator for m in _spearman_moments(n))
     d4 = m4 - mp.mpf(3) / ((n - 1) * (n + 1))
@@ -3268,8 +3352,11 @@ def _spearman_upper(q, n):
     dp4 = 4 * x * (x * x - mp.mpf(3) / (n + 3))
     dp6 = 6 * x * (x ** 4 - 10 * x * x / (n + 7) + mp.mpf(15) / ((n + 5) * (n + 7)))
     f = mp.gamma(mp.mpf(n - 1) / 2) / (mp.sqrt(mp.pi) * mp.gamma(mp.mpf(n - 2) / 2)) * (1 - x * x) ** (mp.mpf(n - 2) / 2)
-    tail = mp.betainc(mp.mpf(n - 2) / 2, 0.5, 0, 1 - x * x, regularized=True) / 2 + f * (e4 * dp4 + e6 * dp6)
-    return max(tail, 1 / mp.factorial(n))
+    tail = mp.betainc(mp.mpf(n - 2) / 2, 0.5, 0, 1 - x * x, regularized=True) / 2
+    table = open(os.path.join(OUT, "..", "..", "src", "htest", "spearman_fit_table.rs")).read()
+    fit = [[mp.mpf(v) for v in row.split(",")] for row in re.findall(r"&\[([-\d., e]+)\]", table)]
+    g = sum(mp.mpf(n) ** (1 - j) * x ** (8 - 2 * j) * mp.polyval(p[::-1], x * x) for j, p in enumerate(fit))
+    return max(tail * mp.exp(f * (e4 * dp4 + e6 * dp6) / tail + g), 1 / mp.factorial(n))
 
 
 def _spearman_moments(n):
@@ -3287,6 +3374,99 @@ def _kendall_counts(n):
     for j in range(2, n + 1):
         c = [sum(c[max(0, i - j + 1):i + 1]) for i in range(len(c) + j - 1)]
     return c
+
+
+def _tie_sizes(v):
+    return [sum(1 for x in v if x == u) for u in sorted(set(v))]
+
+
+def _tied_counts(ga, gb, kendall):
+    """Arrangements of tie groups ga against gb by score, in Python integers:
+    ({score: count}, count of all). Spearman's score is Σ r·q of the doubled
+    centred midranks. Each group of `a` takes its values from all groups of `b` at
+    once; the counts of a state are one integer, a fixed number of bits a score.
+    Checked in gen_htest_rankcor by enumeration."""
+    if math.prod(t + 1 for t in ga) < math.prod(t + 1 for t in gb):
+        ga, gb = gb, ga
+    n = sum(ga)
+    total = math.factorial(n) // math.prod(map(math.factorial, ga))
+    bits = total.bit_length() + 1
+    def ranks(g):
+        r = [2 * sum(g[:i]) + t - n for i, t in enumerate(g)]
+        step = math.gcd(*(x - r[0] for x in r)) or 1
+        return r[0], step, [(x - r[0]) // step for x in r]
+    (a0, sa, ra), (b0, sb, rb) = ranks(ga), ranks(gb)
+    def picks(free, left):
+        """(counts, ways) of every way to take `left` values from `free`."""
+        if len(free) == 1:
+            return [((left,), math.comb(free[0], left))] if left <= free[0] else []
+        return [((x,) + rest, math.comb(free[0], x) * w)
+                for x in range(min(left, free[0]) + 1) for rest, w in picks(free[1:], left - x)]
+    states, placed, offset = {(0,) * len(gb): 1}, 0, 0
+    for t, a in zip(ga, ra):
+        nxt = {}
+        for used, poly in states.items():
+            # The score of one value from each group of b, not below 0.
+            gain = [sum(used[:j]) - sum(used[j + 1:]) + placed if kendall else a * b for j, b in enumerate(rb)]
+            for take, ways in picks([c - u for c, u in zip(gb, used)], t):
+                e = sum(x * g for x, g in zip(take, gain))
+                to = tuple(map(sum, zip(used, take)))
+                nxt[to] = nxt.get(to, 0) + (poly * ways << bits * e)
+        states = nxt
+        offset += t * placed
+        placed += t
+    (poly,), counts, e = states.values(), {}, 0
+    while poly:
+        if c := poly & ((1 << bits) - 1):
+            # Σ(a0 + sa·i)(b0 + sb·j), where Σ r = Σ q = 0.
+            counts[e - offset if kendall else sa * sb * e - n * a0 * b0] = c
+        poly, e = poly >> bits, e + 1
+    assert sum(counts.values()) == total
+    return counts, total
+
+
+def _pearson_p(s, ga, gb, kendall, side):
+    """p from the Pearson type I curve with the variance, skewness and kurtosis of
+    the null given the ties, half a step inwards. The fourth cumulant of S leaves
+    out some terms of ties in both samples."""
+    n = sum(ga)
+    ff = lambda x, k: math.prod(x - i for i in range(k))
+    if kendall:
+        fs = lambda g, k: sum(ff(t, k) for t in g)
+        d = lambda g, k: sum(ff(g[i], k) * t - g[i] * ff(t, k) for h, t in enumerate(g) for i in range(h))
+        q = lambda m: Fraction(-m * (6 * m ** 4 + 15 * m ** 3 + 10 * m ** 2 - 31), 225)
+        e = lambda k: Fraction(fs(ga, k) * fs(gb, k), ff(n, k))
+        var = (Fraction((ff(n, 3) - fs(ga, 3)) * (ff(n, 3) - fs(gb, 3)), 9 * ff(n, 3))
+               + Fraction((ff(n, 2) - fs(ga, 2)) * (ff(n, 2) - fs(gb, 2)), 2 * ff(n, 2)))
+        m3 = Fraction(d(ga, 3) * d(gb, 3), ff(n, 4)) + Fraction(3 * d(ga, 2) * d(gb, 2), ff(n, 3))
+        k4 = q(n) - sum(map(q, ga + gb)) - (6 * e(5) + 75 * e(4) + 250 * e(3) + 225 * e(2)) / 225
+        x, y, pairs = fs(ga, 2) // 2, fs(gb, 2) // 2, ff(n, 2) // 2
+        kept = mp.exp(-2 * mp.mpf(x * y) / pairs)
+        half = lambda v: (1 + kept if (v - pairs + x + y) % 2 == 0 else 1 - kept) / 2
+        step = 2 if x * y == 0 else 1
+    else:
+        r = lambda g: [2 * sum(g[:i]) + t - n for i, t in enumerate(g)]
+        gcd = lambda g: math.gcd(*(v - r(g)[0] for v in r(g)))
+        a2, a3, a4, b2, b3, b4 = (sum(t * v ** k for t, v in zip(g, r(g))) for g in (ga, gb) for k in (2, 3, 4))
+        var, m3 = Fraction(a2 * b2, n - 1), Fraction(n * a3 * b3, (n - 1) * (n - 2))
+        m4 = (Fraction(a4 * b4, n) + Fraction(4 * a4 * b4 + 3 * (a2 ** 2 - a4) * (b2 ** 2 - b4), ff(n, 2))
+              + Fraction(6 * (2 * a4 - a2 ** 2) * (2 * b4 - b2 ** 2), ff(n, 3))
+              + Fraction((3 * a2 ** 2 - 6 * a4) * (3 * b2 ** 2 - 6 * b4), ff(n, 4)))
+        k4 = m4 - 3 * var ** 2
+        step = gcd(ga) * gcd(gb)
+        half = lambda v: mp.mpf(step) / 2
+    f = lambda v: mp.mpf(v.numerator) / v.denominator
+    sd = mp.sqrt(f(var))
+    def outer(x, sign):
+        """P(sign·X ≥ x) for x > 0."""
+        z, g, k = (x - half(x)) / sd, sign * f(m3) / sd ** 3, f(k4) / sd ** 4
+        r = 6 * (k + 2 - g * g) / (3 * g * g - 2 * k)
+        h = (r + 2) * g / mp.sqrt((r + 2) ** 2 * g * g + 16 * (r + 1))
+        lo, hi = r * (1 - h) / 2, r * (1 + h) / 2
+        return mp.betainc(hi, lo, 0, hi / r - z * mp.sqrt(lo * hi / (r * r * (r + 1))), regularized=True)
+    tail = lambda x, sign: outer(x, sign) if x > 0 else 1 - outer(step - x, -sign)
+    greater, less = tail(s, 1), tail(-s, -1)
+    return {"greater": greater, "less": less, "two_sided": min(1, 2 * min(greater, less))}[side]
 
 
 def _lattice_p(q, le, top, side):
@@ -3320,9 +3500,34 @@ def gen_htest_rankcor():
         if r is None or abs(r - w) > CONV_REL * w:
             failures.append((j, r, w))
 
+    # Counts with ties, against all orders of up to 7 values.
+    signs = lambda v: [(x > y) - (x < y) for i, x in enumerate(v) for y in v[:i]]
+    for ga, gb in (([2, 1, 3], [1, 2, 2, 1]), ([3, 1, 1, 2], [2, 4, 1]), ([1] * 6, [1, 3, 2]), ([2, 5], [3, 1, 3])):
+        va, vb = ([i for i, t in enumerate(g) for _ in range(t)] for g in (ga, gb))
+        ra, rb = ([2 * sum(y < x for y in v) + v.count(x) - len(v) for x in v] for v in (va, vb))
+        brute = [{}, {}]
+        for p in itertools.permutations(range(len(vb))):
+            sp = sum(x * rb[i] for x, i in zip(ra, p))
+            ke = sum(x * y for x, y in zip(signs(va), signs([vb[i] for i in p])))
+            for b, v in zip(brute, (sp, ke)):
+                b[v] = b.get(v, 0) + 1
+        for b, kendall in zip(brute, (False, True)):
+            c, total = _tied_counts(ga, gb, kendall)
+            f = math.factorial(len(vb))
+            assert {k: Fraction(v, total) for k, v in c.items()} == {k: Fraction(v, f) for k, v in b.items()}, (ga, gb)
+
+    # The Pearson curve of S without ties, against the count.
+    c = _kendall_counts(101)
+    cum, top = list(itertools.accumulate(c)), len(c) - 1
+    for d in range(top // 2 - 1100, top // 2, 50):
+        want = mp.mpf(cum[d]) / cum[-1]
+        got = _pearson_p(top - 2 * d, [1] * 101, [1] * 101, True, "greater")
+        if want >= 1e-3 and abs(got / want - 1) > 1e-3:
+            failures.append(("pearson kendall 101", d, float(got), float(want)))
+
     # The corrected tail over the upper half, down to p about 1e-280.
     approx = []
-    for n in (15, 16, 17, 20, 25, 33, 50, 100, 301, 1000, 10_000, 100_000, 1_000_000):
+    for n in (21, 22, 25, 33, 50, 100, 301, 1000, 10_000, 100_000, 1_000_000):
         top = (n ** 3 - n) // 6
         for z in (0, 0.01, 0.3, 1, 1.7, 2.5, 3.2, 4, 5, 7, 12, 25, 35):
             r = z / math.sqrt(n - 1)
@@ -3404,19 +3609,27 @@ def gen_htest_rankcor():
         pairs = n * (n - 1) // 2
         untied = pa == pairs and pb == pairs
         tau = s / mp.sqrt(pa * pb)
-        a3, b3 = saa - 2 * pa, sbb - 2 * pb
-        var = Fraction(a3 * b3, n * (n - 1) * (n - 2)) + Fraction(4 * pa * pb, 2 * n * (n - 1))
-        if untied:
-            assert var == Fraction(n * (n - 1) * (2 * n + 5), 18)
-        z = s / mp.sqrt(mp.mpf(var.numerator) / var.denominator)
         row = {"name": name, "a": a, "b": b, "rho": float(rho), "t": None if r2 == 1 else float(t),
                "s": s, "tau": float(tau), "spearman_p": [], "kendall_p": [], "ci": []}
         args = [float(v) for v in a + b]
-        heavy = name.startswith("heavy")
+        ga, gb = _tie_sizes(a), _tie_sizes(b)
+        # One curve where the pairs outside the most common values are many.
+        curve = not untied and n >= 60 and min(len(ga), len(gb)) > 2
+        assert not curve or (n - max(ga)) * (n - max(gb)) >= 40 * n
+        def tied_p(score, kendall, side):
+            if curve or untied:
+                return _pearson_p(score, ga, gb, kendall, side)
+            c, total = counted[kendall]
+            up = Fraction(sum(w for v, w in c.items() if v >= score), total)
+            down = Fraction(sum(w for v, w in c.items() if v <= score), total)
+            p = {"greater": up, "less": down, "two_sided": min(1, 2 * min(up, down))}[side]
+            return mp.mpf(p.numerator) / p.denominator
+        if not untied and not curve:
+            counted = [_tied_counts(ga, gb, kendall) for kendall in (False, True)]
         gate(name + " rho", rho, [1, 0] + args, float(st.spearmanr(a, b).statistic))
         gate(name + " tau", tau, [2, 0] + args, float(st.kendalltau(a, b).statistic))
         for i, side in enumerate(SIDES):
-            if untied and n <= 14:
+            if untied and n <= 20:
                 c, f = counts[n], math.factorial(n)
                 p = _lattice_p((saa - sab) // 4, lambda q: Fraction(sum(c[:q + 1]), f), len(c) - 1, side)
             elif untied:
@@ -3425,12 +3638,7 @@ def gen_htest_rankcor():
                                 1 - _spearman_upper(top - 1 - q, n) if q < top else 1)
                 p = _lattice_p((saa - sab) // 4, up, top, side)
             else:
-                if r2 == 1:   # the limit of the t tail
-                    p = mp.mpf(1 if side == ("less" if t > 0 else "greater") else 0)
-                else:
-                    p = _h_t_side(t, n - 2, side)
-                    gate(f"{name} spearman {side}", p, [1, 1, i, 0] + args,
-                         float(st.spearmanr(a, b, alternative=alts[side]).pvalue))
+                p = tied_p(sab, False, side)
             row["spearman_p"].append(float(p))
             if untied and n <= 100:
                 c = _kendall_counts(n)
@@ -3440,11 +3648,7 @@ def gen_htest_rankcor():
                 gate(f"{name} kendall {side}", p, [2, 1, i, 1] + args if r_ok else None,
                      float(st.kendalltau(a, b, method="exact", alternative=alts[side]).pvalue))
             else:
-                p = {"less": mp.erfc(-z / mp.sqrt(2)) / 2, "greater": mp.erfc(z / mp.sqrt(2)) / 2,
-                     "two_sided": mp.erfc(abs(z) / mp.sqrt(2))}[side]
-                # R's variance is a difference of large terms: too coarse at heavy ties.
-                gate(f"{name} kendall {side}", p, None if heavy else [2, 1, i, 0] + args,
-                     None if heavy else float(st.kendalltau(a, b, method="asymptotic", alternative=alts[side]).pvalue))
+                p = tied_p(s, True, side)
             row["kendall_p"].append(float(p))
         if n >= 4:
             for level in (0.95, 0.999):
@@ -3596,6 +3800,147 @@ def gen_dist_moments():
     print(f"wrote dist_moments.json ({len(rows)} rows)")
 
 
+# ===========================================================================
+# Area: htest_signedrank — the Wilcoxon signed-rank test. Truth: every sign of
+# every nonzero difference equally likely, given the midranks of |d| with the
+# zeros ranked, counted in Python integers. R (exact = TRUE) checks every row,
+# scipy those without ties and zeros: with ties its method="exact" uses the
+# counts of untied ranks.
+# ===========================================================================
+def _signed_ranks(d):
+    """The doubled midranks of |d|, 0 for a zero difference."""
+    size = sorted(abs(v) for v in d)
+    return [0 if v == 0 else bisect_left(size, abs(v)) + bisect_right(size, abs(v)) + 1 for v in d]
+
+
+def _subset_counts(ranks, top):
+    """The number of subsets of `ranks` with each sum up to `top`: the digits of
+    the generating function, held in one integer."""
+    digit = len(ranks) + 1
+    g = 1
+    for r in ranks:
+        g = (g + (g << (r * digit))) & ((1 << ((top + 1) * digit)) - 1)
+    mask = (1 << digit) - 1
+    raw = g.to_bytes((top + 1) * digit // 8 + 1, "little")
+    return [int.from_bytes(raw[i * digit // 8:(i + 1) * digit // 8 + 1], "little") >> (i * digit % 8) & mask
+            for i in range(top + 1)]
+
+
+def _signs_for(ranks, twice_w):
+    """+1 or -1 for each rank, so that the ranks with +1 sum to twice_w: from the
+    largest down, an odd one first where the sum is odd."""
+    signs = [-1] * len(ranks)
+    order = sorted(range(len(ranks)), key=lambda i: -ranks[i])
+    if twice_w % 2:
+        order.sort(key=lambda i: ranks[i] % 2 == 0)
+        signs[order[0]], twice_w = 1, twice_w - ranks[order[0]]
+        order = sorted(order[1:], key=lambda i: -ranks[i])
+    for i in order:
+        if 0 < ranks[i] <= twice_w:
+            signs[i], twice_w = 1, twice_w - ranks[i]
+    assert twice_w == 0
+    return signs
+
+
+def _signed_rank_contour(ranks, s):
+    """P(S <= s) by the mean of prod (1 + z^r)/2 * z^-s/(1 - z) over a circle, at 40
+    digits, for ranks that are all even but one tied pair: only the angles near 0
+    and near the half period count."""
+    n, centre, sd = len(ranks), sum(ranks) / 2, math.sqrt(sum(r * r for r in ranks)) / 2
+    x = (centre - s) / sd
+    sigma = (x + math.sqrt(x * x + 8)) / (2 * sd)
+    ln_g = sigma * s + sum(math.log1p(math.exp(-sigma * r)) for r in ranks) - n * math.log(2)
+    points = 2 * math.ceil((70 - ln_g) / sigma / 2)
+    reach = int(13 / sd / (2 * math.pi) * points) + 1
+    tail = mp.mpf(0)
+    for l in list(range(reach + 1)) + [points // 2 - k for k in range(reach + 1)]:
+        z = mp.exp(mp.mpc(-sigma, 2 * mp.pi * l / points))
+        g, power, last = mp.mpc(1), mp.mpc(1), 0
+        steps = {}
+        for r in ranks:
+            if r - last not in steps:
+                steps[r - last] = z ** (r - last)
+            power, last = power * steps[r - last], r
+            g *= (1 + power) / 2
+        term = (g * z ** -s / (1 - z)).real
+        tail += term if l in (0, points // 2) else 2 * term
+    return tail / points
+
+
+def gen_htest_signedrank():
+    mp.mp.dps = 40
+    rng = np.random.default_rng(20261226)
+    def levels(n, k, share, zeros=0):
+        d = [int(v) for v in rng.integers(1, k + 1, n - zeros)] + [0] * zeros
+        return [v if rng.random() < share else -v for v in d]
+    def untied(n, share):
+        return [int(v) if rng.random() < share else -int(v) for v in rng.permutation(np.arange(1, n + 1))]
+    def with_w(n, w):
+        return [r * s for r, s in zip(range(1, n + 1), _signs_for([2 * r for r in range(1, n + 1)], 2 * w))]
+    pair = untied(400, 0.55)
+    pair[pair.index(200) if 200 in pair else pair.index(-200)] = 201
+    cases = [
+        [1, -2], [0, 3], [2, 2], [1, 1, -2, 3, 3], [0, 0, 1, -1, 2, 5, -7],
+        untied(12, 0.7), levels(12, 4, 0.7), levels(13, 4, 0.7, 4),
+        untied(30, 0.6), levels(30, 5, 0.3), untied(41, 0.7), levels(60, 3, 0.75, 20),
+        untied(123, 0.5), untied(125, 0.5), untied(200, 0.45), levels(200, 40, 0.6),
+        with_w(201, 6500), with_w(201, 3000), with_w(300, 13000), with_w(400, 38000),
+        with_w(400, 26000), with_w(400, 9000), pair,
+        levels(271, 200, 0.55), levels(272, 200, 0.55), levels(272, 200, 0.45, 1),
+        levels(400, 2, 0.55), levels(400, 12, 0.6), levels(400, 300, 0.42, 30),
+        [1] * 180 + [-1] * 180 + [v if v % 3 else -v for v in range(2, 42)],
+    ]
+    rows, jobs = [], []
+    for d in cases:
+        ranks = _signed_ranks(d)
+        w = sum(r for r, v in zip(ranks, d) if v > 0)
+        unit = math.gcd(*ranks)
+        reduced = [r // unit for r in ranks if r > 0]
+        c = _subset_counts(reduced, sum(reduced))
+        all_ = sum(c)
+        assert all_ == 2 ** len(reduced) and c == c[::-1]
+        lo, hi = Fraction(sum(c[:w // unit + 1]), all_), Fraction(sum(c[w // unit:]), all_)
+        tied = len(set(reduced)) < len(reduced) or 0 in d
+        for side in SIDES:
+            p = {"less": lo, "greater": hi, "two_sided": min(Fraction(1), 2 * min(lo, hi))}[side]
+            sp = None
+            if not tied:
+                sp = float(st.wilcoxon(d, alternative=side.replace("_", "-"), method="exact").pvalue)
+            jobs.append({"func": "signed_rank", "args": [SIDES.index(side)] + d})
+            rows.append({"d": d, "side": side, "w": w / 2, "p": float(p), "scipy_p": sp,
+                         "rank_biserial": float(Fraction(2 * w - sum(ranks), sum(ranks)))})
+    failures = []
+    for row, r in zip(rows, _run_r(jobs)):
+        row["r_p"] = r
+        for src in ("r_p", "scipy_p"):
+            v = row[src]
+            if v is None and src == "scipy_p":
+                continue
+            if v is None or abs(v - row["p"]) > CONV_REL * row["p"]:
+                failures.append((len(row["d"]), row["side"], src, v, row["p"]))
+
+    # Past the reach of the counts: the ranks 1..=n with one tied pair.
+    def one_pair(n):
+        return [2 * r for r in range(1, n // 2)] + [n + 1] * 2 + [2 * r for r in range(n // 2 + 2, n + 1)]
+    ranks = one_pair(120)
+    c = _subset_counts(ranks, sum(ranks) // 2)
+    for s in (5000, 6001):
+        got, want = _signed_rank_contour(ranks, s), Fraction(sum(c[:s + 1]), 2 ** 120)
+        if abs(got * want.denominator / want.numerator - 1) > 1e-20:
+            failures.append(("contour", s, float(got), float(want)))
+    large = []
+    for n, s in ((3000, 4_300_001), (3000, 3_600_000), (20_000, 196_743_891)):
+        large.append([n, s, float(_signed_rank_contour(one_pair(n), s))])
+    if failures:
+        print("\n*** HTEST_SIGNEDRANK GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "htest_signedrank.json"), "w") as f:
+        json.dump({"rows": rows, "large": large}, f)
+    print(f"wrote htest_signedrank.json ({len(rows)} rows, {len(large)} large)")
+
+
 AREAS = {
     "special":      gen_special,
     "htest":        gen_htest,
@@ -3617,6 +3962,7 @@ AREAS = {
     "htest_logistic": gen_htest_logistic,
     "htest_logistic_skewed": gen_htest_logistic_skewed,
     "htest_rankcor": gen_htest_rankcor,
+    "htest_signedrank": gen_htest_signedrank,
 }
 
 

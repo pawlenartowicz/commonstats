@@ -754,3 +754,59 @@ fn logsumexp_of_long_input() {
         assert!((got - want).abs() <= 1e-14, "n = {n}: {got} vs {want}");
     }
 }
+
+/// Truth: mpmath (60 dps) `log(p/(1 − p))` at the f64 `p`. ½ is the root, 0.25
+/// and 0.75 are where the formula changes.
+#[test]
+fn logit_next_to_its_switch_points() {
+    const TOL: Tol = Tol {
+        rel: 1e-14,
+        abs: 0.0,
+    };
+    for (p, want) in [
+        (0.5_f64.next_down(), -2.220_446_049_250_313e-16),
+        (0.5_f64.next_up(), 4.440_892_098_500_626e-16),
+        (0.5 - 1e-8, -3.999_999_997_894_577e-8),
+        (0.5 + 1e-8, 4.000_000_020_099_038e-8),
+        (0.25_f64.next_down(), -1.098_612_288_668_109_8),
+        (0.25, -1.098_612_288_668_109_8),
+        (0.25_f64.next_up(), -1.098_612_288_668_109_3),
+        (0.75_f64.next_down(), 1.098_612_288_668_109_1),
+        (0.75, 1.098_612_288_668_109_8),
+        (0.75_f64.next_up(), 1.098_612_288_668_110_2),
+    ] {
+        assert_close(&format!("logit({p})"), special::logit(p), want, TOL);
+    }
+}
+
+#[test]
+fn logit_and_logistic_edges() {
+    for (p, want) in [(0.0, NINF), (-0.0, NINF), (1.0, INF), (0.5, 0.0)] {
+        assert_eq!(special::logit(p), want, "logit({p})");
+    }
+    for p in [1.0_f64.next_up(), -5e-324, 2.0, -1.0, INF, NINF, NAN] {
+        assert!(special::logit(p).is_nan(), "logit({p})");
+    }
+    for (x, want) in [(NINF, 0.0), (INF, 1.0), (0.0, 0.5), (-0.0, 0.5)] {
+        assert_eq!(special::logistic(x), want, "logistic({x})");
+    }
+    assert!(special::logistic(NAN).is_nan());
+}
+
+/// `σ(x) + σ(−x) = 1` and `σ(logit(p)) = p`. Rounding the log-odds `l` to f64
+/// moves `p` by up to `ε·|l|/2` relative, so the band of the second grows with `l`.
+#[test]
+fn logit_and_logistic_identities() {
+    let eps = f64::EPSILON;
+    for i in 0..=2000 {
+        let x = f64::from(i) * 0.4;
+        let sum = special::logistic(x) + special::logistic(-x);
+        assert!((sum - 1.0).abs() <= eps, "{x}: {sum}");
+    }
+    let small = (0..=299).map(|e| 10f64.powi(-300 + e));
+    for p in small.chain((1..=99).map(|i| f64::from(i) / 100.0)) {
+        let l = special::logit(p);
+        let rel = (special::logistic(l) / p - 1.0).abs();
+        assert!(rel <= 4.0 * eps * l.abs().max(1.0), "{p}: {rel:e}");
+    }
+}

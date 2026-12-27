@@ -1,21 +1,20 @@
 //! Rank correlation: Spearman's r_s and Kendall's S and τ_b of midranks, and
 //! their null distributions, for [`Bivariate`](super::Bivariate).
 //!
-//! S is counted by Knight's method (1966, JASA 61:436). Both nulls are
-//! symmetric about 0. They are exact without ties up to `SPEARMAN_EXACT_MAX`
-//! and `KENDALL_EXACT_MAX` pairs.
+//! S is counted by Knight's method (1966, JASA 61:436). Without ties both nulls
+//! are symmetric about 0, and exact here up to 20 and `KENDALL_EXACT_MAX`
+//! pairs. Those with ties are in `rankcor_ties`.
 use crate::Sidedness;
-use crate::accum::moments::CoMoment;
-use crate::htest::tails::{normal_p, t_p};
+use crate::htest::rankcor_count::Score;
+use crate::htest::rankcor_ties::grouped_p;
+use crate::htest::spearman_fit_table::SPEARMAN_FIT;
+use crate::htest::spearman_table::SPEARMAN;
+use crate::htest::tails::{side_p, t_p};
 use crate::math;
 use crate::special::student;
 use crate::transform::{Ties, rank};
 use alloc::vec::Vec;
 use core::ops::Range;
-
-/// Most pairs with an exact Spearman p. One more triples the time and the
-/// memory of `spearman_count`: 2e7 instructions and 2 MB at 14.
-const SPEARMAN_EXACT_MAX: f64 = 14.0;
 
 /// Most pairs with an exact Kendall p, for at most 2e6 instructions; f64 holds
 /// the factorials up to 170!.
@@ -191,57 +190,48 @@ impl Kendall {
         self.s / math::sqrt(self.free[0] * self.free[1])
     }
 
-    /// `Var(S)` under independence given the ties of both samples, whose
-    /// ranks have the sums of squares of `c`:
-    /// `A3·B3/(n(n−1)(n−2)) + A2·B2/(2n(n−1))` with `A2 = n(n−1) − Σt(t−1)` and
-    /// `A3 = Σ(2rᵢ − n − 1)² − A2`, and B2, B3 the same of `b`. Every term is
-    /// a non-negative whole number. `n(n−1)(2n+5)/18` without ties.
-    fn var(&self, c: &CoMoment) -> f64 {
-        let n = c.count() as f64;
-        let [pa, pb] = self.free;
-        let (a3, b3) = (4.0 * c.m2x() - 2.0 * pa, 4.0 * c.m2y() - 2.0 * pb);
-        (a3 * b3 / (n - 2.0) + 2.0 * pa * pb) / (n * (n - 1.0))
-    }
-
-    /// p-value of S for `side`: exact without ties up to `KENDALL_EXACT_MAX`
-    /// pairs, else normal with `var` and no continuity correction. NaN for a
-    /// constant sample (0/0).
-    pub(super) fn p(&self, c: &CoMoment, side: Sidedness) -> f64 {
-        let n = c.count() as f64;
-        if n <= KENDALL_EXACT_MAX && self.free == [n * (n - 1.0) / 2.0; 2] {
-            return kendall_exact_p(self.s, n as usize, side);
+    /// p-value of S for `side`, from the midranks: exact without ties up to
+    /// `KENDALL_EXACT_MAX` pairs, else [`grouped_p`]. NaN for a constant sample.
+    pub(super) fn p(&self, a: &[f64], b: &[f64], side: Sidedness) -> f64 {
+        let n = a.len();
+        if n as f64 <= KENDALL_EXACT_MAX && self.free == [all_pairs(n) as f64; 2] {
+            return kendall_exact_p(self.s, n, side);
         }
-        normal_p(self.s / math::sqrt(self.var(c)), side)
+        grouped_p(self.s, a, b, Score::Kendall, side)
     }
 }
 
-/// p-value of `s` under a null symmetric about 0 on a lattice of spacing
-/// `step` up to `max`, each tail including `s`. `upper(x)` is `P(X ≥ x)` for
-/// `x > 0`; the long tail is 1 minus the other. NaN for a NaN `s`.
-fn symmetric_p(s: f64, step: f64, max: f64, side: Sidedness, upper: impl Fn(f64) -> f64) -> f64 {
+/// p-value of `s` for `side`, each tail including `s`, under a null with mean 0
+/// on a lattice of spacing `step`. For `d > 0`, `outer(d, true)` is `P(X ≥ d)`
+/// and `outer(d, false)` is `P(X ≤ −d)`; the tail that holds the mean is 1
+/// minus the other. `ends` are the largest X and the largest −X. NaN for a
+/// NaN `s`.
+pub(super) fn lattice_p(
+    s: f64,
+    step: f64,
+    ends: [f64; 2],
+    side: Sidedness,
+    outer: impl Fn(f64, bool) -> f64,
+) -> f64 {
     if s.is_nan() {
         return s;
     }
-    let tail = |s: f64| {
+    let tail = |s: f64, up: bool| {
         if s > 0.0 {
-            upper(s)
-        } else if step - s > max {
+            outer(s, up)
+        } else if step - s > ends[usize::from(up)] {
             1.0
         } else {
-            1.0 - upper(step - s)
+            1.0 - outer(step - s, !up)
         }
     };
-    match side {
-        Sidedness::Greater => tail(s),
-        Sidedness::Less => tail(-s),
-        Sidedness::TwoSided => (2.0 * tail(math::fabs(s))).min(1.0),
-    }
+    side_p(side, s > 0.0, || tail(-s, false), || tail(s, true))
 }
 
 /// Exact p-value of Kendall's S of `n ≤ KENDALL_EXACT_MAX` untied pairs.
 pub(super) fn kendall_exact_p(s: f64, n: usize, side: Sidedness) -> f64 {
     let max = all_pairs(n) as f64;
-    symmetric_p(s, 2.0, max, side, |s| {
+    lattice_p(s, 2.0, [max; 2], side, |s, _| {
         inversions_cdf(n, ((max - s) / 2.0) as usize)
     })
 }
@@ -278,16 +268,15 @@ fn inversions_cdf(n: usize, d: usize) -> f64 {
 
 /// p-value of Spearman's r_s of `n` untied pairs. `s = Σ(Rᵢ − R̄)(Qᵢ − Q̄)` is
 /// the cross term of the ranks, r_s = s/M with M = (n³ − n)/12; it moves in
-/// steps of 1. Exact up to `SPEARMAN_EXACT_MAX` pairs, else
-/// `spearman_upper`, but not below `1/n!`, the tail of the one perfect order:
-/// far out the approximation falls below it.
+/// steps of 1. Stored up to 20 pairs, else `spearman_upper`, but not below
+/// `1/n!`, the tail of the one perfect order: far out the approximation falls
+/// below it.
 pub(super) fn spearman_p(s: f64, n: f64, side: Sidedness) -> f64 {
     let max = n * (n * n - 1.0) / 12.0;
-    symmetric_p(s, 1.0, max, side, |s| {
-        if n <= SPEARMAN_EXACT_MAX {
-            let total: u64 = (2..=n as u64).product();
-            spearman_count(n as usize, math::round(max - s) as usize) as f64 / total as f64
-        } else {
+    lattice_p(s, 1.0, [max; 2], side, |s, _| {
+        let short = math::round(max - s) as usize;
+        let stored = SPEARMAN.cdf(n as usize, short, (2.0 * max) as usize);
+        stored.unwrap_or_else(|| {
             // 1/n!, which is 0 from n = 178 on.
             let (mut floor, mut k) = (1.0, 2.0);
             while k <= n && floor > 0.0 {
@@ -295,7 +284,7 @@ pub(super) fn spearman_p(s: f64, n: f64, side: Sidedness) -> f64 {
                 k += 1.0;
             }
             spearman_upper(s, n, max).max(floor)
-        }
+        })
     })
 }
 
@@ -308,14 +297,21 @@ pub(super) fn spearman_p(s: f64, n: f64, side: Sidedness) -> f64 {
 /// moments of r_s too:
 ///
 /// ```text
-/// P(r_s ≥ x) ≈ T(x) + f(x)·x·(A·(x² − 3/(n+3)) + B·(x⁴ − 10x²/(n+7) + 15/((n+5)(n+7))))
+/// P(r_s ≥ x) ≈ T·exp(c/T + g)
+/// c = f(x)·x·(A·(x² − 3/(n+3)) + B·(x⁴ − 10x²/(n+7) + 15/((n+5)(n+7))))
 /// f(x) = Γ((n−1)/2)/(√π·Γ((n−2)/2))·(1 − x²)^((n−2)/2)
+/// g = n·y⁴·P₀(y) + y³·P₁(y) + y²·P₂(y)/n,  y = x²
 /// ```
 ///
 /// `T` is the t tail, `x` lies half a step below r_s, and `A` and `B` are the
 /// moment differences over the norms of the polynomials, reduced to one
 /// fraction each so that no two moments are subtracted. `1 − x²` is a product
 /// of two sums without cancellation.
+///
+/// As an exponent the two moment terms keep the tail positive and right to
+/// leading order at every n. `g` is fitted to exact and near-exact p
+/// (`scripts/gen_spearman_fit.py`); for n ≥ 21 it changes p by less than 10%
+/// above p = 1e-4.
 fn spearman_upper(s: f64, n: f64, max: f64) -> f64 {
     let df = n - 2.0;
     let x = (s - 0.5) / max;
@@ -330,94 +326,14 @@ fn spearman_upper(s: f64, n: f64, max: f64) -> f64 {
     let x2 = x * x;
     let p4 = x2 - 3.0 / (n + 3.0);
     let p6 = x2 * (x2 - 10.0 / (n + 7.0)) + 15.0 / (n5 * (n + 7.0));
-    // u^(df/2) from ln u = −ln(1 + x²/u): its error grows with t², not with n.
-    let f = math::sqrt(df) * student::density_at_0(df) * math::exp(-0.5 * df * libm::log1p(x2 / u));
-    t_p(x * math::sqrt(df / u), df, Sidedness::Greater) + f * x * (a * p4 + b * p6)
-}
-
-/// The number of permutations π of `0..n` with `Σ(i − π(i))²/2 ≤ q`, for
-/// `2 ≤ n ≤ SPEARMAN_EXACT_MAX`.
-///
-/// `f[A][d]`, for a set `A` of columns (a bit mask), counts the ways to give
-/// the columns of `A` to the first `|A|` rows with `Σ(row − column)²/2` equal to
-/// `d` plus its least value, that of the columns in ascending order. Giving
-/// the last of these rows the column `j` adds `Σ (a − j)` over the `a > j` in
-/// `A` to the `d` of the rest. The tables stop at half the rows. The other
-/// rows are the same table with rows and columns reversed, and the halves
-/// are joined over every split of the columns.
-fn spearman_count(n: usize, q: usize) -> u64 {
-    let (half, most) = (n / 2, n - n / 2);
-    // start[A]..start[A + 1] is the table of A in f. A without j is a smaller
-    // mask, so its table is ready. No count passes 7! < 2^16.
-    let mut start = Vec::with_capacity((1 << n) + 1);
-    start.push(0);
-    let mut f = alloc::vec![1u16];
-    start.push(1);
-    for set in 1usize..1 << n {
-        let k = set.count_ones() as usize;
-        if k <= most {
-            // The largest d: the columns in descending order.
-            let (mut span, mut row) = (0, 0);
-            for c in (0..n).filter(|c| set >> c & 1 == 1) {
-                span += (2 * row + 1 - k as isize) * c as isize;
-                row += 1;
-            }
-            let from = f.len();
-            f.resize(from + (span as usize).min(q) + 1, 0);
-            let (ready, table) = f.split_at_mut(from);
-            // Σ (a − j) over the `above` columns a > j of the set.
-            let (mut add, mut above) = (0, 0);
-            for j in (0..n).rev() {
-                add += above;
-                if set >> j & 1 == 0 {
-                    continue;
-                }
-                above += 1;
-                let rest = set & !(1 << j);
-                if let Some(table) = table.get_mut(add..) {
-                    for (t, r) in table.iter_mut().zip(&ready[start[rest]..start[rest + 1]]) {
-                        *t += r;
-                    }
-                }
-            }
-        }
-        start.push(f.len());
+    let per_x = math::sqrt(df / u);
+    let tail = t_p(x * per_x, df, Sidedness::Greater);
+    if tail < f64::MIN_POSITIVE {
+        return tail;
     }
-
-    let mut total = 0;
-    let mut below = Vec::new();
-    for set in (0usize..1 << n).filter(|s| s.count_ones() as usize == half) {
-        let (mut least, mut top, mut bottom) = (0, 0, half);
-        for c in 0..n {
-            let row = if set >> c & 1 == 1 {
-                &mut top
-            } else {
-                &mut bottom
-            };
-            least += row.abs_diff(c) * row.abs_diff(c);
-            *row += 1;
-        }
-        let Some(left) = q.checked_sub(least / 2) else {
-            continue;
-        };
-        let reversed = (0..n).fold(0, |m, c| m << 1 | (!set >> c & 1));
-        // below[d]: the ways of the other half with at most d.
-        below.clear();
-        below.extend(
-            f[start[reversed]..start[reversed + 1]]
-                .iter()
-                .scan(0, |sum, &w| {
-                    *sum += u64::from(w);
-                    Some(*sum)
-                }),
-        );
-        for (d, &w) in f[start[set]..start[set + 1]]
-            .iter()
-            .enumerate()
-            .take(left + 1)
-        {
-            total += u64::from(w) * below[(left - d).min(below.len() - 1)];
-        }
-    }
-    total
+    // The density of r_s at x, from that of t.
+    let f = per_x * student::density_far(df, student::density_at_0(df), x * per_x);
+    let [g0, g1, g2] = SPEARMAN_FIT.map(|c| c.iter().rev().fold(0.0, |s, c| s * x2 + c));
+    let g = x2 * x2 * (n * x2 * x2 * g0 + x2 * g1 + g2 / n);
+    tail * math::exp(f * x * (a * p4 + b * p6) / tail + g)
 }

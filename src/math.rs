@@ -133,6 +133,19 @@ pub(crate) fn loc_scale(loc: f64, scale: f64, z: f64) -> f64 {
     }
 }
 
+/// `(x − loc)/scale`; where `x − loc` overflows, `2·((x/2 − loc/2)/scale)`, which is exact up to
+/// the same rounding.
+#[cfg_attr(not(feature = "dist"), allow(dead_code))]
+#[inline]
+pub(crate) fn standardize(loc: f64, scale: f64, x: f64) -> f64 {
+    let d = x - loc;
+    if d.is_finite() || !x.is_finite() {
+        d / scale
+    } else {
+        2.0 * ((0.5 * x - 0.5 * loc) / scale)
+    }
+}
+
 /// `tan x` for `|x| ≤ π/4`, within 1.2 ulp, the same bits in every build:
 /// `x + x³·N(x²)/D(x²)`, Lambert's continued fraction `x/(1 − x²/(3 − x²/(5 −
 /// …)))` cut after 17 (off by at most 9e-19 relative), whose coefficients are

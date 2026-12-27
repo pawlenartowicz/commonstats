@@ -20,6 +20,8 @@ exclude = [
     "tests/",
     "benches/speed.rs",
     "scripts/gen_accuracy_extra.py",
+    "scripts/gen_spearman_fit.py",
+    "scripts/gen_stored_p.py",
     "scripts/gen_oracle.*",
 ]
 

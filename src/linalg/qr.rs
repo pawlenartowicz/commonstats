@@ -374,6 +374,25 @@ impl Qr {
             .collect()
     }
 
+    /// `√(Σ_j w_j²·‖row j of R⁻¹‖²)`: with `w` the column norms of the matrix
+    /// whose rounding matters, about how far relative errors of ε in its columns
+    /// turn the space they span, in units of ε. At least `√p` for the norms of
+    /// `X` itself. `buf`: length `p`.
+    pub(crate) fn rinv_norm(&self, w: &[f64], buf: &mut [f64]) -> f64 {
+        let mut sum = 0.0;
+        for j in 0..self.p {
+            let c = &mut buf[..j + 1];
+            c.fill(0.0);
+            c[j] = 1.0;
+            self.solve_stored_r(c);
+            for ((c, w), &norm) in c.iter().zip(w).zip(&self.norms) {
+                let v = c * w * col_scale(norm);
+                sum += v * v;
+            }
+        }
+        math::sqrt(sum)
+    }
+
     /// `(X'X)⁻¹ = R⁻¹ R⁻ᵀ`, `p × p` column-major and symmetric, from `R`
     /// alone: the covariance of the least-squares coefficients over `σ²`.
     pub fn xtx_inv(&self) -> Vec<f64> {

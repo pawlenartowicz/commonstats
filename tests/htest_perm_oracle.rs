@@ -10,8 +10,8 @@ use commonstats::error::StatError;
 use commonstats::resample::{NullDist, Scheme, draw_permutation, draw_sign_flips, run_serial};
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Counts, CountsH, Groups, GroupsH, Method, OneSample,
-    OneSampleH, Proportion, ProportionH, Sidedness, Table, TableH, TestResult, TwoSample,
-    TwoSampleH, VarAssumption,
+    OneSampleH, Proportion, ProportionH, RankMethod, Sidedness, Table, TableH, TestResult,
+    TwoSample, TwoSampleH, VarAssumption,
 };
 use serde::Deserialize;
 
@@ -68,7 +68,7 @@ struct Case {
     n_draws: u64,
     exact: bool,
     expected: f64,
-    // None: a draw failed, so the crate's null_max is +inf.
+    // None: a draw failed or is infinite, so the crate's null_max is +inf.
     null_max: Option<f64>,
     #[serde(default)]
     failed: u64,
@@ -102,15 +102,33 @@ fn run(c: &Case) -> (TestResult, TestResult) {
                 other => panic!("unknown var {other}"),
             };
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
-            both(&|m| f.test(TwoSampleH::MeanDiff { var }, s, m).unwrap())
+            both(&|m| f.test(TwoSampleH::Mean { var }, s, m).unwrap())
         }
         "ranksum" => {
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
-            both(&|m| f.test(TwoSampleH::RankSum, s, m).unwrap())
+            both(&|m| {
+                f.test(
+                    TwoSampleH::Rank {
+                        method: RankMethod::MannWhitney,
+                    },
+                    s,
+                    m,
+                )
+                .unwrap()
+            })
         }
         "bm" => {
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
-            both(&|m| f.test(TwoSampleH::BrunnerMunzel, s, m).unwrap())
+            both(&|m| {
+                f.test(
+                    TwoSampleH::Rank {
+                        method: RankMethod::BrunnerMunzel,
+                    },
+                    s,
+                    m,
+                )
+                .unwrap()
+            })
         }
         "ks2" => {
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
@@ -198,9 +216,9 @@ fn permutation_p_matches_the_replay() {
         assert!(an.perm.is_none());
     }
     // 4 sign-flip fits × 3 sides, 3 two-sample × 3, correlation × 3, 2 ANOVA
-    // and 2 tables × Greater, 2 rank-sum samples × 3, 2 Brunner–Munzel × 3,
+    // and 4 tables × Greater, 2 rank-sum samples × 3, 2 Brunner–Munzel × 3,
     // 1 KS × 3, 2 samples under Spearman and under Kendall × 3.
-    assert_eq!(f.cases.len(), 55);
+    assert_eq!(f.cases.len(), 57);
 }
 
 // One-sample sign flips (random draws, n = 70) and the regressor test (shuffles,
@@ -320,7 +338,7 @@ fn permutation_errors() {
         seed: 1,
     };
     let two = TwoSample::fit(&x, &[1.0, 2.0, 0.5]).unwrap();
-    assert!(dom(two.test(TwoSampleH::VarRatio, Sidedness::TwoSided, m)));
+    assert!(dom(two.test(TwoSampleH::Var, Sidedness::TwoSided, m)));
     let counts = Counts::fit(&[3.0, 5.0, 2.0]).unwrap();
     let gof = CountsH::Gof {
         expected: &[4.0, 4.0, 2.0],

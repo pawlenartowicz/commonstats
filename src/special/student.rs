@@ -94,7 +94,6 @@ fn kernel_pow(df: f64, t2: Dd, p: f64) -> f64 {
 /// `c·√x·x^{df/2}`, `x = df/(df + t²)`, `c = density_at_0(df)`. The power `df/2` is
 /// exact, `(df + 1)/2` would round; as the square of a half power a subnormal
 /// value rounds once.
-#[cfg_attr(not(feature = "dist"), allow(dead_code))]
 pub(crate) fn density_far(df: f64, c: f64, t: f64) -> f64 {
     let t = math::fabs(t);
     // Also where `df/t²` is subnormal: `x` has lost digits there, or is 0.
@@ -106,7 +105,6 @@ pub(crate) fn density_far(df: f64, c: f64, t: f64) -> f64 {
 }
 
 /// [`density_far`] for `t ≤ 1e140` given `t²` as a double-double.
-#[cfg_attr(not(feature = "dist"), allow(dead_code))]
 pub(crate) fn density_far_sq(df: f64, c: f64, t2: Dd) -> f64 {
     let h = kernel_pow(df, t2, 0.25 * df);
     c * math::sqrt(df / (df + t2.0)) * h * h

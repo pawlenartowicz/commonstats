@@ -432,8 +432,8 @@ pub(super) fn resample_fam(c: &mut Ctx) {
     for nm in &nulls {
         cl(
             c,
-            format!("p_fwe(&{}, &{})", lits(nm), lits(&stats)),
-            || p_fwe(nm, &stats),
+            format!("p_fwe(&{}, &{}, None)", lits(nm), lits(&stats)),
+            || p_fwe(nm, &stats, None),
             |r| match r {
                 Err(e) => Some(format!("{e:?}")),
                 Ok(p) => {
@@ -489,8 +489,8 @@ pub(super) fn resample_fam(c: &mut Ctx) {
     }
     cl(
         c,
-        "p_fwe(&[], &[1.0])".into(),
-        || p_fwe(&[], &[1.0]),
+        "p_fwe(&[], &[1.0], None)".into(),
+        || p_fwe(&[], &[1.0], None),
         |r| (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}")),
     );
     let groups: Vec<Vec<Vec<f64>>> = vec![
@@ -512,13 +512,13 @@ pub(super) fn resample_fam(c: &mut Ctx) {
         cl(
             c,
             format!(
-                "min_p_value(&[{}])",
+                "min_p_value(&[{}], None)",
                 g.iter()
                     .map(|v| format!("&{}", lits(v)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            || min_p_value(&refs),
+            || min_p_value(&refs, None),
             |r| {
                 if g.is_empty() || g[0].is_empty() {
                     return (!matches!(r, Err(e) if is_domain(e)))

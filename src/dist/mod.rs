@@ -116,6 +116,27 @@ pub trait ContinuousDensity: Distribution {
     fn density(&self, x: f64) -> f64;
     /// Natural log of the density at `x`.
     fn log_density(&self, x: f64) -> f64;
+    /// The distribution of `loc + scale·X` for `X` from this one, with `loc` and `scale` as in `scipy.stats`. Its
+    /// accuracy near the ends of the support is in the doc of [`LocScale`].
+    ///
+    /// # Errors
+    /// `DomainError` if `loc` is not finite, if `scale` is not finite or below `f64::MIN_POSITIVE`, or if the finite
+    /// ends of the support leave the f64 range or round to the same f64.
+    ///
+    /// ```
+    /// use commonstats::dist::{Beta, ContinuousCdf, ContinuousDensity, StudentT};
+    /// let t = StudentT::new(5.0)?.loc_scale(10.0, 2.0)?;
+    /// assert_eq!(t.cdf(10.0), 0.5);
+    /// let b = Beta::new(2.0, 3.0)?.loc_scale(0.0, 4.0)?; // Beta on 0 to 4
+    /// assert_eq!(b.quantile(1.0)?, 4.0);
+    /// # Ok::<(), commonstats::StatError>(())
+    /// ```
+    fn loc_scale(self, loc: f64, scale: f64) -> Result<LocScale<Self>, StatError>
+    where
+        Self: Sized,
+    {
+        LocScale::new(self, loc, scale)
+    }
 }
 
 /// Discrete mass.
@@ -292,8 +313,8 @@ pub trait DiscreteSampler: DiscreteCdf {
 
 #[cfg(feature = "dist")]
 pub use continuous::{
-    Beta, Cauchy, ChiSquared, Exponential, FisherF, Gamma, InverseGaussian, LogNormal, Normal,
-    StudentT, StudentizedRange, Uniform, Weibull,
+    Beta, Cauchy, ChiSquared, Exponential, FisherF, Gamma, InverseGaussian, LocScale, LogNormal,
+    Normal, StudentT, StudentizedRange, Uniform, Weibull,
 };
 #[cfg(feature = "dist")]
 pub use discrete::{Bernoulli, Binomial, Geometric, Hypergeometric, NegBinomial, Poisson};

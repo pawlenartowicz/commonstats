@@ -20,9 +20,11 @@ use alloc::vec::Vec;
 /// the identity (unpermuted) index, computed once by the caller before the
 /// loop.
 ///
-/// Ties: a draw that ties the observed statistic up to rounding counts (the tie
-/// rule in [`crate::resample`]). The rule reads the spread of the draws, so
-/// every draw is kept: 8 bytes each, and `O(B log B)` for `finalize`.
+/// Ties: a draw that ties the observed statistic counts. With a bound on the
+/// rounding of the statistic ([`NullDist::with_error`]), a tie is a draw within
+/// twice that bound. Without one the width of a tie is read from the spread of
+/// the draws and can take distinct values for ties (see [`crate::resample`]).
+/// Every draw is kept: 8 bytes each, and `O(B log B)` for `finalize`.
 ///
 /// NaN: a NaN draw counts as at least as extreme as the observed statistic and
 /// is counted apart ([`NullDist::nan_count`]); a NaN observed statistic gives
@@ -36,6 +38,7 @@ use alloc::vec::Vec;
 pub struct NullDist {
     observed: f64,
     side: Sidedness,
+    err: Option<f64>,
     set: bool, // false only for the unconfigured monoid identity (empty())
     draws: Vec<f64>,
 }
@@ -47,9 +50,40 @@ impl NullDist {
         Self {
             observed,
             side,
+            err: None,
             set: true,
             draws: Vec::new(),
         }
+    }
+
+    /// Take `err` as the bound on how far rounding can move the observed
+    /// statistic and each draw. 0 for a statistic that is exact, such as a
+    /// count.
+    ///
+    /// # Errors
+    /// [`StatError::DomainError`] for a negative or NaN `err`.
+    ///
+    /// ```
+    /// use commonstats::Sidedness;
+    /// use commonstats::accum::Accumulator;
+    /// use commonstats::resample::NullDist;
+    /// let mut null = NullDist::new(0.1 + 0.2, Sidedness::Greater).with_error(1e-15).unwrap();
+    /// // 0.3 is an ulp below 0.1 + 0.2 and ties it; 0.3 − 1e-9 does not.
+    /// for t in [0.3, 0.3 - 1e-9, 0.0] {
+    ///     null.update(t);
+    /// }
+    /// assert_eq!(null.finalize(), 0.5);
+    /// ```
+    pub fn with_error(self, err: f64) -> Result<Self, StatError> {
+        if err.is_nan() || err < 0.0 {
+            return Err(StatError::DomainError(
+                "NullDist: the rounding error must be 0 or more, not NaN",
+            ));
+        }
+        Ok(Self {
+            err: Some(err),
+            ..self
+        })
     }
 
     /// Number of NaN draws folded in (each counted as extreme).
@@ -63,16 +97,21 @@ impl Mergeable for NullDist {
     ///
     /// # Errors
     /// [`StatError::DomainError`] if both are configured with a different
-    /// `observed` value (compared bitwise, so NaN matches NaN) or `side`.
+    /// `observed` value (compared bitwise, so NaN matches NaN), `side` or
+    /// rounding error.
     fn merge(&mut self, o: &Self) -> Result<(), StatError> {
         if !self.set {
             self.observed = o.observed;
             self.side = o.side;
+            self.err = o.err;
             self.set = o.set;
-        } else if o.set && (self.observed.to_bits() != o.observed.to_bits() || self.side != o.side)
+        } else if o.set
+            && (self.observed.to_bits() != o.observed.to_bits()
+                || self.side != o.side
+                || self.err != o.err)
         {
             return Err(StatError::DomainError(
-                "merge: null distributions with different observed value or side",
+                "merge: null distributions with different observed value, side or rounding error",
             ));
         }
         self.draws.extend_from_slice(&o.draws);
@@ -90,6 +129,7 @@ impl Accumulator for NullDist {
         Self {
             observed: f64::NAN,
             side: Sidedness::TwoSided,
+            err: None,
             set: false,
             draws: Vec::new(),
         }
@@ -107,11 +147,17 @@ impl Accumulator for NullDist {
         }
         let orient = |x: f64| self.side.orient(x);
         let t0 = orient(self.observed);
-        let mut all: Vec<f64> = self.draws.iter().map(|&x| orient(x)).collect();
-        all.push(t0);
-        // Sorted, so the p does not depend on how the draws were merged.
-        all.sort_unstable_by(f64::total_cmp);
-        let cut = TieScale::new(all).cut(t0, 0.0);
+        let cut = match self.err {
+            Some(e) if t0.is_finite() => t0 - 2.0 * e,
+            Some(_) => t0,
+            None => {
+                let mut all: Vec<f64> = self.draws.iter().map(|&x| orient(x)).collect();
+                all.push(t0);
+                // Sorted, so the p does not depend on how the draws were merged.
+                all.sort_unstable_by(f64::total_cmp);
+                TieScale::new(all).cut(t0)
+            }
+        };
         // A NaN draw is not below `cut` and counts.
         let b = self.draws.len();
         let below = self.draws.iter().filter(|&&x| orient(x) < cut).count();
@@ -257,6 +303,33 @@ mod tests {
             let rev: Vec<f64> = xs.iter().rev().copied().collect();
             assert_eq!(feed(Sidedness::Greater, t, &rev), 2.0 / 6.0, "{s}");
         }
+    }
+
+    // With an error, a draw within twice of it ties and the spread of the draws
+    // plays no part; a bad error is refused, and so is a merge of two errors.
+    #[test]
+    fn nulldist_with_an_error() {
+        let with = |e| NullDist::new(1.0, Sidedness::Greater).with_error(e);
+        let mut d = with(1e-9).unwrap();
+        for x in [1.0 - 1.9e-9, 1.0 - 2.1e-9, 0.0, 1e9] {
+            d.update(x);
+        }
+        assert_eq!(d.finalize(), 3.0 / 5.0);
+        for bad in [-1.0, f64::NAN] {
+            assert!(matches!(with(bad), Err(StatError::DomainError(_))));
+        }
+        let plain = NullDist::new(1.0, Sidedness::Greater);
+        for other in [with(1e-8).unwrap(), plain] {
+            assert!(matches!(d.merge(&other), Err(StatError::DomainError(_))));
+        }
+        let mut all = NullDist::empty();
+        all.merge(&d).unwrap();
+        assert_eq!(all.finalize(), 3.0 / 5.0);
+        let mut inf = NullDist::new(f64::INFINITY, Sidedness::Greater)
+            .with_error(1.0)
+            .unwrap();
+        inf.update(1e300);
+        assert_eq!(inf.finalize(), 0.5);
     }
 
     // A NaN observed gives p = NaN; a NaN draw counts as extreme.

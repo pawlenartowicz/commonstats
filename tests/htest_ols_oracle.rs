@@ -548,10 +548,13 @@ fn ols_nan_rows() {
 
 /// The permutation p does not depend on the scale of a tested column or of y,
 /// down to the edges of the f64 range; a power of two keeps every draw's bits.
+/// The √2 leaves no value a whole number of decimal steps: the draws would use
+/// those numbers at scale 1, and the values themselves at 1e-200.
 #[test]
 fn permutation_at_extreme_scales() -> Result<(), StatError> {
     let n = 20;
-    let col = |s: f64| (0..n).map(move |i| ((i * i + 3 * i) % 7) as f64 * s + i as f64);
+    let root = std::f64::consts::SQRT_2;
+    let col = |s: f64| (0..n).map(move |i| (((i * i + 3 * i) % 7) as f64 * s + i as f64) * root);
     let x: Vec<f64> = (0..n)
         .map(|_| 1.0)
         .chain(col(0.5))

@@ -17,23 +17,25 @@ releases (0.1.0–0.2.2) predate it.
 
 ### Descriptives and accumulators
 
-- `count`, `sum`, `mean`, `var`, `sd`, `skewness`, `kurtosis_excess`, `min`, `max`, `range`, `median`, `cov`, `pearson`, `spearman`, `kendall_tau` and `describe`. Any finite data is accepted, up to the ends of the f64 range.
+- `count`, `sum`, `mean`, `var`, `sd`, `skewness`, `kurtosis_excess`, `min`, `max`, `range`, `median`, `quantile`, `cov`, `pearson`, `spearman`, `kendall_tau` and `describe`. Any finite data is accepted, up to the ends of the f64 range.
 - Mergeable accumulators for streaming and parallel use: `Count`, `Sum`, `MinMax`, `Variance`, `Moments`, `CoMoment`, `Histogram` and `TDigest`. Merging two that do not fit together is an error.
 
 ### Hypothesis tests
 
 - One pattern for every test: fit the data once, then ask the fit for `test`, `ci` or `effect_size`. Tests are one- or two-sided where that makes sense, and most take their p-value from the reference distribution or from permutations.
-- One sample and pairs: the t-test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included.
-- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier.
+- One sample and pairs: the t-test, the Wilcoxon signed-rank test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included. The signed-rank p-value is exact at every sample size, with ties and zeros. SciPy drops zeros by default, and R and SciPy switch to the normal approximation from about 50 values. The one-sample Kolmogorov–Smirnov p-value is within 1e-12 of the exact one at every sample size.
+- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier. Mann–Whitney and Brunner–Munzel are one hypothesis, `TwoSampleH::Rank`. `RankMethod::Auto`, the default, chooses between them from the group sizes, and `TestResult::rank_method` names the test that ran.
 - Several groups: one-way ANOVA.
-- Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 14 pairs for Spearman and 100 pairs for Kendall.
+- Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 20 pairs for Spearman and 100 pairs for Kendall. Above 20 pairs Spearman's is an approximation within 0.1% for p from 0.0001 up. With ties it comes from the null distribution given the ties, exact wherever that is quick; R and SciPy use the plain t and the normal approximation at every sample size, so their p-values with ties differ.
 - Counts: χ² goodness of fit and independence, Fisher's exact test with the conditional odds ratio, and the exact binomial test.
 - Regression: `Ols` with the t-test of a coefficient and the partial F of a set of columns, and `Logistic` with Rao's score test of an added column.
+- Permutation p-values are exact counts: draws that are equal on paper tie however they round, and distinct ones never do, for data typed with decimals. For other data, and for `Ols`, draws within the rounding error of the statistic tie.
 - Many tests at once: Benjamini–Hochberg adjusted p-values, and familywise and min-p p-values from stored permutation nulls.
 
 ### Distributions (feature `dist`)
 
 - Continuous: `Normal`, `StudentT`, `ChiSquared`, `FisherF`, `Uniform`, `Exponential`, `Cauchy`, `Weibull`, `LogNormal`, `Gamma`, `Beta`, `InverseGaussian` and `StudentizedRange`, with `cdf`, `sf`, `ln_cdf`, `ln_sf`, `quantile`, `isf`, `density` and `log_density`.
+- `.loc_scale(loc, scale)` moves and scales any continuous distribution, your own included, as `loc` and `scale` in SciPy.
 - Discrete: `Bernoulli`, `Binomial`, `Poisson`, `Geometric`, `NegBinomial` and `Hypergeometric`.
 - `MultivariateNormal`, from a covariance matrix or its Cholesky factor. It switches to double-double arithmetic when the covariance is ill-conditioned.
 - Samplers for all of them except `StudentizedRange`, from the built-in seeded generator or from any other through `rng::RandomSource` and `rng::from_fn`.
@@ -44,6 +46,7 @@ releases (0.1.0–0.2.2) predate it.
 - `rank`, `normal_scores`, `box_cox`, `yeo_johnson`, `quantile_normalize` and `quantile_map`. The first five give one output per input; `quantile_map` maps a single value.
 - Householder QR least squares, Cholesky and its solves, the Gram matrix, and the largest eigenpairs of a symmetric tridiagonal matrix.
 - Permutation and bootstrap index draws, sign flips, and the `NullDist` and `BootDist` accumulators.
+- `special::logit` and `special::logistic`, between a probability and its log-odds, accurate next to ½ and in both tails.
 
 ### Upgrading from 0.4
 
@@ -56,14 +59,19 @@ releases (0.1.0–0.2.2) predate it.
 - `accum::HistResult` has a new public field `nan`. It and `linalg::SymEig` are `#[non_exhaustive]`, so neither can be built by hand and a pattern needs `..`.
 - `TestResult::df` is an `Option<f64>`: `None` for a test without degrees of freedom (Mann–Whitney, Kolmogorov–Smirnov, Kendall, Fisher, skewness, the logistic score test), which gave NaN.
 - The results of `Ols` and `Logistic` are methods, not fields: `fit.coef()`, `se()`, `t()`, `df_resid()`, `sigma()`, `r_squared()`, `mu()`, `separated()`. The p-values of `Ols` are `fit.p_values()`; the field was `p`.
+- `Logistic::mu` can differ in the last digit where the log-odds are negative. For log-odds between about −745 and −709.8 it is a subnormal number; it was 0.
 - `accum::from_slice` needs an accumulator with `Default`. It no longer compiles for `Histogram`, `NullDist` and `BootDist`, where it gave an empty or NaN result. An accumulator of your own needs a `Default` that equals `empty()`.
 - The submodules of `transform` are private. Every item is at `transform::`, for example `transform::rank` and `transform::Ties`.
 - `EffectSize` is `Clone` but no longer `Copy`.
 - `TestResult::df2` is `Some(nB − 1)` for the variance-ratio test; it was `None`.
+- `TwoSampleH::MeanDiff` is now `TwoSampleH::Mean`, and `TwoSampleH::VarRatio` is now `TwoSampleH::Var`.
+- `TestResult` has a new field `rank_method`, `None` except for the rank tests of two groups. `VarAssumption` has a default, `Welch`.
 - `accum::quantile_edges` returns each edge once, so tied data can give fewer than `k + 1`.
 - `Variance::mean` and `Moments::mean` give NaN before the first value; they gave 0.
 - `NullDist` gives p = NaN for a NaN observed statistic; it gave 1.
 - `NullDist` keeps every draw, 8 bytes each; it kept two counts.
+- `resample::p_fwe` and `resample::min_p_value` take the rounding errors of their values as a last argument, `None` when they are not known. `PermInfo::null_err` holds those of a permutation test, and `NullDist::with_error` sets one.
+- The two-sided Fisher p counts masses up to `1 + 1e-14` times the observed one, as SciPy; the factor was `1 + 1e-7`, as in R.
 - `erf_inv` gives NaN outside [−1, 1] and `erfc_inv` outside [0, 2]; they gave ±∞.
 - `transform::pit` and `transform::inv_pit` are gone: call `dist.cdf(x)` and `dist.quantile(u)`. `Groups::ci` and `Counts::ci`, which always returned an error, are gone too.
 - More invalid input is an error:
@@ -79,7 +87,7 @@ releases (0.1.0–0.2.2) predate it.
 - `Kde::fit` with a rule bandwidth returns a fit with NaN densities, not an error, for constant data.
 - `Counts` drops a category with observed and expected both 0, and `Table` counts only rows and columns with a non-zero total in its df.
 - `Proportion::ci` is clipped to [0, 1], and `Rule::Scott` follows NumPy.
-- Numbers can differ from 0.4. Most move in the last digits. Larger changes are corrections, mainly for data far from zero relative to its spread, far tails and extreme parameters. Most samplers give other draws for the same seed.
+- Numbers can differ from 0.4. Most move in the last digits. Larger changes are corrections, mainly for data far from zero relative to its spread, far tails and extreme parameters. Most samplers give other draws for the same seed. So does the permutation test of `Table`, which draws whole tables with the observed margins and not the shuffles of `draw_permutation`: its p-value moves within simulation noise.
 
 ## [0.4.1] — 2026-12-09
 

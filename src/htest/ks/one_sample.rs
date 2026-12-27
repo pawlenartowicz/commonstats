@@ -1,8 +1,10 @@
 //! The Kolmogorov limit and the one-sample finite-n null distributions.
-use crate::dd::{Dd, dd_add, dd_div, dd_mul, dd_neg, two_prod, two_sum};
+use super::ks_table::{COEF, LEN, PIECES};
+use crate::dd::{Dd, dd_add, dd_div, dd_mul, dd_neg, dd_sqrt, two_prod, two_sum};
 use crate::error::StatError;
 use crate::htest::gof::KsExact;
 use crate::math::{self, pow2};
+use crate::special::elementary::stirling_del;
 use crate::special::masses::binom_mass;
 use alloc::vec::Vec;
 
@@ -86,6 +88,7 @@ pub(in crate::htest) fn smirnov_sf(n: usize, d: f64) -> f64 {
 ///   at most ½.
 /// - `w ≥ 6`: `2·P(D⁺ ≥ d)` (Miller). Its excess over the exact tail,
 ///   `P(D⁺ ≥ d, D⁻ ≥ d)`, is under 2.3e-16 relative from `w = 6`.
+/// - `Auto` with `n ≥ N_TABLE` and `w < W_TABLE`: [`table_sf`].
 /// - Otherwise, if `exact` asks for it (`Auto`: `k = ⌈n·d⌉ ≤ 100`),
 ///   [`durbin_sf`]; `Always` above `k = DURBIN_MAX_K` is a `DomainError`.
 /// - Otherwise [`kolmogorov_approx_sf`].
@@ -116,6 +119,9 @@ pub(in crate::htest) fn kolmogorov_sf(n: usize, d: f64, exact: KsExact) -> Resul
     if nd * d >= 6.0 {
         return Ok(2.0 * smirnov_sf(n, d));
     }
+    if exact == KsExact::Auto && n >= N_TABLE && nd * d < W_TABLE {
+        return Ok(table_sf(n, d));
+    }
     let use_exact = match exact {
         KsExact::Always => true,
         KsExact::Never => false,
@@ -130,6 +136,58 @@ pub(in crate::htest) fn kolmogorov_sf(n: usize, d: f64, exact: KsExact) -> Resul
         ));
     }
     Ok(durbin_sf(n, d))
+}
+
+/// `table_sf` starts at this n: the series lengths in `ks_table` are cut for
+/// `w ≤ c²/12`. Mirrors `N_MIN` in `scripts/gen_ks_table.py`.
+const N_TABLE: usize = 12;
+
+/// `table_sf` ends at this `w = n·d²`, where p is 6e-4 (n = 15) to 1.2e-3 and
+/// the rounding of `1 − cdf` costs up to 3.4e-13 of it. Mirrors `W_MAX` in
+/// `scripts/gen_ks_table.py`.
+const W_TABLE: f64 = 3.7;
+
+/// `P(D_n ≥ d)` for `n ≥ N_TABLE`, `n·d > 1`, `w = n·d² < W_TABLE`, from the
+/// eigenvalues of Durbin's matrix, which depend on `c = n·d` alone:
+/// `1 − √(2π/w)·Σ_j R_j(c)·exp(δ(n) − M_j(c)/w)` with Stirling's `δ`. `M_j` and
+/// `R_j` are Chebyshev series in `1/c` from `ks_table`, whose generator has
+/// the derivation. At most 12 terms at any n. The sum and `1 − cdf` are in
+/// double-double, which leaves the errors of `exp` and of the first series:
+/// within 5e-16 absolute against [`durbin_sf`] on 1.3 million points with
+/// `⌈n·d⌉ ≤ 500`.
+fn table_sf(n: usize, d: f64) -> f64 {
+    let c = n as f64 * d;
+    let (t, per_w) = (1.0 / c, 1.0 / (c * d));
+    // The last piece starts at t = 0, so the search always ends in a piece.
+    let last = &PIECES[PIECES.len() - 1];
+    let &(lo, hi, coef, len, terms) = PIECES.iter().find(|p| t >= p.0).unwrap_or(last);
+    let x = (2.0 * t - lo - hi) / (hi - lo);
+    // `T_i(x)`; no series has more than 24 coefficients (`NODES` in the generator).
+    let mut cheb = [1.0; 24];
+    cheb[1] = x;
+    for i in 2..cheb.len() {
+        cheb[i] = 2.0 * x * cheb[i - 1] - cheb[i - 2];
+    }
+    let mut coef = &COEF[usize::from(coef)..];
+    let mut series = |len: u8| {
+        let (co, rest) = coef.split_at(usize::from(len));
+        coef = rest;
+        let terms = co.iter().zip(&cheb).rev();
+        terms.fold(0.0, |s, (a, b)| s + a * b)
+    };
+    let del = stirling_del(n as f64);
+    let mut sum = (0.0, 0.0);
+    for l in LEN[usize::from(len)..][..2 * usize::from(terms)].chunks_exact(2) {
+        let m = series(l[0]) * per_w;
+        // M_j grows with j, and exp(−41) is below 2e-18.
+        if m > 41.0 {
+            break;
+        }
+        sum = dd_add(sum, two_prod(series(l[1]), math::exp(del - m)));
+    }
+    let cdf = dd_mul(dd_sqrt((core::f64::consts::TAU * per_w, 0.0)), sum);
+    let sf = dd_add((1.0, 0.0), dd_neg(cdf));
+    sf.0 + sf.1
 }
 
 /// The largest `k = ⌈n·d⌉` that `KsExact::Always` takes to Durbin's matrix:
@@ -441,6 +499,93 @@ mod tests {
                 ((got - want) / want).abs() <= 1e-15,
                 "n = {n}: {got:e} vs {want:e}"
             );
+        }
+    }
+
+    fn ks(n: usize, w: f64, exact: KsExact) -> f64 {
+        kolmogorov_sf(n, (w / n as f64).sqrt(), exact).unwrap()
+    }
+
+    // `(n, w)` in every kind of piece: next to c = n·d = 1 and 1.5, on both
+    // sides of the kink at c = 4.5, between integers, and on the last piece up
+    // to c = 471. p is smallest, 6e-4, at n = 15.
+    #[test]
+    fn table_matches_the_matrix() {
+        for (n, w) in [
+            (12, 0.085),
+            (12, 0.187),
+            (12, 2.99),
+            (13, 0.3),
+            (15, 3.69),
+            (34, 0.59),
+            (34, 0.61),
+            (50, 3.6),
+            (300, 0.9),
+            (3_000, 3.69),
+            (20_000, 1.0),
+            (60_000, 3.69),
+        ] {
+            let (auto, want) = (ks(n, w, KsExact::Auto), ks(n, w, KsExact::Always));
+            let err = (auto - want).abs();
+            assert!(
+                err <= 1e-15 && err <= 1e-12 * want,
+                "n = {n}, w = {w}: {auto:e} vs {want:e}"
+            );
+        }
+    }
+
+    // Beyond the reach of the matrix, against the Pelz–Good series, whose
+    // error is about 0.07/n².
+    #[test]
+    fn table_at_large_n() {
+        for n in [10_000_000, usize::MAX] {
+            for w in [0.1, 0.3, 0.54] {
+                let (auto, want) = (ks(n, w, KsExact::Auto), ks(n, w, KsExact::Never));
+                assert!(
+                    (auto - want).abs() <= 1e-14 * want,
+                    "n = {n}, w = {w}: {auto:e} vs {want:e}"
+                );
+            }
+        }
+        // n·d just above 1.
+        let d = 1.5 / usize::MAX as f64;
+        assert_eq!(kolmogorov_sf(usize::MAX, d, KsExact::Auto), Ok(1.0));
+    }
+
+    // Outside the table `Auto` takes the matrix up to ⌈n·d⌉ = 100 and the
+    // approximation above: the last n below it, and w = 3.7 at n = 2000 and
+    // 3000 (n·d = 86 and 105).
+    #[test]
+    fn auto_outside_the_table() {
+        for (n, w, method) in [
+            (11, 1.0, KsExact::Always),
+            (2_000, 3.701, KsExact::Always),
+            (3_000, 3.701, KsExact::Never),
+        ] {
+            assert_eq!(
+                ks(n, w, KsExact::Auto),
+                ks(n, w, method),
+                "n = {n}, w = {w}"
+            );
+        }
+        assert_ne!(
+            ks(3_000, 3.701, KsExact::Always),
+            ks(3_000, 3.701, KsExact::Never)
+        );
+    }
+
+    // From n·d = 0.9 to w = 4.2 (or d = ½) in steps of 0.1%: over n·d = 1,
+    // every piece and w = 3.7.
+    #[test]
+    fn auto_never_rises_with_d() {
+        for n in [12, 20, 400, 3_000] {
+            let nf = n as f64;
+            let (mut d, mut before) = (0.9 / nf, 1.0);
+            while d < 0.5 && nf * d * d < 4.2 {
+                let p = kolmogorov_sf(n, d, KsExact::Auto).unwrap();
+                assert!(p <= before, "n = {n}, d = {d}: {p:e} after {before:e}");
+                (d, before) = (d * 1.001, p);
+            }
         }
     }
 }

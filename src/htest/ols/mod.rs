@@ -9,10 +9,12 @@ use crate::Sidedness;
 use crate::descriptive::mean;
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
+use crate::htest::perm::{Null, f_err, t_err};
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, upper_only,
 };
 use crate::htest::scale::{scale_down, scale_exp};
+use crate::htest::steps::whole_steps;
 use crate::htest::tails::{f_sf, t_p};
 use crate::linalg::{Qr, norm2, qr, sq_in_range, sum_sq};
 use crate::math;
@@ -75,6 +77,11 @@ pub struct Ols {
     rss: f64,
     // `√rss`, from the residual norm where `rss` leaves the f64 range.
     rnorm: f64,
+}
+
+/// `v` in whole numbers of its step, where it has one.
+fn in_steps(v: &[f64]) -> Vec<f64> {
+    whole_steps(v).unwrap_or_else(|| v.to_vec())
 }
 
 impl Ols {
@@ -186,16 +193,19 @@ impl Ols {
         }
     }
 
+    /// The columns not in `tested`, in their order.
+    fn others<'a>(&'a self, tested: &'a [usize]) -> impl Iterator<Item = &'a [f64]> {
+        (0..self.coef.len())
+            .filter(|j| !tested.contains(j))
+            .map(|j| self.col(j))
+    }
+
     /// QR of `Z`, the columns not in `tested`. A subset of the columns of a
     /// full-rank `x` in their order, so the rank rule passes unless a
     /// column sits at its tolerance edge.
     fn z_qr(&self, tested: &[usize]) -> Result<Qr, StatError> {
-        let p = self.coef.len();
-        let z: Vec<f64> = (0..p)
-            .filter(|j| !tested.contains(j))
-            .flat_map(|j| self.col(j).iter().copied())
-            .collect();
-        qr(&z, self.n(), p - tested.len())
+        let z: Vec<f64> = self.others(tested).flatten().copied().collect();
+        qr(&z, self.n(), self.coef.len() - tested.len())
     }
 
     /// This fit with `y` and every column of `x` divided by the power of two
@@ -272,8 +282,8 @@ impl Ols {
     /// `Q_d` from a QR of `E_d`. Draw 0 is `E`, the ordinary statistic up to
     /// rounding. A draw with `RSS_full ≤ 4ε (n − p) ‖r‖²` is a perfect fit:
     /// `T_d = ±∞` by the sign of the drop in RSS (NaN if there is no drop).
-    /// Below that, rounding moves `T_d` by more than the tie rule allows, and
-    /// draws that fit equally well would not tie. So in a near-perfect fit
+    /// Below that `T_d` is mostly rounding, and draws that fit equally well
+    /// would not tie. So in a near-perfect fit
     /// draw 0 of the null is ±∞ while `statistic` is finite. A degenerate
     /// draw fails with `T_d = NaN`, counted in `PermInfo::failed`: a column of `E_d` at or below `1e-10`
     /// of its norm in `E`, or an `E_d` the QR rank rule refuses. Checked against a per-draw `numpy.linalg.lstsq` refit on
@@ -318,7 +328,9 @@ impl Ols {
                 }
                 perm::check(n_perm, self.n() as u64)?;
                 if self.rss.is_nan() {
-                    return perm::result(stat, Some(df1), df2, side, n_perm, false, |_| f64::NAN);
+                    return perm::result(stat, Some(df1), df2, side, n_perm, false, |_, null| {
+                        null.push(f64::NAN, 0.0, || None);
+                    });
                 }
                 let draw = self.smith_stat(tested, seed)?;
                 perm::result(stat, Some(df1), df2, side, n_perm, false, draw)
@@ -332,11 +344,21 @@ impl Ols {
     /// that brings its largest value into [1, 2): no sum of squares leaves the
     /// f64 range, and ordinary data gives the same bits. Buffers are allocated
     /// once here; a draw allocates nothing.
+    ///
+    /// Each column and `y` first go to whole numbers of their step, where they
+    /// have one. Bound on the rounding of the partial correlation b of a draw:
+    /// `4ε√n·(κ_E + κ_Z + ‖y‖/‖r‖)`, with `κ_Z = ‖Z R⁻¹‖` over the columns of
+    /// `Z` (`Qr::rinv_norm`), `κ_E` the same for the tested block as given
+    /// against the `R` of the draw's (`‖x‖/‖E_d‖` for one column), and
+    /// t and F from b (`perm::t_err`, `perm::f_err`). Against exact rational
+    /// arithmetic, n = 21 to 10 001 and columns correlated up to r² = 1 − 3e-6, the
+    /// error stays below 4% of it. Draws inside the bound tie: there is no exact
+    /// comparison.
     fn smith_stat(
         &self,
         tested: &[usize],
         seed: u64,
-    ) -> Result<impl FnMut(u64) -> f64 + '_, StatError> {
+    ) -> Result<impl FnMut(u64, &mut Null) + '_, StatError> {
         // Relative norm below which a projected draw column is in the span of
         // Z.
         const SPAN_TOL: f64 = 1e-10;
@@ -347,20 +369,22 @@ impl Ols {
         let n = self.n();
         let k = tested.len();
         let df = self.df_resid;
-        let qz = self.z_qr(tested)?;
-        let mut e: Vec<f64> = tested
-            .iter()
-            .flat_map(|&j| self.col(j).iter().copied())
-            .collect();
+        let p = self.coef.len();
+        let z: Vec<f64> = self.others(tested).flat_map(in_steps).collect();
+        let qz = qr(&z, n, p - k)?;
+        let mut e: Vec<f64> = tested.iter().flat_map(|&j| in_steps(self.col(j))).collect();
+        let mut x_norm = Vec::with_capacity(k);
         for c in e.chunks_exact_mut(n) {
             let s = scale_exp(&[c]);
             scale_down(c, s);
+            x_norm.push(math::sqrt(sum_sq(c)));
             qz.project_out(c)?;
         }
         let e_norm: Vec<f64> = e.chunks_exact(n).map(|c| math::sqrt(sum_sq(c))).collect();
-        let mut r = self.y.clone();
+        let mut r = in_steps(&self.y);
         let s = scale_exp(&[&r]);
         scale_down(&mut r, s);
+        let y_norm = math::sqrt(sum_sq(&r));
         // The draws work in the coordinates of Q' past those of Z: lengths and
         // products there are those of the projections off Z.
         qz.apply_qt(&mut r)?;
@@ -380,7 +404,12 @@ impl Ols {
         let mut col = alloc::vec![0.0; n];
         let mut ed = unit;
         let mut qr_r = alloc::vec![0.0; m];
-        Ok(move |d| {
+        let z_norm: Vec<f64> = z.chunks_exact(n).map(norm2).collect();
+        let mut turn = alloc::vec![0.0; p];
+        // The part of the rounding that no draw changes.
+        let fixed = y_norm / math::sqrt(rr) + qz.rinv_norm(&z_norm, &mut turn);
+        let factor = 4.0 * f64::EPSILON * math::sqrt(n as f64);
+        Ok(move |d, null: &mut Null| {
             draw_permutation(n, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
             for (tail, src) in ed.chunks_exact_mut(m).zip(e.chunks_exact(n)) {
                 for (slot, &i) in col.iter_mut().zip(&idx) {
@@ -396,7 +425,7 @@ impl Ols {
                 // and b = e_d'r/‖e_d‖ is the drop in RSS, signed.
                 let norm = math::sqrt(sum_sq(&ed));
                 if norm <= SPAN_TOL * e_norm[0] {
-                    return f64::NAN;
+                    return null.push(f64::NAN, 0.0, || None);
                 }
                 let b = ed.iter().zip(&r).map(|(a, b)| a * b).sum::<f64>() / norm;
                 let mut rss_full = rr - b * b;
@@ -408,7 +437,7 @@ impl Ols {
                         .map(|(e, r)| (r - c * e) * (r - c * e))
                         .sum();
                 }
-                return if rss_full <= floor {
+                let t = if rss_full <= floor {
                     if b == 0.0 {
                         f64::NAN
                     } else {
@@ -417,13 +446,15 @@ impl Ols {
                 } else {
                     b / math::sqrt(rss_full / df)
                 };
+                let eta = factor * (x_norm[0] / norm + fixed);
+                return null.push_ratio(t, t_err(t, df, eta, RSS_DIRECT), || None);
             }
             let degenerate = ed
                 .chunks_exact(m)
                 .zip(&e_norm)
                 .any(|(c, &en)| math::sqrt(sum_sq(c)) <= SPAN_TOL * en);
             if degenerate || qd.refactor(&ed).is_err() {
-                return f64::NAN;
+                return null.push(f64::NAN, 0.0, || None);
             }
             qr_r.copy_from_slice(&r);
             // `r` was scaled like the columns, so its norm is in range too.
@@ -433,11 +464,13 @@ impl Ols {
             if rss_full <= RSS_DIRECT * rr {
                 rss_full = sum_sq(&qr_r[k..]);
             }
-            if rss_full <= floor {
+            let f = if rss_full <= floor {
                 if ss == 0.0 { f64::NAN } else { f64::INFINITY }
             } else {
                 (ss / k as f64) / (rss_full / df)
-            }
+            };
+            let eta = factor * (qd.rinv_norm(&x_norm, &mut turn) + fixed);
+            null.push_ratio(f, f_err(f, k as f64, df, eta, RSS_DIRECT), || None);
         })
     }
 

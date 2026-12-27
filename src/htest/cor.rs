@@ -5,9 +5,13 @@ use crate::accum::moments::{CoMoment, comoment_pairs};
 use crate::dd::{two_prod, two_sum};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, z_crit};
+use crate::htest::perm::{Exact, Null};
 use crate::htest::rankcor::{Kendall, Pairing, midranks, spearman_p, tied_pairs};
+use crate::htest::rankcor_count::Score;
+use crate::htest::rankcor_ties::grouped_p;
 use crate::htest::result::{Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect};
 use crate::htest::scale::{in_range, scale_down, scale_exp};
+use crate::htest::steps::{exact_sum, from_first, max_abs, sums_fit, whole_steps};
 use crate::htest::tails::t_p;
 use crate::math;
 use crate::{htest::perm, resample::draw_permutation};
@@ -63,11 +67,14 @@ fn t_of_r(c: &CoMoment, a: &[f64], b: &[f64]) -> (f64, f64) {
 #[non_exhaustive]
 pub enum CorMethod {
     /// Pearson product-moment correlation r.
+    #[doc(alias = "pearsonr")]
     Pearson,
     /// Spearman's r_s: Pearson's r of the midranks ([`crate::spearman`]).
+    #[doc(alias = "spearmanr")]
     Spearman,
     /// Kendall's τ_b, tested through S, the concordant minus the discordant
     /// pairs ([`crate::kendall_tau`]).
+    #[doc(alias = "kendalltau")]
     Kendall,
 }
 
@@ -86,6 +93,7 @@ pub enum BivariateH {
     /// The population correlation ρ is 0; for Spearman and Kendall, the two
     /// samples are independent. `Greater` is the alternative of a positive
     /// correlation.
+    #[doc(alias = "cor.test")]
     Zero,
 }
 
@@ -176,42 +184,70 @@ impl Bivariate {
     ///
     /// **Spearman.** `statistic` = t = r_s·√(df/(1 − r_s²)), `df` = n − 2, on
     /// every route to p; t = ±∞ for a perfect order.
-    /// - No ties, n ≤ 14: exact, from the counts of all n! orders; two-sided
-    ///   min(1, 2·smaller tail). Takes about 2e7 instructions and 2 MB at n = 14.
-    /// - No ties, n > 14: Student's t tail plus two terms that give it the exact
-    ///   4th and 6th moments of r_s, half a lattice step inwards. The table
-    ///   compares it with the exact p. **SciPy and R use other formulas**, so
-    ///   their p differs. SciPy's p, the plain t, is
-    ///   `2.0 * StudentT::new(r.df)?.sf(r.statistic.abs())` (feature `dist`,
-    ///   trait `ContinuousCdf`).
-    /// - Ties in `a` or in `b`: the plain t, as `scipy.stats.spearmanr` and R
-    ///   `cor.test(method = "spearman", exact = FALSE)`; p = 0 for a perfect order.
+    /// - No ties, n ≤ 20: exact, a stored share of the n! orders.
+    /// - No ties, n > 20: Student's t tail, half a lattice step inwards, times the
+    ///   exponential of two terms from the 4th and 6th moments of r_s and of a
+    ///   series fitted to exact p.
+    /// - Ties in `a` or in `b`: see below.
     ///
     /// Largest error of the two-sided p without ties, against the exact p:
     ///
     /// | n | p ≥ 0.01 | p ≥ 1e-3 | p ≥ 1e-4 | p ≥ 1e-6 | p ≥ 1e-8 | p ≥ 1e-10 | plain t near p = 0.01, too small by |
     /// |---|---|---|---|---|---|---|---|
-    /// | 15 | 0.4% | 0.7% | 8% | 44% | 80% | 98% | 17% |
-    /// | 20 | 0.4% | 0.5% | 5% | 26% | 55% | 79% | 11% |
+    /// | 21 | 0.02% | 0.05% | 0.07% | 0.3% | 0.6% | 2.1% | 11% |
+    /// | 24 | 0.02% | 0.02% | 0.10% | 0.2% | 0.3% | 0.6% | 9% |
     ///
-    /// At n = 16 it is 0.8% for p ≥ 1e-3. Below 1e-6 the p is too small, never
-    /// too large. It is not below 2/n!, the p of a perfect order, which is
+    /// For n = 30 to 200 it is within 1.2% of simulated tails down to 1e-10, about
+    /// their sampling error. Next to a perfect order, below 1e-12, p can be hundreds
+    /// of times too small. It is not below 2/n!, the p of a perfect order, which is
     /// exact.
     ///
     /// **Kendall.** `statistic` = S, the concordant minus the discordant pairs
     /// (exact below 2⁵³), `df` = `None`.
-    /// - No ties, n ≤ 100: exact, within 3e-15; two-sided min(1, 2·smaller tail).
-    /// - Otherwise normal, S/√Var(S) with the variance corrected for ties and no
-    ///   continuity correction, as `scipy.stats.kendalltau(method = "asymptotic")`
-    ///   and R `cor.test(method = "kendall", exact = FALSE)`. Without ties at
-    ///   n = 100 it is 0.3% below the exact p at p = 0.05 and 1.6% above it at 0.01.
+    /// - No ties, n ≤ 100: exact, within 3e-15.
+    /// - No ties, n > 100: a Pearson type I curve with the variance and kurtosis
+    ///   of S. At n = 101 it is within 0.01% of the exact p for p ≥ 1e-3, 0.5%
+    ///   for p ≥ 1e-6 and 4% for p ≥ 1e-10; closer for larger n.
+    /// - Ties in `a` or in `b`: see below.
     ///
-    /// With few distinct values the t and normal p-values of the rank methods
-    /// can be off by 60% at p = 0.01 (3 levels, n = 10). Use
-    /// [`Method::Permutation`] there.
+    /// **Ties.** With a tie in either sample, p of both methods comes from the
+    /// null distribution given the tie groups of both samples:
+    /// - A sample with two distinct values: the rank-sum test of the other
+    ///   sample, split by it ([`RankMethod::MannWhitney`](crate::RankMethod::MannWhitney)).
+    /// - Exact while the count takes at most about 1e8 additions and 45 MB, up to
+    ///   0.1 s. That covers every sample of up to 13 pairs. With equally common
+    ///   values it covers about 30 pairs on 3 levels and 20 on 5 under Spearman,
+    ///   60 and 33 under Kendall, and thousands of pairs on few levels where one
+    ///   value takes up nearly all of both samples.
+    /// - Otherwise a sum of Pearson type I curves over the ways the most common
+    ///   values can meet, at most 30,000 of them and up to 0.1 s. One curve where
+    ///   λ ≥ 40, with λ = (n − pairs with the most common value of `a`)·(the same
+    ///   of `b`)/n, unless nearly all pairs lie on two values of each sample.
     ///
-    /// The rank tests are checked against integer counts and mpmath, SciPy and
-    /// R (`tests/fixtures/rankcor_null.json`, `tests/fixtures/htest_rankcor.json`).
+    /// Error of the one-sided approximate p with ties, over 1428 patterns with
+    /// n = 15 to 20,000:
+    ///
+    /// | λ | p | median | worst, p over the true p |
+    /// |---|---|---|---|
+    /// | ≥ 40 | ≥ 1e-3 | 0.3% | 0.83 to 1.23 |
+    /// | ≥ 40 | 1e-5 to 1e-3 | 1.1% | 0.78 to 1.33 |
+    /// | < 40 | ≥ 1e-3 | 0.2% | 0.46 to 1.3 |
+    /// | < 40 | 1e-5 to 1e-3 | 1.0% | 0.39 to 1.2 |
+    ///
+    /// The worst for λ ≥ 40 is Spearman with three equally common values in both
+    /// samples and about 120 pairs; it falls to 1.12 at 380 pairs. Below 1e-5 p can
+    /// be far too small: 10 times at 1e-8 and 2000 times at 1e-12. For p near
+    /// 1e-5, [`Method::Permutation`] avoids the approximation.
+    ///
+    /// A two-sided exact p of either method is min(1, 2·smaller tail).
+    ///
+    /// **SciPy and R** use the plain t for Spearman and the normal for Kendall
+    /// with ties, at every n, so their p differs. SciPy's Spearman p, with ties or
+    /// without, is `2.0 * StudentT::new(r.df)?.sf(r.statistic.abs())` (feature
+    /// `dist`, trait `ContinuousCdf`).
+    ///
+    /// The rank tests are checked against integer counts and mpmath, and without
+    /// ties SciPy and R (`tests/fixtures/rankcor_null.json`, `tests/fixtures/htest_rankcor.json`).
     ///
     /// Under `Method::Permutation`: `a` stays, `b` is
     /// shuffled (draw `d` pairs `a[i]` with `b[π_d[i]]`), each draw's t (S under
@@ -237,9 +273,13 @@ impl Bivariate {
         match method {
             Method::Analytic => {
                 let p = match &self.kind {
-                    Kind::Kendall(k) => k.p(&self.c, side),
+                    Kind::Pearson => t_p(stat, df, side),
+                    Kind::Kendall(k) => k.p(&self.a, &self.b, side),
                     Kind::Spearman { untied: true } => spearman_p(self.c.c2(), df + 2.0, side),
-                    _ => t_p(stat, df, side),
+                    Kind::Spearman { untied: false } => {
+                        let s = 4.0 * self.c.c2();
+                        grouped_p(s, &self.a, &self.b, Score::Spearman, side)
+                    }
                 };
                 Ok(analytic(stat, df_out, None, p, side))
             }
@@ -251,14 +291,20 @@ impl Bivariate {
         }
     }
 
-    /// The statistic of draw `d`, `a` against the shuffled `b`. Draw 0 gives the
-    /// analytic statistic bit for bit. t: the fit's means and sums of squares,
-    /// which no shuffle changes, with the cross term of the draw's pairs.
+    /// The statistic of draw `d`, `a` against the shuffled `b`, each in whole
+    /// numbers of its step where it has one (midranks always do). Draw 0 gives
+    /// the analytic statistic, bit for bit where they have none, and for S. t:
+    /// means and sums of squares, which no shuffle changes, with the cross term
+    /// of the draw's pairs.
+    ///
+    /// Bound on the rounding of r: `4ε·(M_a/sd_a + M_b/sd_b + 1)`, `M` the
+    /// largest value of a sample; t as [`perm::t_err`]. S is a whole number.
+    /// t is an increasing function of `n·Σab − Σa·Σb`.
     ///
     /// One closure for every method, with the only `draw_permutation` call: a
     /// second one keeps its error path, and with it the formatting of floats
     /// (about 20 KB on wasm32), in programs that only use Pearson.
-    pub(super) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64) -> f64 + '_ {
+    pub(super) fn shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
         let n = self.b.len();
         let mut idx = alloc::vec![0u32; n];
         let mut b = alloc::vec![0.0; n];
@@ -266,15 +312,39 @@ impl Bivariate {
             Kind::Kendall(_) => Some(Pairing::new(&self.a, &self.b)),
             _ => None,
         };
-        move |d| {
+        let steps = |x: &[f64]| {
+            let mut k = whole_steps(x)?;
+            from_first(&mut k);
+            sums_fit(n, max_abs(&k)).then_some(k)
+        };
+        // Both or neither, so that draw 0 without them has the bits of the fit.
+        let whole = if pairing.is_some() {
+            None
+        } else {
+            steps(&self.a).zip(steps(&self.b))
+        };
+        let sums = whole.as_ref().map(|(a, b)| exact_sum(a) * exact_sum(b));
+        let (x, y) = whole.unwrap_or_else(|| (self.a.clone(), self.b.clone()));
+        let c = match sums {
+            Some(_) => comoment_pairs(&x, &y).expect("two samples of one length n ≥ 3"),
+            None => self.c.clone(),
+        };
+        let part = |x: &[f64], m2: f64| max_abs(x) / math::sqrt(m2 / n as f64);
+        let eta = 4.0 * f64::EPSILON * (part(&x, c.m2x()) + part(&y, c.m2y()) + 1.0);
+        move |d, null| {
             draw_permutation(n, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
             if let Some(pairing) = &mut pairing {
-                return pairing.s(|i| idx[i] as usize);
+                return null.push(pairing.s(|i| idx[i] as usize), 0.0, || None);
             }
             for (v, &i) in b.iter_mut().zip(&idx) {
-                *v = self.b[i as usize];
+                *v = y[i as usize];
             }
-            t_of_r(&self.c.with_cross(&self.a, &b), &self.a, &b).0
+            let (t, df) = t_of_r(&c.with_cross(&x, &b), &x, &b);
+            null.push_ratio(t, perm::t_err(t, df, eta, NEAR_ONE), || {
+                let cross = |(&a, &b): (&f64, &f64)| i128::from(a as i64) * i128::from(b as i64);
+                let ab = || x.iter().zip(&b).map(cross).sum::<i128>();
+                sums.map(|s| Exact::whole(n as i128 * ab() - s))
+            });
         }
     }
 

@@ -4,13 +4,26 @@
 //! skewness test, Fisher's exact test and its odds ratio, and the error
 //! contract.
 use commonstats::error::StatError;
-use commonstats::{EffectKind, Gof, GofH, Method, Sidedness, Table, TableH, TwoSample, TwoSampleH};
+use commonstats::resample::draw_permutation;
+use commonstats::{
+    EffectKind, Gof, GofH, Method, RankMethod, Sidedness, Table, TableH, TwoSample, TwoSampleH,
+    VarAssumption,
+};
 use serde::Deserialize;
 
 mod common;
 use common::{Tol, assert_close, load, side};
 
 const AN: Method = Method::Analytic;
+const MW: TwoSampleH = TwoSampleH::Rank {
+    method: RankMethod::MannWhitney,
+};
+const AUTO: TwoSampleH = TwoSampleH::Rank {
+    method: RankMethod::Auto,
+};
+const BM: TwoSampleH = TwoSampleH::Rank {
+    method: RankMethod::BrunnerMunzel,
+};
 
 #[derive(Deserialize)]
 struct RankSumFixture {
@@ -40,7 +53,7 @@ struct Effects {
 fn rank_sum_matches_r() {
     for r in load::<RankSumFixture>("htest_ranksum").rows {
         let f = TwoSample::fit(&r.a, &r.b).unwrap();
-        let t = f.test(TwoSampleH::RankSum, side(&r.side), AN).unwrap();
+        let t = f.test(MW, side(&r.side), AN).unwrap();
         let label = format!("{}x{} {}", r.a.len(), r.b.len(), r.side);
         assert_eq!(t.statistic, r.u, "{label}"); // U is a half-integer, exact
         assert!(t.df.is_none());
@@ -67,14 +80,10 @@ fn rank_effects_match_effectsize() {
     };
     for e in load::<RankSumFixture>("htest_ranksum").effects {
         let f = TwoSample::fit(&e.a, &e.b).unwrap();
-        let ps = f
-            .effect_size(TwoSampleH::RankSum, EffectKind::Default)
-            .unwrap();
+        let ps = f.effect_size(MW, EffectKind::Default).unwrap();
         assert_eq!(ps.kind, EffectKind::ProbSuperiority);
         assert_close("ps", ps.value, e.ps, tol());
-        let rb = f
-            .effect_size(TwoSampleH::RankSum, EffectKind::RankBiserial)
-            .unwrap();
+        let rb = f.effect_size(MW, EffectKind::RankBiserial).unwrap();
         assert_close("rb", rb.value, e.rb, tol());
     }
 }
@@ -84,10 +93,7 @@ fn rank_sum_separated_exact_tail() {
     let a: Vec<f64> = (50..99).map(f64::from).collect();
     let b: Vec<f64> = (1..50).map(f64::from).collect();
     let f = TwoSample::fit(&a, &b).unwrap();
-    let p = f
-        .test(TwoSampleH::RankSum, Sidedness::TwoSided, AN)
-        .unwrap()
-        .p_value;
+    let p = f.test(MW, Sidedness::TwoSided, AN).unwrap().p_value;
     // 2 / C(98, 49), mpmath
     assert_close(
         "sep",
@@ -105,7 +111,7 @@ fn rank_sum_all_tied() {
     let x = [1.0; 8];
     let f = TwoSample::fit(&x, &x).unwrap();
     for s in [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided] {
-        let t = f.test(TwoSampleH::RankSum, s, AN).unwrap();
+        let t = f.test(MW, s, AN).unwrap();
         assert_eq!(t.statistic, 32.0);
         assert!(t.p_value.is_nan(), "{s:?}");
     }
@@ -114,21 +120,16 @@ fn rank_sum_all_tied() {
 #[test]
 fn rank_sum_nan_in_data() {
     let f = TwoSample::fit(&[1.0, f64::NAN, 3.0], &[2.0, 4.0]).unwrap();
-    let t = f
-        .test(TwoSampleH::RankSum, Sidedness::TwoSided, AN)
-        .unwrap();
+    let t = f.test(MW, Sidedness::TwoSided, AN).unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
 }
 
 #[test]
 fn rank_sum_errors() {
     let f = TwoSample::fit(&[1.0, 2.0, 3.0], &[2.5, 4.0]).unwrap();
+    assert!(matches!(f.ci(MW, 0.95), Err(StatError::DomainError(_))));
     assert!(matches!(
-        f.ci(TwoSampleH::RankSum, 0.95),
-        Err(StatError::DomainError(_))
-    ));
-    assert!(matches!(
-        f.effect_size(TwoSampleH::RankSum, EffectKind::CohenD),
+        f.effect_size(MW, EffectKind::CohenD),
         Err(StatError::DomainError(_))
     ));
 }
@@ -137,14 +138,10 @@ fn rank_sum_errors() {
 #[test]
 fn rank_sum_ranks_ignore_the_scale() {
     let f = TwoSample::fit(&[1e300, 1e300, 2e-300], &[1e-300, 5e299]).unwrap();
-    let t = f
-        .test(TwoSampleH::RankSum, Sidedness::TwoSided, AN)
-        .unwrap();
+    let t = f.test(MW, Sidedness::TwoSided, AN).unwrap();
     assert_eq!(t.statistic, 5.0);
     let f = TwoSample::fit(&[1e300, 2e300, 3e300], &[1e-300, 2e-300, 3e-300]).unwrap();
-    let t = f
-        .test(TwoSampleH::RankSum, Sidedness::TwoSided, AN)
-        .unwrap();
+    let t = f.test(MW, Sidedness::TwoSided, AN).unwrap();
     assert_close(
         "p",
         t.p_value,
@@ -154,9 +151,7 @@ fn rank_sum_ranks_ignore_the_scale() {
             abs: 0.0,
         },
     );
-    let ps = f
-        .effect_size(TwoSampleH::RankSum, EffectKind::Default)
-        .unwrap();
+    let ps = f.effect_size(MW, EffectKind::Default).unwrap();
     assert_eq!(ps.value, 1.0);
 }
 
@@ -194,7 +189,7 @@ fn brunner_munzel_matches_r() {
         regular += 1;
         let label = format!("{}x{} {}", r.a.len(), r.b.len(), r.side);
         let f = TwoSample::fit(&r.a, &r.b).unwrap();
-        let h = TwoSampleH::BrunnerMunzel;
+        let h = BM;
         let t = f.test(h, side(&r.side), AN).unwrap();
         assert_close(
             &format!("{label} stat"),
@@ -225,24 +220,105 @@ fn brunner_munzel_matches_r() {
 
 #[test]
 fn brunner_munzel_separated() {
-    let f = TwoSample::fit(&[6., 7., 8., 9., 10.], &[1., 2., 3., 4., 5.]).unwrap();
-    let h = TwoSampleH::BrunnerMunzel;
-    for side in [Sidedness::Greater, Sidedness::Less, Sidedness::TwoSided] {
-        let r = f.test(h, side, Method::Analytic).unwrap();
-        assert!(r.statistic.is_nan() && r.df.is_some_and(f64::is_nan) && r.p_value.is_nan());
+    let (lo, hi) = ([1., 2., 3., 4., 5.], [6., 7., 8., 9., 10.]);
+    // The share of draws whose group A is one whole group of the data: the
+    // observed split, and either one.
+    let perm = Method::Permutation {
+        n_perm: 2000,
+        seed: 1,
+    };
+    let (mut same, mut either) = (0u32, 0u32);
+    let mut idx = [0u32; 10];
+    for d in 0..2000 {
+        draw_permutation(10, d, 1, &mut idx).unwrap();
+        let first = idx[..5].iter().filter(|&&i| i < 5).count();
+        same += u32::from(first == 5);
+        either += u32::from(first == 5 || first == 0);
     }
-    let ci = f.ci(h, 0.95).unwrap();
-    assert!(ci.lower.is_nan() && ci.upper.is_nan());
-    assert_eq!(
-        f.effect_size(h, EffectKind::ProbSuperiority).unwrap().value,
-        1.0
-    );
+    for (a, b, stat, toward) in [
+        (&hi, &lo, f64::INFINITY, Sidedness::Greater),
+        (&lo, &hi, f64::NEG_INFINITY, Sidedness::Less),
+    ] {
+        let f = TwoSample::fit(a, b).unwrap();
+        for s in SIDES {
+            let r = f.test(BM, s, AN).unwrap();
+            assert_eq!(r.statistic, stat);
+            assert!(r.df.is_some_and(f64::is_nan) && r.p_value.is_nan(), "{s:?}");
+            let r = f.test(BM, s, perm).unwrap();
+            let count = match s {
+                Sidedness::TwoSided => either,
+                s if s == toward => same,
+                _ => 2000,
+            };
+            assert_eq!(r.p_value, f64::from(count) / 2000.0, "{s:?}");
+            assert_eq!(r.statistic, stat);
+            assert_eq!(r.perm.unwrap().failed, 0);
+        }
+        let ci = f.ci(BM, 0.95).unwrap();
+        assert!(ci.lower.is_nan() && ci.upper.is_nan());
+        let ps = f.effect_size(BM, EffectKind::ProbSuperiority).unwrap();
+        assert_eq!(ps.value, f64::from(stat > 0.0));
+    }
+}
+
+/// `Auto` is the named test, field for field, and names it: Brunner–Munzel from
+/// 10 values in both groups, Mann–Whitney below and for separated groups, and
+/// Brunner–Munzel at every size under permutation.
+#[test]
+fn rank_auto_is_the_test_it_names() {
+    let up = |n: u32, from: f64| -> Vec<f64> { (0..n).map(|i| f64::from(i) + from).collect() };
+    let perm = Method::Permutation {
+        n_perm: 200,
+        seed: 3,
+    };
+    let is_mw = |f: &TwoSample, m| {
+        let r = f.test(AUTO, Sidedness::TwoSided, m).unwrap();
+        r.rank_method == Some(RankMethod::MannWhitney)
+    };
+    for (na, nb, h) in [(9, 9, MW), (9, 10, MW), (10, 9, MW), (10, 10, BM)] {
+        let f = TwoSample::fit(&up(na, 0.0), &up(nb, 0.5)).unwrap();
+        for s in SIDES {
+            assert_eq!(f.test(AUTO, s, AN), f.test(h, s, AN), "{na}/{nb} {s:?}");
+            assert_eq!(
+                f.test(AUTO, s, perm),
+                f.test(BM, s, perm),
+                "{na}/{nb} {s:?}"
+            );
+        }
+        assert_eq!(is_mw(&f, AN), h == MW, "{na}/{nb}");
+        assert!(!is_mw(&f, perm), "{na}/{nb}");
+        assert_eq!(f.ci(AUTO, 0.95), f.ci(h, 0.95), "{na}/{nb}");
+        let default = EffectKind::Default;
+        assert_eq!(f.effect_size(AUTO, default), f.effect_size(h, default));
+    }
+    // Separated either way: 2/C(24, 12).
+    for (from_a, from_b) in [(0.0, 12.0), (12.0, 0.0)] {
+        let f = TwoSample::fit(&up(12, from_a), &up(12, from_b)).unwrap();
+        let r = f.test(AUTO, Sidedness::TwoSided, AN).unwrap();
+        assert_eq!(r.p_value, 2.0 / 2_704_156.0);
+        assert!(is_mw(&f, AN) && !is_mw(&f, perm));
+        assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::DomainError(_))));
+    }
+    // One shared value is not separation, and neither is a NaN.
+    let f = TwoSample::fit(&up(12, 0.0), &up(12, 11.0)).unwrap();
+    assert!(!is_mw(&f, AN));
+    let mut a = up(12, 0.0);
+    a[3] = f64::NAN;
+    assert!(!is_mw(&TwoSample::fit(&a, &up(12, 12.0)).unwrap(), AN));
+    let ks = f.test(TwoSampleH::Ks, Sidedness::TwoSided, AN).unwrap();
+    assert_eq!(ks.rank_method, None);
+}
+
+#[test]
+fn two_sample_defaults() {
+    assert_eq!(VarAssumption::default(), VarAssumption::Welch);
+    assert_eq!(RankMethod::default(), RankMethod::Auto);
 }
 
 #[test]
 fn brunner_munzel_all_tied() {
     let f = TwoSample::fit(&[2.0; 6], &[2.0; 6]).unwrap();
-    let h = TwoSampleH::BrunnerMunzel;
+    let h = BM;
     for side in [Sidedness::Greater, Sidedness::Less, Sidedness::TwoSided] {
         let r = f.test(h, side, AN).unwrap();
         assert!(r.statistic.is_nan() && r.df.is_some_and(f64::is_nan) && r.p_value.is_nan());
@@ -258,7 +334,7 @@ fn brunner_munzel_all_tied() {
 #[test]
 fn brunner_munzel_nan_in_data_and_bad_level() {
     let f = TwoSample::fit(&[1.0, f64::NAN, 3.0], &[2.0, 4.0]).unwrap();
-    let h = TwoSampleH::BrunnerMunzel;
+    let h = BM;
     let t = f.test(h, Sidedness::TwoSided, AN).unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
     assert!(f.ci(h, 1.5).is_err());
@@ -268,44 +344,8 @@ fn brunner_munzel_nan_in_data_and_bad_level() {
 #[test]
 fn brunner_munzel_ranks_ignore_the_scale() {
     let f = TwoSample::fit(&[1e300, 2e300, 3e300], &[1e-300, 2e-300, 3e-300]).unwrap();
-    let ps = f
-        .effect_size(TwoSampleH::BrunnerMunzel, EffectKind::Default)
-        .unwrap();
+    let ps = f.effect_size(BM, EffectKind::Default).unwrap();
     assert_eq!(ps.value, 1.0);
-}
-
-#[test]
-fn brunner_munzel_perm_degenerate_draws() {
-    // a = [1, 1, 2], b = [1, 2, 2]: the splits {1, 1, 1} and {2, 2, 2} are separated, so those draws fail.
-    let fx: serde_json::Value = load("htest_perm");
-    let mut n = 0;
-    for c in fx["cases"].as_array().unwrap() {
-        if c["test"] != "bm" || c["n_perm"] != 20 {
-            continue;
-        }
-        n += 1;
-        let (a, b): (Vec<f64>, Vec<f64>) = (
-            serde_json::from_value(c["a"].clone()).unwrap(),
-            serde_json::from_value(c["b"].clone()).unwrap(),
-        );
-        let f = TwoSample::fit(&a, &b).unwrap();
-        let m = Method::Permutation {
-            n_perm: 20,
-            seed: 3,
-        };
-        let r = f
-            .test(
-                TwoSampleH::BrunnerMunzel,
-                side(c["side"].as_str().unwrap()),
-                m,
-            )
-            .unwrap();
-        let info = r.perm.unwrap();
-        assert!(info.failed > 0);
-        assert_eq!(info.failed, c["failed"].as_u64().unwrap());
-        assert_eq!(r.p_value, c["expected"].as_f64().unwrap());
-    }
-    assert_eq!(n, 3);
 }
 
 #[derive(Deserialize)]
@@ -584,7 +624,7 @@ struct Ks1Fixture {
 
 /// The region of the two-sided p (or `smirnov` for one side) a row falls in
 /// under `exact`, and the relative tolerance there: 1e-14 for the exact regions,
-/// 0.2/n² for the approximation (`KsExact::Never` gives about 0.07/n² from n = 50). Rows
+/// 1e-12 for the table of `Auto`, 0.2/n² for the approximation (`KsExact::Never` gives about 0.07/n² from n = 50). Rows
 /// without mpmath truth (n = 1e5, w ≥ 0.5) are checked against SciPy, at
 /// SciPy's own error (Pelz–Good and `2·smirnov`, up to 1.7e-7 at n = 1e5).
 #[cfg(feature = "dist")]
@@ -605,6 +645,9 @@ fn ks1_region(
     }
     if w >= 6.0 {
         return ("2·smirnov", 1e-14);
+    }
+    if exact == KsExact::Auto && n >= 12 && w < 3.7 && truth {
+        return ("table", 1e-12);
     }
     let durbin = match exact {
         KsExact::Always => true,
@@ -719,30 +762,6 @@ fn ks1_large_n_is_finite() {
                 assert!(p > lo && p < hi, "{w} {s:?}: {p:e}");
             }
         }
-    }
-}
-
-// `Auto` takes Durbin's matrix (`Always`) up to ⌈n·d⌉ = 100 and the
-// approximation (`Never`) above; at n = 3000, n·d = 77.5 and 109.5.
-#[cfg(feature = "dist")]
-#[test]
-fn ks1_auto_switches_at_k_100() {
-    use commonstats::KsExact;
-    use commonstats::dist::Uniform;
-    let (n, unif) = (3000usize, Uniform::new(0.0, 1.0).unwrap());
-    for (w, exact) in [(2.0, true), (4.0, false)] {
-        let d: f64 = (w / n as f64).sqrt();
-        let c = (1.0 - d) / (1.0 - 0.5 / n as f64);
-        let x: Vec<f64> = (1..=n).map(|i| c * (i as f64 - 0.5) / n as f64).collect();
-        let f = Gof::fit(&x).unwrap();
-        let p = |exact| {
-            f.test(GofH::Ks { dist: &unif, exact }, Sidedness::TwoSided, AN)
-                .unwrap()
-                .p_value
-        };
-        let (auto, always, never) = (p(KsExact::Auto), p(KsExact::Always), p(KsExact::Never));
-        assert_ne!(always, never, "w = {w}");
-        assert_eq!(auto, if exact { always } else { never }, "w = {w}");
     }
 }
 
@@ -900,6 +919,106 @@ fn fisher_counts_of_a_million() {
     fisher_rows(false);
 }
 
+/// The two-sided p takes masses equal on paper as equal and close ones as
+/// different. The support of the first table is {0, 1}, with masses that differ
+/// by 5e-8. In the others `(n + 1)(K + 1)/(N + 2)` is a whole number m, so m and
+/// m − 1 are both modes, and either one observed gives 1.
+#[test]
+fn fisher_ties_are_exact() {
+    let p = |[a, b, c, d]: [f64; 4]| {
+        let f = Table::fit(&[&[a, b], &[c, d]]).unwrap();
+        let r = f.test(TableH::FisherExact, Sidedness::TwoSided, Method::Analytic);
+        r.unwrap().p_value
+    };
+    let close = p([1.0, 0.0, 19_999_998.0, 20_000_000.0]);
+    let exact = 19_999_999.0 / 39_999_999.0;
+    assert!((close - exact).abs() < 1e-14, "{close}, exact {exact}");
+    for (n, k, total) in [
+        (4.0, 5.0, 13.0),
+        (63.0, 15.0, 254.0),
+        (333.0, 299.0, 1_000.0),
+        (255.0, 127.0, 1_022.0),
+        (99_999.0, 29_999.0, 299_998.0),
+        (999_999_999.0, 299_999_999.0, 2_999_999_998.0),
+    ] {
+        let m = (n + 1.0) * (k + 1.0) / (total + 2.0);
+        for a in [m, m - 1.0] {
+            assert_eq!(
+                p([a, n - a, k - a, total - n - k + a]),
+                1.0,
+                "{n} {k} {total}, a = {a}"
+            );
+        }
+    }
+}
+
+/// Every table with the totals below against the sum of the products of binomials in `u128`, which holds them
+/// exactly to a total of 120: each side's p, the two-sided one over the masses no larger than the observed one.
+#[test]
+fn fisher_p_is_the_exact_sum() {
+    let mut c = vec![vec![0u128; 121]; 121];
+    for n in 0..=120 {
+        c[n][0] = 1;
+        for k in 1..=n {
+            c[n][k] = c[n - 1][k - 1] + c[n - 1][k];
+        }
+    }
+    let check = |total: usize, step: usize| {
+        for kk in (1..total).step_by(step) {
+            for n in (1..total).step_by(step) {
+                let (lo, hi) = ((n + kk).saturating_sub(total), n.min(kk));
+                let w = |j: usize| c[kk][j] * c[total - kk][n - j];
+                for x in lo..=hi {
+                    let cells = [x, n - x, kk - x, total + x - n - kk].map(|v| v as f64);
+                    let f = Table::fit(&[&cells[..2], &cells[2..]]).unwrap();
+                    for (s, sum) in [
+                        (Sidedness::Less, (lo..=x).map(w).sum::<u128>()),
+                        (Sidedness::Greater, (x..=hi).map(w).sum()),
+                        (
+                            Sidedness::TwoSided,
+                            (lo..=hi).map(w).filter(|&m| m <= w(x)).sum(),
+                        ),
+                    ] {
+                        let want = sum as f64 / c[total][n] as f64;
+                        let got = f.test(FE, s, AN).unwrap().p_value;
+                        close_or_exact(&format!("{cells:?} {s:?}"), got, want, 5e-15);
+                    }
+                }
+            }
+        }
+    };
+    for total in 2..=16 {
+        check(total, 1);
+    }
+    for total in [60, 119, 120] {
+        check(total, 11);
+    }
+}
+
+/// With K = N/2 the null is symmetric, so the two-sided p is twice the smaller tail: every mass has an equal one
+/// on the other side, which the tie rule must take as equal.
+#[test]
+fn fisher_symmetric_null_doubles_the_tail() {
+    for (total, n, x) in [
+        (254.0, 60.0, 20.0),
+        (256.0, 60.0, 20.0),
+        (1_000.0, 200.0, 80.0),
+        (1_022.0, 300.0, 170.0),
+        (1_024.0, 200.0, 80.0),
+    ] {
+        let kk = total / 2.0;
+        let f = Table::fit(&[&[x, n - x], &[kk - x, kk - n + x]]).unwrap();
+        let p = |s| f.test(FE, s, AN).unwrap().p_value;
+        let tail = p(Sidedness::Less).min(p(Sidedness::Greater));
+        close_or_exact(
+            &format!("{total} {n} {x}"),
+            p(Sidedness::TwoSided),
+            2.0 * tail,
+            1e-15,
+        );
+    }
+}
+
 /// CI ends where the noncentral peak sits at a support end, and the OR far
 /// from the null's mode; truth from mpmath (exact binomials, 60 digits).
 #[test]
@@ -975,11 +1094,7 @@ fn fisher_errors() {
 }
 
 const SIDES: [Sidedness; 3] = [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided];
-const RANK_TESTS: [TwoSampleH; 3] = [
-    TwoSampleH::RankSum,
-    TwoSampleH::BrunnerMunzel,
-    TwoSampleH::Ks,
-];
+const RANK_TESTS: [TwoSampleH; 3] = [MW, BM, TwoSampleH::Ks];
 
 #[test]
 fn rank_tests_rank_infinity_as_largest() {
@@ -1068,7 +1183,7 @@ fn rank_tests_propagate_nan() {
                 }
             }
         }
-        for h in [TwoSampleH::RankSum, TwoSampleH::BrunnerMunzel] {
+        for h in [MW, BM] {
             for kind in [EffectKind::ProbSuperiority, EffectKind::RankBiserial] {
                 let e = f.effect_size(h, kind).unwrap().value;
                 assert!(e.is_nan(), "{h:?} {kind:?} {e}");
@@ -1078,7 +1193,7 @@ fn rank_tests_propagate_nan() {
                 Err(StatError::DomainError(_))
             ));
         }
-        let c = f.ci(TwoSampleH::BrunnerMunzel, 0.95).unwrap();
+        let c = f.ci(BM, 0.95).unwrap();
         assert!(c.lower.is_nan() && c.upper.is_nan());
         // Omit: the cleaned samples give the result of the data without the NaN.
         let (ca, cb) = (
@@ -1090,7 +1205,7 @@ fn rank_tests_propagate_nan() {
             let t = g.test(h, Sidedness::TwoSided, AN).unwrap();
             assert!(t.statistic.is_finite() && t.p_value.is_finite(), "{h:?}");
         }
-        let c = g.ci(TwoSampleH::BrunnerMunzel, 0.95).unwrap();
+        let c = g.ci(BM, 0.95).unwrap();
         assert!(c.lower.is_finite() && c.upper.is_finite());
     }
 }
@@ -1128,25 +1243,21 @@ fn rank_tests_above_2_pow_32_pairs() {
     let b: Vec<f64> = a.iter().map(|x| x + 1.0).collect();
     let f = TwoSample::fit(&a, &b).unwrap();
     let u = 2_449_965_000.0;
-    let r = f
-        .test(TwoSampleH::RankSum, Sidedness::TwoSided, AN)
-        .unwrap();
+    let r = f.test(MW, Sidedness::TwoSided, AN).unwrap();
     assert_eq!(r.statistic, u);
     assert!(
         (r.p_value - 0.996_306_603_198_261).abs() < 1e-12,
         "{}",
         r.p_value
     );
-    for h in [TwoSampleH::RankSum, TwoSampleH::BrunnerMunzel] {
+    for h in [MW, BM] {
         let e = |kind| f.effect_size(h, kind).unwrap().value;
         assert_eq!(e(EffectKind::ProbSuperiority), u / 4.9e9);
         assert_eq!(e(EffectKind::RankBiserial), -1.0 / 70_000.0);
     }
     // Draw 0 is the observed U − nA·nB/2.
     let one = Method::Permutation { n_perm: 1, seed: 1 };
-    let r = f
-        .test(TwoSampleH::RankSum, Sidedness::Greater, one)
-        .unwrap();
+    let r = f.test(MW, Sidedness::Greater, one).unwrap();
     assert_eq!(r.perm.unwrap().null, [-35_000.0]);
     let r = f.test(TwoSampleH::Ks, Sidedness::TwoSided, AN).unwrap();
     assert_eq!(r.statistic, 1.0 / 70_000.0);

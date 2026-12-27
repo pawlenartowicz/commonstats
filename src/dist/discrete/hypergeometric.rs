@@ -1,15 +1,14 @@
-use super::{
-    EXP_700, cornish_fisher_guess, count_from_end, discrete_quantile, floor_i64,
-    ln_fact_ratio_stirling,
-};
+use super::{EXP_700, cornish_fisher_guess, discrete_quantile};
 use crate::dd::{Dd, two_sum};
 use crate::dist::{Bound, DiscreteCdf, DiscreteMass, DiscreteSampler, Distribution};
 use crate::error::StatError;
-use crate::math::{self, MAX_EXACT_INT, count_f64};
-use crate::rng::{RandomSource, uniform, uniform_fine_ends};
-use crate::special::elementary::stirling_del;
+use crate::math::{self, MAX_EXACT_INT};
+use crate::rng::{
+    RandomSource,
+    hypergeometric::{hyper_mode, hypergeometric_draw},
+};
 use crate::special::incomplete::EXP_M700;
-use crate::special::masses::{hyper_inv_mass, hyper_mass, hyper_saddle, hyper_saddle_base};
+use crate::special::masses::{hyper_mass, hyper_saddle, hyper_saddle_base};
 
 /// Hypergeometric distribution: `n` draws without replacement from a population
 /// of `N` with `K` successes.
@@ -26,27 +25,16 @@ use crate::special::masses::{hyper_inv_mass, hyper_mass, hyper_saddle, hyper_sad
 /// population `N` above 2⁵³, where the counts are not all f64. `new` also forms the part of a mass
 /// that depends only on `N` and `n`, so keep one object for repeated calls or draws.
 ///
-/// `mass` and `log_mass` are three binomial pmfs in Loader's (2000) saddle-point
-/// form, where a sum of log-gammas loses ≈ ε·N·ln N, with the
-/// exponent kept as a double-double. Accuracy: see the table in `dist::discrete`.
+/// `mass` is a quotient of stored factorials for `N ≤ 255`, and `e` to a sum of stored `ln n!` for `N` from 256 to
+/// 1023; `log_mass` is that sum for every `N ≤ 1023`. Above, both are three binomial pmfs in Loader's (2000)
+/// saddle-point form, where a sum of log-gammas loses ≈ ε·N·ln N. The exponent is kept as a double-double. Accuracy: see the table in `dist::discrete`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hypergeometric {
     big_n: i64,
     k: i64,
     n: i64,
-    /// `hyper_saddle_base`; zeros at a one-point support, where nothing reads it.
+    /// `hyper_saddle_base`; zeros at a one-point support and at `N ≤ 1023`, where nothing reads it.
     base: (f64, bool, Dd, f64),
-}
-
-/// `⌊(n + 1)(K + 1)/(N + 2)⌋`.
-pub(super) fn hyper_mode(big_n: i64, k: i64, n: i64) -> i64 {
-    if big_n < 1 << 31 {
-        // `u32` tells the compiler that the divisor is not 0.
-        ((n + 1) as u64 * (k + 1) as u64 / (u64::from(big_n as u32) + 2)) as i64
-    } else {
-        // Both products overflow i64 from about 3e9, and the division costs several times more.
-        ((n as i128 + 1) * (k as i128 + 1) / (big_n as i128 + 2)) as i64
-    }
 }
 
 impl Hypergeometric {
@@ -148,7 +136,7 @@ impl DiscreteMass for Hypergeometric {
         }
         self.mass_with(k, 0.0)
     }
-    /// Where the mass is above ½ (`ln` above −ln 2) it is `log1p` of minus the rest of the support, so it keeps its relative accuracy near 0; that costs two `tail_sum`s, short because the spread is small there. Elsewhere it is `ln` of `mass`'s saddle form.
+    /// Where the mass is above ½ (`ln` above −ln 2) it is `log1p` of minus the rest of the support, so it keeps its relative accuracy near 0; that costs two `tail_sum`s, short because the spread is small there. Elsewhere it is the log from `hyper_saddle`.
     fn log_mass(&self, k: i64) -> f64 {
         if k < self.k_lo() || k > self.k_hi() {
             return f64::NEG_INFINITY;
@@ -330,147 +318,14 @@ impl DiscreteCdf for Hypergeometric {
 /// and `sampler_moments_and_fit`; pinned draws in `sampler_known_answers`.
 impl DiscreteSampler for Hypergeometric {
     fn sample<R: RandomSource + ?Sized>(&self, rng: &mut R) -> i64 {
-        let (nn, kk, n) = (self.big_n, self.k, self.n);
-        // The minority colour `g` and the smaller sample `m`: the support starts at 0, and the
-        // draw stays far below 2⁵³ by inversion.
-        let (g, m) = (kk.min(nn - kk), n.min(nn - n));
-        let k = if g == 0 || m == 0 {
-            0
-        } else {
-            let (nf, gf, mf) = (count_f64(nn), count_f64(g), count_f64(m));
-            let p = gf / nf;
-            let var = count_f64(nn - m) * mf * p * (1.0 - p) / (nf - 1.0);
-            let mode = hyper_mode(nn, g, m);
-            // The products may wrap; their difference, `N·(mode − mean)`, fits.
-            let d = mode.wrapping_mul(nn).wrapping_sub(g.wrapping_mul(m)) as f64 / nf;
-            if var >= HRUA_FROM_SD * HRUA_FROM_SD {
-                hrua_draw(nn, g, m, mode, d, var, rng)
-            } else {
-                let (end, u) = uniform_fine_ends(rng);
-                let t = u * hyper_inv_mass(nn, g, m, mode, d);
-                hyper_invert(end, gf, mf, (nn - g - m) as f64, mode, t)
-            }
-        };
-        let k = if kk > nn - kk { m - k } else { k };
-        if n < nn - n { k } else { kk - k }
+        hypergeometric_draw(self.big_n, self.k, self.n, rng)
     }
-}
-
-/// Standard deviation from which `Hypergeometric` draws by HRUA instead of
-/// inversion from the mode: the measured crossover.
-const HRUA_FROM_SD: f64 = 15.0;
-
-/// One draw by HRUA (Stadlober's ratio of uniforms with squeeze; see the
-/// `Hypergeometric` sampler) for `g` of the minority colour and the sample `m ≤ N/2`, given
-/// the mode, `d = mode − mean` and the variance. The acceptance test uses
-/// `ln f(k) − ln f(mode)` as a sum of four `ln_fact_ratio_stirling` terms
-/// (one per factorial pair), which stays accurate where log-factorials lose
-/// ε·N·ln N. Needs sd ≥ about 3, so that all four factorial arguments at the
-/// mode are ≥ 8; `sample` calls it from `HRUA_FROM_SD`.
-fn hrua_draw<R: RandomSource + ?Sized>(
-    big_n: i64,
-    g: i64,
-    m: i64,
-    mode: i64,
-    d: f64,
-    var: f64,
-    rng: &mut R,
-) -> i64 {
-    // 2·sqrt(2/e) and 3 − 2·sqrt(3/e).
-    const D1: f64 = 1.7155277699214135;
-    const D2: f64 = 0.8989161620588988;
-    let b = big_n - g;
-    let off_mean = 0.5 - d;
-    let d7 = math::sqrt(var + 0.5);
-    let d8 = D1 * d7 + D2;
-    let cap = (m.min(g) + 1).min(mode.saturating_add((off_mean + 16.0 * d7) as i64));
-    let (m1, m2, m3, m4) = (
-        mode as f64,
-        (g - mode) as f64,
-        (m - mode) as f64,
-        (b - m + mode) as f64,
-    );
-    let (del1, del2, del3, del4) = (
-        stirling_del(m1),
-        stirling_del(m2),
-        stirling_del(m3),
-        stirling_del(m4),
-    );
-    // The `d·ln m` terms each `ln_fact_ratio_stirling` adds do not cancel
-    // by themselves; `ln_r` removes their sum, a log of a number ≈ 1.
-    let ln_r = math::log(m2 * m3 / (m1 * m4));
-    loop {
-        let x = uniform(rng);
-        let y = uniform(rng);
-        let (d, df) = floor_i64(off_mean + d8 * (y - 0.5) / x);
-        let k = mode.saturating_add(d);
-        if k < 0 || k >= cap {
-            continue;
-        }
-        let t = df * ln_r
-            + ln_fact_ratio_stirling(m1, del1, k as f64, df)
-            + ln_fact_ratio_stirling(m2, del2, (g - k) as f64, -df)
-            + ln_fact_ratio_stirling(m3, del3, (m - k) as f64, -df)
-            + ln_fact_ratio_stirling(m4, del4, (b - m + k) as f64, df);
-        if x * (4.0 - x) - 3.0 <= t {
-            return k;
-        }
-        if x * (x - t) >= 1.0 {
-            continue;
-        }
-        if 2.0 * math::log(x) <= t {
-            return k;
-        }
-    }
-}
-
-/// The `k` at which the pmf over its value at the mode, summed in the order mode, +1, −1, +2, …,
-/// first reaches `t` (with `end`, `t` less than the whole sum), for `g` of the minority colour, a
-/// sample `m` and `rest = N − g − m ≥ 0`. Sums whole blocks and counts, so a draw seldom ends in a
-/// mispredicted branch; past an end of the support the terms are 0.
-pub(super) fn hyper_invert(end: bool, g: f64, m: f64, rest: f64, mode: i64, t: f64) -> i64 {
-    let (mut up, mut down) = (count_f64(mode), count_f64(mode));
-    let (mut f_up, mut f_down) = (1.0, 1.0);
-    let mut step = || {
-        f_up *= (g - up) * (m - up) / ((up + 1.0) * (rest + up + 1.0));
-        f_down *= down * (rest + down) / ((g - down + 1.0) * (m - down + 1.0));
-        up += 1.0;
-        down -= 1.0;
-        (f_up, f_down)
-    };
-    // 160 steps each way: above 10 sd, and all of a shorter support.
-    let c = if end {
-        let mut f = (0.0, 0.0);
-        count_from_end::<321>(t, |i| {
-            if i & 1 == 1 {
-                f = step();
-                f.0
-            } else {
-                f.1
-            }
-        })
-    } else {
-        let (mut s, mut c) = (1.0, 0);
-        for _ in 0..40 {
-            for _ in 0..4 {
-                let (f_up, f_down) = step();
-                c += i64::from(t > s) + i64::from(t > s + f_up);
-                s += f_up + f_down;
-            }
-            if t <= s {
-                break;
-            }
-        }
-        c
-    };
-    // An odd count is above the mode.
-    let d = (c + 1) / 2;
-    mode + if c & 1 == 1 { d } else { -d }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::special::masses::hyper_inv_mass;
 
     // Both forms (factorials to N = 255, Stirling above) against the mass, with empty cells.
     #[test]

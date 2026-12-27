@@ -14,34 +14,37 @@ use alloc::vec::Vec;
 pub enum GofH<'a> {
     /// The data are symmetric (skewness 0): D'Agostino's (1970) test of the
     /// sample skewness `g1`. Needs n ≥ 8.
+    #[doc(alias("skewtest", "agostino.test"))]
     Skewness,
     /// The data come from `dist`: the one-sample Kolmogorov–Smirnov test with
     /// the finite-n null. Needs n ≥ 1.
+    #[doc(alias("ks.test", "ks_1samp", "kstest"))]
     Ks {
         /// The hypothesised continuous distribution, fully specified: a type
         /// of [`crate::dist`] (feature `dist`) or your own `ContinuousCdf`.
         dist: &'a dyn ContinuousCdf,
-        /// Whether the two-sided p-value uses Durbin's exact matrix; the
-        /// one-sided p-value is always exact.
+        /// How the two-sided p-value is computed; the one-sided p-value is
+        /// always exact.
         exact: KsExact,
     },
 }
 
 /// How the two-sided one-sample Kolmogorov–Smirnov p-value of [`GofH::Ks`]
-/// is computed where no closed form applies: by Durbin's exact matrix or by
-/// the large-n approximation. With `k = ⌈n·d⌉` (`d` the statistic, `w =
-/// n·d²`), Durbin's matrix is m × m with `m = 2k − 1`; it costs at most
-/// O(m³·log n) double-double operations and `48·m²` bytes. The approximation
-/// costs O(n).
+/// is computed where no closed form applies: from a table, by Durbin's exact
+/// matrix or by the large-n approximation. With `k = ⌈n·d⌉` (`d` the statistic,
+/// `w = n·d²`), Durbin's matrix is m × m with `m = 2k − 1`; it costs at most
+/// O(m³·log n) double-double operations and `48·m²` bytes. The table holds the
+/// matrix's eigenvalues as series in `1/(n·d)` and costs under 1 µs at any n.
+/// The approximation costs O(n).
 /// [`Gof::test`] gives the regions and how each was measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum KsExact {
-    /// Durbin's matrix while `k ≤ 100` (about 16 ms at `k = 100`, n = 1e4),
-    /// the approximation above (only at n > 1666). The matrix is within 1.5e-16
-    /// relative; the approximation is within 1.3e-13 at n ≤ 3000 and
-    /// above 1e-12 for n from about 3500 to 2.6e5 at `w < 3`, worst 1.3e-10 at
-    /// n ≈ 1e4, `w` ≈ 1.
+    /// The table for n ≥ 12 and `w < 3.7`, which is p above about 1e-3.
+    /// Outside it Durbin's matrix while `k ≤ 100` (about 16 ms at `k = 100`,
+    /// n = 1e4), and the approximation above. The relative error is at most
+    /// 3.4e-13 with the table, and above 1e-14 only for p below 0.05; at most
+    /// 1.5e-16 with the matrix and 6.2e-14 with the approximation.
     #[default]
     Auto,
     /// Durbin's matrix up to `k = 500` (m = 999: 48 MB, about 0.4 s at n =
@@ -115,23 +118,27 @@ impl Gof {
     /// terms, exact under every `exact`. Two-sided: `P(D_n ≥ d)` with `w =
     /// n·d²`: the exact Ruben–Gambino forms for `n·d ≤ 1`; `2·P(D⁺ ≥ d)` for
     /// `d ≥ ½` (exact) and for `w ≥ 6` (the left-out `P(D⁺ ≥ d, D⁻ ≥ d)` is
-    /// under 2.3e-16 relative). Elsewhere [`KsExact`] chooses between
-    /// Durbin's matrix (`Always`, and `Auto` while `⌈n·d⌉ ≤ 100`), one row of
-    /// its n-th power in double-double and then `1 − cdf` in double-double, and the approximation (`Never`, and `Auto` above):
-    /// `2·P(D⁺ ≥ d)` plus the `l ≥ 2` terms of the Pelz–Good (1976)
-    /// expansion through `n^{−3/2}` in its large-z form, and `1 −` the
-    /// Pelz–Good series itself below `w = 0.55`.
+    /// under 2.3e-16 relative). Elsewhere [`KsExact`] chooses between three
+    /// methods. The table (`Auto` for n ≥ 12 and `w < 3.7`) holds the
+    /// eigenvalues and weights of Durbin's matrix as series in `1/(n·d)`, so
+    /// it is the exact null at every n. Durbin's matrix (`Always`, and `Auto`
+    /// outside the table while `⌈n·d⌉ ≤ 100`) takes one row of its n-th power
+    /// and then `1 − cdf`, both in double-double. The approximation (`Never`,
+    /// and `Auto` for the rest) is `2·P(D⁺ ≥ d)` plus the `l ≥ 2` terms of the
+    /// Pelz–Good (1976) expansion through `n^{−3/2}` in its large-z form, and
+    /// `1 −` the Pelz–Good series itself below `w = 0.55`.
     ///
     /// Accuracy against Durbin's matrix in ball arithmetic and mpmath
     /// (`tests/fixtures/htest_ks1.json`), n = 1 to 1e5 (the approximation to
     /// 3e5), w = 0.1 to 18: one-sided within 2.3e-16 relative; two-sided by
-    /// Durbin's matrix or a closed form within 1.5e-16. The approximation is
-    /// worst near `w = 0.3` and within 1e-12 from `w = 4.5` at every n ≥ 50;
-    /// [`KsExact`] gives its error by n. Matches
+    /// Durbin's matrix or a closed form within 1.5e-16. The table is within
+    /// 3.4e-13 of the matrix on 1.3 million points with `⌈n·d⌉ ≤ 500`. The
+    /// approximation is worst near `w = 0.3` and within 1e-12 from `w = 4.5`
+    /// at every n ≥ 50; [`KsExact`] gives its error by n. Matches
     /// `scipy.stats.kstest(method='exact')` within SciPy's own error (2e-5 at
     /// n = 141). Cost: O(n log n) for the sort; the one-sided sum O(n·(1 − d))
-    /// binomial masses, and the approximation that plus a few `exp`; Durbin's
-    /// matrix as [`KsExact`] gives.
+    /// binomial masses, and the approximation that plus a few `exp`; the table
+    /// and Durbin's matrix as [`KsExact`] gives.
     ///
     /// # Errors
     /// [`StatError::TooFewObservations`] for `Skewness` when n < 8 (checked

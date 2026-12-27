@@ -6,7 +6,7 @@
 use crate::accum::moments::{CoMoment, Moments, Variance, comoment_pairs};
 use crate::accum::simple::{Count, MinMax, Sum};
 use crate::accum::{Accumulator, from_slice, lerp, quantile_sorted};
-use crate::error::StatError;
+use crate::error::{StatError, check_prob};
 use crate::htest::rankcor::{Kendall, midranks};
 use crate::math::{self, pow2_exp, scaled};
 
@@ -117,6 +117,7 @@ pub fn max(xs: &[f64]) -> Result<f64, StatError> {
 /// `xs`: observations. NaN if any value is NaN. ±∞ are ordinary values: the
 /// median of `[2, 3, ∞, ∞]` is ∞, and one between −∞ and +∞ is NaN. Single
 /// observation: returns it as-is. Two observations: returns their mean.
+/// Other levels: [`quantile`].
 ///
 /// # Errors
 /// [`StatError::EmptyInput`] when `xs` is empty.
@@ -125,6 +126,32 @@ pub fn max(xs: &[f64]) -> Result<f64, StatError> {
 /// assert!((commonstats::median(&[3., 1., 4., 1., 5., 9.]).unwrap() - 3.5).abs() < 1e-12);
 /// ```
 pub fn median(xs: &[f64]) -> Result<f64, StatError> {
+    quantile(xs, 0.5)
+}
+
+/// Sample quantile of `xs` at the probability `q`, from 0 to 1 and not a
+/// percentage (type-7 linear interpolation of order statistics).
+///
+/// Convention: position h = (n−1)·q, interpolate between the order statistics
+/// at ⌊h⌋ and ⌈h⌉, counted from 0; `q = 0` is the minimum and `q = 1` the
+/// maximum. Matches `numpy.quantile(xs, q, method="linear")` and R
+/// `quantile(xs, q, type = 7)` (`tests/fixtures/descriptives.json`), and the
+/// quartiles of [`describe`] bit for bit. O(n) on average; for several levels
+/// of large data that need not be exact see [`crate::accum::TDigest`].
+///
+/// NaN if any value is NaN. ±∞ are ordinary values: a quantile between −∞ and
+/// +∞ is NaN. A single observation is returned as it is, at every `q`.
+///
+/// # Errors
+/// [`StatError::ProbabilityOutOfRange`] when `q` is outside [0, 1] or NaN, also
+/// for empty `xs`; [`StatError::EmptyInput`] when `xs` is empty.
+///
+/// ```
+/// let xs = [3., 1., 4., 1., 5., 9.];
+/// assert_eq!(commonstats::quantile(&xs, 0.9).unwrap(), 7.0);
+/// ```
+pub fn quantile(xs: &[f64], q: f64) -> Result<f64, StatError> {
+    check_prob(q)?;
     if xs.is_empty() {
         return Err(StatError::EmptyInput);
     }
@@ -132,22 +159,20 @@ pub fn median(xs: &[f64]) -> Result<f64, StatError> {
         return Ok(f64::NAN);
     }
     let mut v = xs.to_vec();
-    // Type-7 at ½, as `quantile_sorted(&sorted, 0.5)` forms it, from the two
-    // middle order statistics by selection (O(n)) instead of a full sort:
-    // `select_nth_unstable_by` leaves every value before `upper` at most it,
-    // so for even n the lower middle is the largest of them.
-    let n = v.len();
-    let (left, &mut upper, _) = v.select_nth_unstable_by(n / 2, f64::total_cmp);
-    if n % 2 == 1 {
-        return Ok(upper);
+    // The position and the rule of `quantile_sorted`, with the two order
+    // statistics from a selection (O(n)) instead of a full sort:
+    // `select_nth_unstable_by` leaves every value of `right` at least `a`.
+    let h = (v.len() as f64 - 1.0) * q;
+    let lo = math::floor(h) as usize;
+    let frac = h - lo as f64;
+    let (_, &mut a, right) = v.select_nth_unstable_by(lo, f64::total_cmp);
+    if frac == 0.0 {
+        return Ok(a);
     }
-    let lower = left
-        .iter()
-        .copied()
-        .max_by(f64::total_cmp)
-        .expect("even n ≥ 2: n/2 ≥ 1 values precede the upper middle");
-    Ok(lerp(lower, upper, 0.5))
+    let b = right.iter().copied().fold(f64::INFINITY, f64::min);
+    Ok(lerp(a, b, frac))
 }
+
 /// max − min of `xs`: NaN if any value is NaN or every value is the same
 /// infinity, ∞ if an infinity is present otherwise.
 ///
@@ -747,5 +772,48 @@ mod tests {
             "kurt {}",
             d.kurtosis_excess
         ); // scipy excess kurtosis
+    }
+
+    // On any order of the data: the rule of `quantile_sorted`, which `describe`
+    // uses, bit for bit. Ties, both zeros, both infinities and values whose
+    // difference overflows are among the samples.
+    #[test]
+    fn quantile_equals_the_sorted_rule() {
+        let mut r = crate::rng::CommonStatsRng::new(24, 0);
+        let mut u = || (r.next_u32() as f64 + 0.5) / 4294967296.0;
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        let inf = f64::INFINITY;
+        for n in 1..=200 {
+            for kind in 0..4 {
+                let xs: Vec<f64> = (0..n)
+                    .map(|_| match kind {
+                        0 => 10.0 * u() - 5.0,
+                        1 => math::floor(5.0 * u()),
+                        2 => [f64::MAX, -f64::MAX, 1e308, 0.0, -0.0][(5.0 * u()) as usize],
+                        _ => [inf, -inf, 1.0, 0.0, -0.0][(5.0 * u()) as usize],
+                    })
+                    .collect();
+                let mut sorted = xs.clone();
+                sorted.sort_by(f64::total_cmp);
+                let mut last = f64::NEG_INFINITY;
+                for i in 0..=40 {
+                    let q = f64::from(i) / 40.0;
+                    let got = quantile(&xs, q).unwrap();
+                    assert!(same(got, quantile_sorted(&sorted, q)), "{xs:?} at {q}");
+                    // NaN is the value between −∞ and +∞.
+                    if !got.is_nan() {
+                        assert!(got >= last && got <= sorted[n - 1], "{xs:?} at {q}");
+                        last = got;
+                    }
+                }
+                if n > 1 {
+                    let d = describe(&xs).unwrap();
+                    let five = [d.min, d.q1, d.median, d.q3, d.max];
+                    for (q, want) in [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().zip(five) {
+                        assert!(same(quantile(&xs, q).unwrap(), want), "{xs:?} at {q}");
+                    }
+                }
+            }
+        }
     }
 }

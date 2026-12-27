@@ -8,8 +8,8 @@
 //! valid test is conservative).
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Counts, CountsH, Groups, GroupsH, Method, Ols, OlsH,
-    OneSample, OneSampleH, Proportion, ProportionH, Sidedness, Table, TableH, TwoSample,
-    TwoSampleH, VarAssumption,
+    OneSample, OneSampleH, Proportion, ProportionH, RankMethod, Sidedness, Table, TableH,
+    TwoSample, TwoSampleH, VarAssumption,
 };
 
 const K: usize = 4000;
@@ -154,7 +154,7 @@ fn p_values_are_uniform_under_h0() {
         ("student", VarAssumption::Equal, 1.0, 9),
         ("welch", VarAssumption::Welch, 3.0, 15),
     ] {
-        let h = TwoSampleH::MeanDiff { var };
+        let h = TwoSampleH::Mean { var };
         run(
             name,
             &SIDES,
@@ -182,7 +182,7 @@ fn p_values_are_uniform_under_h0() {
             |r| (r.normals(8, 0.0, 2.0), r.normals(13, 5.0, 2.0)),
             |(a, b), s| {
                 let f = TwoSample::fit(a, b).unwrap();
-                f.test(TwoSampleH::VarRatio, s, AN).unwrap().p_value
+                f.test(TwoSampleH::Var, s, AN).unwrap().p_value
             },
         ),
         false,
@@ -384,7 +384,7 @@ fn permutation_p_values_are_uniform_under_h0() {
         ("student", VarAssumption::Equal),
         ("welch", VarAssumption::Welch),
     ] {
-        let h = TwoSampleH::MeanDiff { var };
+        let h = TwoSampleH::Mean { var };
         run(
             name,
             &SIDES,
@@ -495,18 +495,49 @@ fn permutation_p_values_are_uniform_under_h0() {
 
 #[test]
 fn rank_sum_null_calibrated() {
-    for (name, seed, na, nb) in [("exact", 21, 10, 12), ("normal", 22, 60, 70)] {
+    for (name, seed, na, nb) in [("exact", 21, 10, 12), ("contour", 22, 60, 70)] {
         let ps = batch(
             seed,
             &SIDES,
             |r| (r.normals(na, 0.0, 1.0), r.normals(nb, 0.0, 1.0)),
             |(a, b), s| {
                 let f = TwoSample::fit(a, b).unwrap();
-                f.test(TwoSampleH::RankSum, s, AN).unwrap().p_value
+                f.test(
+                    TwoSampleH::Rank {
+                        method: RankMethod::MannWhitney,
+                    },
+                    s,
+                    AN,
+                )
+                .unwrap()
+                .p_value
             },
         );
         for (s, p) in SIDES.iter().zip(&ps) {
             check(&format!("rank-sum {name} {s:?}"), p, true);
+        }
+    }
+}
+
+#[test]
+fn signed_rank_null_calibrated() {
+    let h = OneSampleH::SignedRank { mu0: 1.0 };
+    // The integers have ties and zeros.
+    let whole = |x: Vec<f64>| x.into_iter().map(f64::round).collect();
+    let as_is = |x: Vec<f64>| x;
+    for (name, seed, n, round) in [
+        ("small", 28, 10, as_is as fn(Vec<f64>) -> Vec<f64>),
+        ("whole numbers", 29, 30, whole),
+        ("series", 30, 300, as_is),
+    ] {
+        let ps = batch(
+            seed,
+            &SIDES,
+            |r| round(r.normals(n, 1.0, 2.0)),
+            |x, s| OneSample::fit(x).unwrap().test(h, s, AN).unwrap().p_value,
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("signed-rank {name} {s:?}"), p, true);
         }
     }
 }
@@ -519,11 +550,55 @@ fn brunner_munzel_null_calibrated() {
         |r| (r.normals(30, 0.0, 1.0), r.normals(40, 0.0, 3.0)),
         |(a, b), s| {
             let f = TwoSample::fit(a, b).unwrap();
-            f.test(TwoSampleH::BrunnerMunzel, s, AN).unwrap().p_value
+            f.test(
+                TwoSampleH::Rank {
+                    method: RankMethod::BrunnerMunzel,
+                },
+                s,
+                AN,
+            )
+            .unwrap()
+            .p_value
         },
     );
     for (s, p) in SIDES.iter().zip(&ps) {
         check(&format!("brunner-munzel {s:?}"), p, false);
+    }
+}
+
+/// `RankMethod::Auto` where it takes Mann–Whitney (discrete), where it takes
+/// Brunner–Munzel (unequal spread), and under permutation at a size where many
+/// draws separate the groups (discrete).
+#[test]
+fn rank_auto_null_calibrated() {
+    let h = TwoSampleH::Rank {
+        method: RankMethod::Auto,
+    };
+    for (name, seed, na, sd_a, nb, perm, discrete) in [
+        ("small", 41, 9, 1.0, 40, false, true),
+        ("large", 42, 10, 3.0, 40, false, false),
+        ("permutation", 43, 4, 1.0, 5, true, true),
+    ] {
+        let ps = batch(
+            seed,
+            &SIDES,
+            |r| (r.normals(na, 0.0, sd_a), r.normals(nb, 0.0, 1.0), r.u64()),
+            |(a, b, seed), s| {
+                let m = if perm {
+                    Method::Permutation {
+                        n_perm: 100,
+                        seed: *seed,
+                    }
+                } else {
+                    AN
+                };
+                let f = TwoSample::fit(a, b).unwrap();
+                f.test(h, s, m).unwrap().p_value
+            },
+        );
+        for (s, p) in SIDES.iter().zip(&ps) {
+            check(&format!("rank auto {name} {s:?}"), p, discrete);
+        }
     }
 }
 
@@ -616,9 +691,9 @@ fn fisher_null_calibrated() {
 }
 
 /// The rank correlations under independence: exact, and above the exact limit
-/// (n = 40 for Spearman's corrected t, n = 120 for Kendall's normal). Discrete,
-/// so the share is held from above. Pairs on 3 and 4 levels take the
-/// permutation p.
+/// (n = 40 for Spearman's corrected t, n = 120 for Kendall's Pearson curve).
+/// Discrete, so the share is held from above. Pairs on 3 and 4 levels take the
+/// exact p and the permutation p.
 #[test]
 fn rank_correlation_null_calibrated() {
     for (m, exact, large, seed) in [
@@ -639,25 +714,31 @@ fn rank_correlation_null_calibrated() {
                 check(&format!("{m:?} n = {n} {s:?}"), p, true);
             }
         }
-        let ps = batch(
-            seed + 2,
-            &SIDES,
-            |r| {
-                let mut levels =
-                    |k: f64| -> Vec<f64> { (0..12).map(|_| (r.unif() * k).floor()).collect() };
-                (levels(3.0), levels(4.0), r.u64())
-            },
-            |(a, b, seed), s| {
-                let f = Bivariate::fit(a, b, m).unwrap();
-                let by = Method::Permutation {
-                    n_perm: 100,
-                    seed: *seed,
-                };
-                f.test(BivariateH::Zero, s, by).unwrap().p_value
-            },
-        );
-        for (s, p) in SIDES.iter().zip(&ps) {
-            check(&format!("{m:?} with ties, permutation {s:?}"), p, true);
+        for (seed, exact) in [(seed + 2, false), (seed + 3, true)] {
+            let ps = batch(
+                seed,
+                &SIDES,
+                |r| {
+                    let mut levels =
+                        |k: f64| -> Vec<f64> { (0..12).map(|_| (r.unif() * k).floor()).collect() };
+                    (levels(3.0), levels(4.0), r.u64())
+                },
+                |(a, b, seed), s| {
+                    let f = Bivariate::fit(a, b, m).unwrap();
+                    let by = if exact {
+                        AN
+                    } else {
+                        Method::Permutation {
+                            n_perm: 100,
+                            seed: *seed,
+                        }
+                    };
+                    f.test(BivariateH::Zero, s, by).unwrap().p_value
+                },
+            );
+            for (s, p) in SIDES.iter().zip(&ps) {
+                check(&format!("{m:?} with ties, exact {exact}, {s:?}"), p, true);
+            }
         }
     }
 }

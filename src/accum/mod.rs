@@ -59,14 +59,14 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     if n == 0 {
         return f64::NAN;
     }
-    if n == 1 {
-        return sorted[0];
-    }
     let h = (n as f64 - 1.0) * q;
     let lo = math::floor(h) as usize;
-    let hi = math::ceil(h) as usize;
     let frac = h - lo as f64;
-    lerp(sorted[lo], sorted[hi], frac)
+    // Not through `lerp`, which would turn a stored −0.0 into 0.0.
+    if frac == 0.0 {
+        return sorted[lo];
+    }
+    lerp(sorted[lo], sorted[lo + 1], frac)
 }
 
 /// `a + (b − a)·h` for `h` in `[0, 1]`. When that is not finite (the difference

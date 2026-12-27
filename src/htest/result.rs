@@ -2,6 +2,7 @@
 //! confidence interval and the effect size.
 use crate::Sidedness;
 use crate::error::StatError;
+use crate::htest::two_sample::RankMethod;
 use alloc::vec::Vec;
 
 /// How a test's p-value is computed.
@@ -9,7 +10,7 @@ use alloc::vec::Vec;
 /// ```
 /// use commonstats::{Method, Sidedness, TwoSample, TwoSampleH, VarAssumption};
 /// let f = TwoSample::fit(&[5.1, 4.9, 6.2, 5.5, 5.8], &[6.1, 5.9, 7.0, 6.5, 6.8]).unwrap();
-/// let h = TwoSampleH::MeanDiff { var: VarAssumption::Equal };
+/// let h = TwoSampleH::Mean { var: VarAssumption::Equal };
 /// let perm = Method::Permutation { n_perm: 9999, seed: 42 };
 /// let r = f.test(h, Sidedness::TwoSided, perm).unwrap();
 /// let info = r.perm.unwrap();
@@ -28,25 +29,25 @@ pub enum Method {
     /// Permutation null with `n_perm` draws in total, the identity included:
     /// draw 0 is the observed data, draws `1..n_perm` are random, drawn from
     /// the published stream of `seed` ([`crate::resample::draw_permutation`],
-    /// [`crate::resample::draw_sign_flips`]). Sign flips enumerate all `2ⁿ` patterns
+    /// [`crate::resample::draw_sign_flips`]; `TableH::Independence` draws whole
+    /// tables, see [`crate::Table::test`]). Sign flips enumerate all `2ⁿ` patterns
     /// instead when `n < 64` and `2ⁿ ≤ n_perm`. With `B` the draw count and
     /// `T` the statistic oriented by the side (itself for `Greater`, negated
     /// for `Less`, absolute for `TwoSided`; for `TwoSampleH::Ks` the side's own
     /// D, never negated), p = `#{d in 0..B : T_d ≥ T_0} / B`,
     /// so p ≥ 1/B; a NaN draw counts as at least as extreme, and a NaN
-    /// observed statistic gives p = NaN. A draw that ties a finite `T_0` up to
-    /// rounding (the tie rule in [`crate::resample`]) counts, and
-    /// `PermInfo::null` holds it as `T_0`. Draws that rearrange the data into a mirror image of the
-    /// observed arrangement have the same statistic, and only rounding sets
-    /// them apart. The same data, seed and `n_perm` give the same draws.
+    /// observed statistic gives p = NaN. A draw equal to `T_0` on paper counts
+    /// however its arithmetic rounds, and one that differs from `T_0` does not
+    /// tie it (the tie rule in [`crate::resample`]). The same data, seed and
+    /// `n_perm` give the same draws.
     /// `statistic` and `df` of the result stay the
     /// analytic test's; only `p_value` comes from the draws (the Mann–Whitney
     /// draw statistic is U − nA·nB/2, so `PermInfo::null` and `null_max` are on
     /// that centred scale while `statistic` is U). Each fit's `test`
     /// names its draw rule; a hypothesis without one returns
     /// [`StatError::DomainError`], as does `n_perm` of 0 or above `u32::MAX`,
-    /// or more draws than memory can hold (16 bytes each during the call, 8 of
-    /// them kept in [`PermInfo::null`]).
+    /// or more draws than memory can hold (16 bytes each, kept in
+    /// [`PermInfo::null`] and [`PermInfo::null_err`]).
     Permutation {
         /// Total draw count `B`, the identity included; `1 ≤ n_perm ≤ u32::MAX`.
         n_perm: u64,
@@ -78,6 +79,9 @@ pub struct TestResult {
     pub side: Sidedness,
     /// Permutation details; `None` under [`Method::Analytic`].
     pub perm: Option<PermInfo>,
+    /// The two-group rank test that ran, never [`RankMethod::Auto`]; `None` for
+    /// every other test.
+    pub rank_method: Option<RankMethod>,
 }
 
 /// Details of a permutation p-value.
@@ -92,7 +96,7 @@ pub struct PermInfo {
     /// p-value compares it (negated for `Less`, absolute for `TwoSided`; for
     /// `TwoSampleH::Ks` the side's own D), to show the margin of the observed
     /// statistic past the 1/B floor of the p-value. `−∞` when B = 1; `+∞` when a
-    /// draw failed (see `failed`).
+    /// draw failed (see `failed`) or is itself infinite.
     pub null_max: f64,
     /// Draws among 1..B−1 whose statistic is NaN: a draw with no spread
     /// (0/0), or an OLS draw whose design is degenerate. Each counts as at
@@ -103,10 +107,18 @@ pub struct PermInfo {
     /// `len == n_draws`. Oriented as the p-value compares it: itself for
     /// `Greater`, negated for `Less`, absolute for `TwoSided`; for
     /// `TwoSampleH::Ks` the side's own D. NaN for a
-    /// failed draw. Feeds [`crate::resample::null_z`] and
-    /// [`crate::resample::min_p_value`]; `min_p_value(&[&null])` equals
-    /// `p_value`.
+    /// failed draw. A draw that ties the observed statistic is held as
+    /// `null[0]`, and any other draw below it as a smaller number, so
+    /// `p_value` is the share of `null` that is not below `null[0]`. Feeds
+    /// [`crate::resample::null_z`] and, with `null_err`,
+    /// [`crate::resample::min_p_value`].
     pub null: Vec<f64>,
+    /// How far rounding can have moved each value of `null`, for comparing the
+    /// draws with one another; `len == n_draws`. 0 for draw 0, for a draw that
+    /// ties it, for a failed draw and for a statistic that is exact (the rank
+    /// sum, Kendall's S, Kolmogorov–Smirnov).
+    /// `min_p_value(&[&null], Some(&[&null_err]))` equals `p_value`.
+    pub null_err: Vec<f64>,
 }
 
 /// A two-sided confidence interval.
@@ -254,5 +266,6 @@ pub(crate) fn analytic(
         p_value,
         side,
         perm: None,
+        rank_method: None,
     }
 }
