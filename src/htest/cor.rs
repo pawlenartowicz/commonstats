@@ -3,6 +3,7 @@
 use crate::Sidedness;
 use crate::accum::moments::{CoMoment, comoment_pairs};
 use crate::dd::{two_prod, two_sum};
+use crate::descriptive::need_n;
 use crate::error::StatError;
 use crate::htest::ci::{check_level, z_crit};
 use crate::htest::perm::{Exact, Null};
@@ -63,11 +64,12 @@ fn t_of_r(c: &CoMoment, a: &[f64], b: &[f64]) -> (f64, f64) {
 }
 
 /// Correlation method of a [`Bivariate`] fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum CorMethod {
     /// Pearson product-moment correlation r.
     #[doc(alias = "pearsonr")]
+    #[default]
     Pearson,
     /// Spearman's r_s: Pearson's r of the midranks ([`crate::spearman`]).
     #[doc(alias = "spearmanr")]
@@ -140,7 +142,8 @@ impl Bivariate {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] when `a.len() != b.len()`;
-    /// [`StatError::TooFewObservations`] for fewer than 3 pairs.
+    /// [`StatError::TooFewObservations`] for fewer than 3 pairs, or fewer than
+    /// 2 under Kendall, whose S has no degrees of freedom.
     pub fn fit(a: &[f64], b: &[f64], method: CorMethod) -> Result<Bivariate, StatError> {
         let pearson = method == CorMethod::Pearson;
         let (mut a, mut b) = if pearson {
@@ -156,12 +159,9 @@ impl Bivariate {
             scale_down(&mut b, kb);
             c = comoment_pairs(&a, &b)?;
         }
-        if c.count() < 3 {
-            return Err(StatError::TooFewObservations {
-                needed: 3,
-                got: c.count() as usize,
-            });
-        }
+        // The t of Pearson and Spearman has n − 2 df.
+        let needed = if method == CorMethod::Kendall { 2 } else { 3 };
+        need_n(needed, c.count() as usize)?;
         let kind = match method {
             CorMethod::Pearson => Kind::Pearson,
             CorMethod::Spearman => Kind::Spearman {
@@ -257,7 +257,8 @@ impl Bivariate {
     ///
     /// # Errors
     /// None under [`Method::Analytic`]. Under `Permutation`:
-    /// [`StatError::DomainError`] when `n_perm` is 0 or above `u32::MAX` or its draws do not fit in memory.
+    /// [`StatError::DomainError`] when `n_perm` is 0, and [`StatError::TooLarge`]
+    /// when it is above `u32::MAX` or its draws do not fit in memory.
     pub fn test(
         &self,
         h: BivariateH,
@@ -363,13 +364,13 @@ impl Bivariate {
     /// 100).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for Kendall, which has no interval here;
+    /// [`StatError::Unsupported`] for Kendall, which has no interval here;
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
     /// [`StatError::TooFewObservations`] for fewer than 4 pairs.
     pub fn ci(&self, h: BivariateH, level: f64) -> Result<Ci, StatError> {
         let BivariateH::Zero = h;
         if let Kind::Kendall(_) = self.kind {
-            return Err(StatError::DomainError(
+            return Err(StatError::Unsupported(
                 "Kendall's tau has no confidence interval",
             ));
         }
@@ -407,7 +408,7 @@ impl Bivariate {
     /// [`EffectKind::SpearmanRho`]. Kendall: [`EffectKind::KendallTauB`].
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a kind of another method, or any other.
+    /// [`StatError::Unsupported`] for a kind of another method, or any other.
     pub fn effect_size(&self, h: BivariateH, kind: EffectKind) -> Result<EffectSize, StatError> {
         let BivariateH::Zero = h;
         let (default, value) = match &self.kind {

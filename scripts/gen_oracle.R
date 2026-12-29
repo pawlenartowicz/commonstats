@@ -108,7 +108,16 @@ dispatch <- function(func, a) {
     "vartest_alt"      = { na<-a[2]; nb<-a[3]; x<-a[4:(3+na)]; y<-a[(4+na):(3+na+nb)]; var.test(x, y, alternative=ALT[a[1]+1])$p.value },
     "cor_alt"          = { n<-a[2]; x<-a[3:(2+n)]; y<-a[(3+n):(2+2*n)]; cor.test(x, y, method="pearson", alternative=ALT[a[1]+1])$p.value },
     # [alt, x, n, p0]
-    "binom_alt"        = binom.test(a[2], a[3], a[4], alternative=ALT[a[1]+1])$p.value,
+    # Two-sided: twice the smaller tail, not binom.test's sum over the less likely outcomes.
+    "binom_alt"        = { one <- function(k) binom.test(a[2], a[3], a[4], alternative=ALT[k])$p.value; if (a[1] < 2) one(a[1]+1) else min(1, 2*min(one(1), one(2))) },
+    # [alt, x, n, p0, correct]
+    "prop_alt"         = suppressWarnings(prop.test(a[2], a[3], p=a[4], alternative=ALT[a[1]+1], correct=a[5]==1))$p.value,
+    # [end (1 lower, 2 upper), x, n, level]. The interval does not use p; at p = x/n
+    # binom.test skips the two-sided p-value, a vector of n/2 masses.
+    "binom_ci"         = binom.test(a[2], a[3], a[2]/a[3], conf.level=a[4])$conf.int[a[1]],
+    # [end (1 lower, 2 upper), x, n, level, correct]: the Wilson score interval. prop.test
+    # shrinks the correction where x is within 1/2 of n*p, so p is set far from x/n.
+    "wilson_ci"        = suppressWarnings(prop.test(a[2], a[3], p=if (a[2]/a[3] < 0.5) 0.999 else 0.001, conf.level=a[4], correct=a[5]==1))$conf.int[a[1]],
     # effectsize package: hedges_g with the exact J, glass_delta unadjusted (sd of y).
     "es_hedges_one"    = { effectsize::hedges_g(a[-1], mu=a[1], verbose=FALSE)$Hedges_g },
     "es_hedges_paired" = { na<-a[1]; nb<-a[2]; x<-a[3:(2+na)]; y<-a[(3+na):(2+na+nb)]; effectsize::hedges_g(x, y, paired=TRUE, verbose=FALSE)$Hedges_g },
@@ -167,11 +176,16 @@ dispatch <- function(func, a) {
     },
     "spearman_exact"   = pspearman::pspearman(a[1], a[2], approximation = "exact"),
     # Fisher's exact test of the 2×2 table [[a, b], [c, d]]: [alt, a, b, c, d]
-    # or [a, b, c, d]; the CI at level 0.95, two-sided.
-    "fisher_alt"       = fisher.test(matrix(a[2:5], 2, byrow = TRUE), alternative = ALT[a[1] + 1])$p.value,
+    # or [a, b, c, d]; the CI at level 0.95, two-sided. The two-sided p is twice the
+    # smaller tail, not fisher.test's sum over the less likely outcomes.
+    "fisher_alt"       = { one <- function(k) fisher.test(matrix(a[2:5], 2, byrow = TRUE), alternative = ALT[k])$p.value; if (a[1] < 2) one(a[1] + 1) else min(1, 2 * min(one(1), one(2))) },
     "fisher_or"        = unname(fisher.test(matrix(a, 2, byrow = TRUE))$estimate),
     "fisher_ci_lo"     = fisher.test(matrix(a, 2, byrow = TRUE))$conf.int[1],
     "fisher_ci_hi"     = fisher.test(matrix(a, 2, byrow = TRUE))$conf.int[2],
+    # The χ² tests of a 2×2 table: [correct, alt, a, b, c, d].
+    "table2_chi2"      = suppressWarnings(chisq.test(matrix(a[3:6], 2, byrow = TRUE), correct = a[1] == 1))$statistic[[1]],
+    "table2_p"         = if (ALT[a[2] + 1] == "two.sided") suppressWarnings(chisq.test(matrix(a[3:6], 2, byrow = TRUE), correct = a[1] == 1))$p.value
+      else suppressWarnings(prop.test(c(a[3], a[5]), c(a[3] + a[4], a[5] + a[6]), alternative = ALT[a[2] + 1], correct = a[1] == 1))$p.value,
     "p_superiority"    = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; effectsize::p_superiority(x, y, parametric=FALSE)$p_superiority },
     "rank_biserial"    = { na<-a[1]; x<-a[2:(1+na)]; y<-a[(2+na):length(a)]; effectsize::rank_biserial(x, y)$r_rank_biserial },
     # --- multi area. Args: [i, p_1..p_m]; the i-th BH-adjusted p. ---

@@ -1,16 +1,18 @@
-//! Independence in a table and Fisher's exact test ([`Table`]).
+//! Independence of the rows and columns of a table ([`Table`]).
 use super::ext::{Ext, excl_sums, ext_sum, sqrt_ratio};
+use super::odds::{cornfield, sample_or, signed_root, yates};
 use super::{EXACT_BELOW, chi2_sf, scale_down, term_inexact, total_out_of_range};
 use crate::Sidedness;
 use crate::dd::{dd_add, dd_div, dd_i128, dd_mul};
 use crate::error::StatError;
 use crate::htest::ci::check_level;
-use crate::htest::fisher::fisher2;
+use crate::htest::fisher::{fisher2, whole_cells};
 use crate::htest::perm::{self, Exact, Null};
 use crate::htest::result::{
-    Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, no_scheme, upper_only,
+    Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, no_scheme, two_sided_only,
 };
 use crate::htest::scale::scale_exp;
+use crate::htest::tails::normal_p;
 use crate::math;
 use crate::rng::{CommonStatsRng, hypergeometric::hypergeometric_draw};
 use alloc::vec::Vec;
@@ -181,30 +183,73 @@ fn random_table(table: &mut [f64], row_tot: &[f64], left: &mut [i64], rng: &mut 
     }
 }
 
+/// How [`Table::test`] and [`Table::ci`] are computed.
+///
+/// For a 2×2 table the method sets both, and they agree: the two-sided p is
+/// below 1 − level exactly where the interval leaves out an odds ratio of 1.
+/// Coverage below is that of the 95% interval for two independent binomial
+/// samples, computed for five pairs of group sizes from 10 and 20 to 33 and 3000,
+/// odds ratios from 1 to 10 and rates from 0.0005 to 0.5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TableMethod {
+    /// [`Self::Exact`] for a table of two rows and two columns, [`Self::ChiSq`]
+    /// for a larger one, whatever the counts. Under `Method::Permutation`
+    /// [`Self::ChiSq`] at every size.
+    #[default]
+    Auto,
+    /// Fisher's exact test of a 2×2 table, two-sided twice the smaller tail, and
+    /// the conditional exact interval: coverage at least the level.
+    #[doc(alias("fisher.test", "fisher_exact"))]
+    Exact,
+    /// Pearson's χ² test without correction, for a table of any size, and for a
+    /// 2×2 table Cornfield's interval: coverage near the level on average (at
+    /// least 94.1% where each group expects 5 events) and as low as 90.6% where
+    /// fewer than about 1 is expected. There a small p can be far too small:
+    /// 0.0014 for `[[2, 31], [136, 15532]]`, where the exact one is 0.068. R
+    /// `chisq.test` and SciPy `chi2_contingency` apply Yates' correction to a
+    /// 2×2 table unless told otherwise.
+    #[doc(alias("chisq.test", "chi2_contingency", "Cornfield"))]
+    ChiSq,
+    /// The χ² test of a 2×2 table with Yates' continuity correction, and
+    /// Cornfield's interval with it: coverage at least 96.0%, close to that of
+    /// [`Self::Exact`], at a cost that does not grow with the counts. For few
+    /// expected events a small p can still be too small: 0.024 for the table
+    /// above. A one-sided p above ½ is too small, as in R `prop.test`: the
+    /// correction moves z towards 0.
+    #[doc(alias = "Yates")]
+    ChiSqCorr,
+}
+
 /// The hypothesis of a [`Table`] fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TableH {
-    /// Rows and columns are independent (Pearson χ², no Yates correction).
-    #[doc(alias("chisq.test", "chi2_contingency"))]
-    Independence,
-    /// Fisher's exact test of a 2×2 table: the odds ratio is 1, given both
-    /// margins.
-    #[doc(alias("fisher.test", "fisher_exact"))]
-    FisherExact,
+    /// Rows and columns are independent; for a 2×2 table `[[a, b], [c, d]]`, the
+    /// odds ratio is 1. `TwoSided` is any association. `Greater`, for a 2×2
+    /// table only, is an odds ratio above 1.
+    Independence {
+        /// The method of the test, the interval and the odds ratio.
+        method: TableMethod,
+    },
 }
 
-/// A contingency table of counts, fitted once for the χ² test of
-/// independence and Cramér's V, and for Fisher's exact test of a 2×2 table
-/// and its odds ratio.
+/// A contingency table of counts, fitted once for the test of independence,
+/// the interval of the odds ratio of a 2×2 table, and the effect size.
 ///
 /// ```
-/// use commonstats::{EffectKind, Method, Sidedness, Table, TableH};
-/// let t: [&[f64]; 2] = [&[10., 20., 30.], &[6., 9., 17.]];
-/// let f = Table::fit(&t).unwrap();
-/// let r = f.test(TableH::Independence, Sidedness::Greater, Method::Analytic).unwrap();
+/// use commonstats::{EffectKind, Method, Sidedness, Table, TableH, TableMethod};
+/// let h = TableH::Independence { method: TableMethod::default() };
+/// // 2×2: Fisher's exact test and the odds ratio.
+/// let f = Table::fit(&[&[8., 2.], &[1., 5.]]).unwrap();
+/// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
+/// let ci = f.ci(h, 0.95).unwrap();
+/// assert!(r.p_value < 0.05 && ci.lower > 1.0);
+/// // Larger: χ² and Cramér's V.
+/// let f = Table::fit(&[&[10., 20., 30.], &[6., 9., 17.]]).unwrap();
+/// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
 /// assert!(r.p_value > 0.05);
-/// let v = f.effect_size(TableH::Independence, EffectKind::Default).unwrap();
+/// let v = f.effect_size(h, EffectKind::Default).unwrap();
 /// assert_eq!(v.kind, EffectKind::CramersV);
 /// ```
 #[derive(Debug, Clone)]
@@ -252,10 +297,13 @@ impl Table {
         })
     }
 
-    /// `TableH::Independence`: the Pearson χ² test, `statistic` = Σ (o − e)²/e with e =
+    /// Test of independence by the method `h` names ([`TableMethod`]).
+    ///
+    /// [`TableMethod::ChiSq`]: the Pearson χ² test, `statistic` = Σ (o − e)²/e with e =
     /// rowᵢ·colⱼ/N (cells with e ≤ 0 skipped), `df` = (r − 1)(c − 1) over the rows and columns
     /// with a non-zero total (empty ones are dropped), `df2` =
-    /// `None`, p the upper χ² tail. No Yates correction.
+    /// `None`, p the upper χ² tail. No Yates correction. `Less` and `Greater`, for a
+    /// 2×2 table, are the normal tails of √χ² with the sign of `ad − bc`.
     ///
     /// Counts of huge or tiny scale work: when a total or a term leaves the
     /// normal float range, the statistic is computed on the counts scaled by a
@@ -276,41 +324,51 @@ impl Table {
     /// takes its words from [`CommonStatsRng::new`]`(seed, d)`. Checked against
     /// a per-draw replay (`tests/fixtures/htest_perm.json`).
     ///
-    /// `TableH::FisherExact`: with the table `[[a, b], [c, d]]`, `statistic`
+    /// [`TableMethod::ChiSqCorr`]: `statistic` = N·max(|ad − bc| − N/2, 0)²/(n1·n2·m1·m2),
+    /// n1, n2 the row and m1, m2 the column totals, `df` = 1, p as for `ChiSq`.
+    /// Matches R `chisq.test(m)` and, one-sided, `prop.test`
+    /// (`tests/fixtures/htest_table2.json`).
+    ///
+    /// [`TableMethod::Exact`]: with the table `[[a, b], [c, d]]`, `statistic`
     /// = a, `df` = `None`, `df2` = `None`, p from the hypergeometric of a given
     /// both margins, over `max(0, a − d) ..= min(a + b, a + c)`.
     /// `Greater` is the upper tail (odds ratio above 1), `Less` the lower, and
-    /// `TwoSided` sums every mass at most the observed one times `1 + 1e-14`
-    /// (SciPy's rule, so masses tied in exact arithmetic are not split by
-    /// rounding; R's factor `1 + 1e-7` also counts a larger mass that lies that
-    /// close, and gives p = 1 for `[[1, 0], [19999998, 20000000]]`, exact 0.5). Each tail is summed from its own masses, never as 1 minus
-    /// the other, and each mass is in Loader's saddle-point form with its
-    /// exponent as a double-double, ε-relative; a p below the f64 range
-    /// is 0. Cost: each sum runs from the mode or from a outward (the mass is
+    /// `TwoSided` is twice the smaller of the two, at most 1, so it is below
+    /// 1 − level exactly where [`Self::ci`] leaves out an odds ratio of 1. R
+    /// `fisher.test` and SciPy sum the outcomes no more likely than a instead:
+    /// the same with two equal row or column totals, otherwise it differs and
+    /// can disagree with the interval. Each tail is summed from its own masses,
+    /// never as 1 minus the other, and each mass is in Loader's saddle-point
+    /// form with its exponent as a double-double, ε-relative; a p below the f64
+    /// range is 0. Cost: each sum runs from the mode or from a outward (the mass is
     /// log-concave) until its rest is below ε² of it, about 25 support points
     /// per unit of the null's sd, each the last mass times the pmf ratio (an
     /// exact saddle-point mass every 256 points); it does not grow with the
-    /// support. A two-sided p takes about 0.3 µs per unit of sd (about 3 s at
-    /// sd 1e7, measured roughly). A null sd above 1e7 is a `DomainError`, as in
-    /// `dist::discrete::Hypergeometric`. Matches R `fisher.test` and
-    /// `scipy.stats.fisher_exact` (`tests/fixtures/htest_fisher.json`; p within
+    /// support. A two-sided p takes at most about 0.2 µs per unit of sd
+    /// (about 1.5 s at sd 1e7, measured roughly). A null sd above 1e7 is `TooLarge`, as in
+    /// `dist::discrete::Hypergeometric`. The one-sided p-values match R
+    /// `fisher.test` and `scipy.stats.fisher_exact`
+    /// (`tests/fixtures/htest_fisher.json`; every p within
     /// 9.2e-16 relative of mpmath there, down to p = 3.7e-300). No permutation
     /// scheme.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for `Independence` with a `side` other than
-    /// `Greater` or with fewer than 2 rows or 2 columns with a non-zero total;
-    /// for `FisherExact` with a table that is not 2×2, a count that is not a
-    /// whole number, a total above 2⁵³, a null sd above 1e7, or
-    /// `Permutation`; under `Permutation` (`Independence`) also for a count
-    /// that is not an integer, a total above `u32::MAX`, and `n_perm` of 0 or
-    /// above `u32::MAX` or with more draws than fit in memory.
+    /// [`StatError::DomainError`] for `Exact` and `ChiSqCorr` with a table that is
+    /// not 2×2 or a count that is not a whole number, for `ChiSq` and `ChiSqCorr`
+    /// with fewer than 2 rows or 2 columns with a non-zero total, and under
+    /// `Permutation` for a count that is not an integer or `n_perm = 0`.
+    /// [`StatError::Unsupported`] for `Exact` and `ChiSqCorr` under `Permutation`,
+    /// and for `Less` or `Greater` with a table that is not 2×2 or under
+    /// `Permutation`.
+    /// [`StatError::TooLarge`] for `Exact` and `ChiSqCorr` with a total above 2⁵³,
+    /// for `Exact` with a null sd above 1e7, and under `Permutation` for a total
+    /// above `u32::MAX`, `n_perm` above `u32::MAX` or more draws than fit in memory.
     ///
     /// ```
-    /// use commonstats::{Method, Sidedness, Table, TableH};
-    /// let t: [&[f64]; 2] = [&[3., 1.], &[1., 3.]];
-    /// let f = Table::fit(&t).unwrap();
-    /// let r = f.test(TableH::FisherExact, Sidedness::TwoSided, Method::Analytic).unwrap();
+    /// use commonstats::{Method, Sidedness, Table, TableH, TableMethod};
+    /// let f = Table::fit(&[&[3., 1.], &[1., 3.]]).unwrap();
+    /// let h = TableH::Independence { method: TableMethod::Exact };
+    /// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
     /// assert!((r.p_value - 34.0 / 70.0).abs() < 1e-15);
     /// ```
     pub fn test(
@@ -319,19 +377,31 @@ impl Table {
         side: Sidedness,
         method: Method,
     ) -> Result<TestResult, StatError> {
-        match h {
-            TableH::FisherExact => {
-                if let Method::Permutation { .. } = method {
-                    return Err(no_scheme());
-                }
-                let f = fisher2(&self.cells)?;
-                return Ok(analytic(self.cells[0], None, None, f.p(side), side));
-            }
-            TableH::Independence => self.independence_kept()?,
+        let TableH::Independence { method: by } = h;
+        let by = if by == TableMethod::Auto && method != Method::Analytic {
+            TableMethod::ChiSq
+        } else {
+            self.pick(by)?
+        };
+        if by != TableMethod::ChiSq && method != Method::Analytic {
+            return Err(no_scheme());
         }
-        upper_only(side)?;
+        if by == TableMethod::Exact {
+            let f = fisher2(&self.cells)?;
+            return Ok(analytic(self.cells[0], None, None, f.p(side), side));
+        }
+        self.independence_kept()?;
+        let chi2 = if by == TableMethod::ChiSqCorr {
+            yates(whole_cells(&self.cells)?)
+        } else {
+            self.chi2.value()
+        };
         let df = ((self.rows_kept - 1) * (self.cols_kept - 1)) as f64;
-        let chi2 = self.chi2.value();
+        if side != Sidedness::TwoSided && self.is_2x2() && method == Method::Analytic {
+            let p = normal_p(signed_root(&self.cells, chi2), side);
+            return Ok(analytic(chi2, Some(df), None, p, side));
+        }
+        two_sided_only(side)?;
         match method {
             Method::Analytic => Ok(analytic(chi2, Some(df), None, chi2_sf(chi2, df), side)),
             Method::Permutation { n_perm, seed } => {
@@ -349,6 +419,23 @@ impl Table {
                 let stat = self.shuffle_stat(seed);
                 perm::result(chi2, Some(df), None, side, n_perm, false, stat)
             }
+        }
+    }
+
+    fn is_2x2(&self) -> bool {
+        self.cells.len() == 4
+    }
+
+    /// The method `by` stands for, never `Auto`; `DomainError` where it needs a
+    /// 2×2 table and this is none.
+    fn pick(&self, by: TableMethod) -> Result<TableMethod, StatError> {
+        match by {
+            TableMethod::Auto if self.is_2x2() => Ok(TableMethod::Exact),
+            TableMethod::Auto => Ok(TableMethod::ChiSq),
+            TableMethod::Exact | TableMethod::ChiSqCorr if !self.is_2x2() => Err(
+                StatError::DomainError("TableMethod::Exact and ChiSqCorr need a 2×2 table"),
+            ),
+            by => Ok(by),
         }
     }
 
@@ -394,12 +481,23 @@ impl Table {
         }
     }
 
-    /// `TableH::FisherExact`: the conditional CI of the odds ratio ψ (R
-    /// `fisher.test`'s two-sided interval), from Fisher's noncentral
+    /// Two-sided confidence interval of the odds ratio ψ of a 2×2 table, by the
+    /// method `h` names ([`TableMethod`]). `lower` is 0 where a is the smallest count
+    /// the margins allow, `upper` +∞ where it is the largest.
+    ///
+    /// [`TableMethod::ChiSq`]: Cornfield's interval, the ψ with (a − A)²·S ≤ z², z the
+    /// normal 1 − α/2 quantile, A the count that has the odds ratio ψ given the
+    /// margins and S the sum of the reciprocals of the four counts at A.
+    /// [`TableMethod::ChiSqCorr`] takes |a − A| − ½ instead. Checked against mpmath
+    /// (`tests/fixtures/htest_table2.json`); the largest relative error measured is
+    /// 1.2e-14, for totals up to 2⁵³ and levels from 1e-300 to 1 − 2⁻⁵³. The cost
+    /// does not depend on the counts.
+    ///
+    /// [`TableMethod::Exact`]: the conditional interval (R `fisher.test`'s
+    /// two-sided interval), from Fisher's noncentral
     /// hypergeometric of a: the lower end solves `P(X ≥ a; ψ) = α` and the
     /// upper `P(X ≤ a; ψ) = α`, `α = (1 − level)/2`, each tail summed from its
-    /// own terms; the lower end is 0 when a is the support minimum and the
-    /// upper +∞ when it is the maximum. Each end is a Newton root in ln ψ with
+    /// own terms. Each end is a Newton root in ln ψ with
     /// a bisection safeguard. Matches
     /// `scipy.stats.contingency.odds_ratio(kind='conditional')`
     /// (`tests/fixtures/htest_fisher.json`; each end within 8.9e-15 relative of
@@ -412,26 +510,39 @@ impl Table {
     /// and `ψ^{±1}`, from one exact saddle-point mass at the peak. Both ends
     /// take about 1.2 µs per unit of the null's sd near ψ = 1 (about 12 s at
     /// sd 1e7, measured roughly).
-    /// The omnibus `Independence` has no interval.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for `Independence`, and for `FisherExact`
-    /// with a table `test` rejects (the null sd cap included);
-    /// [`StatError::ProbabilityOutOfRange`] for a
-    /// `level` outside (0, 1); [`StatError::NoConvergence`] if a noncentral
-    /// sum is not finite (a guard; no table is known to reach it).
+    /// [`StatError::DomainError`] for `Exact` and `ChiSqCorr` with a table that is not
+    /// 2×2; [`StatError::Unsupported`] for `ChiSq` with one, which has no single
+    /// odds ratio. For a 2×2 table [`StatError::DomainError`] for a count that is
+    /// not a whole number and, except for `Exact`, for an empty row or column;
+    /// [`StatError::TooLarge`] for a total above 2⁵³ and, for `Exact`, a null sd
+    /// above 1e7; [`StatError::ProbabilityOutOfRange`] for a `level` outside
+    /// (0, 1); [`StatError::NoConvergence`] for `Exact` if a noncentral sum is not
+    /// finite (a guard; no table is known to reach it).
     pub fn ci(&self, h: TableH, level: f64) -> Result<Ci, StatError> {
-        match h {
-            TableH::Independence => {
-                return Err(StatError::DomainError(
-                    "the omnibus test has no confidence interval",
-                ));
-            }
-            TableH::FisherExact => {}
+        let TableH::Independence { method } = h;
+        let by = self.pick(method)?;
+        if !self.is_2x2() {
+            return Err(StatError::Unsupported(
+                "only a 2×2 table has a confidence interval",
+            ));
         }
-        let f = fisher2(&self.cells)?;
-        check_level(level)?;
-        let (lower, upper) = f.ci(level)?;
+        let (lower, upper) = if by == TableMethod::Exact {
+            let f = fisher2(&self.cells)?;
+            check_level(level)?;
+            f.ci(level)?
+        } else {
+            self.independence_kept()?;
+            let cells = whole_cells(&self.cells)?.map(|c| c as f64);
+            check_level(level)?;
+            let shift = if by == TableMethod::ChiSqCorr {
+                0.5
+            } else {
+                0.0
+            };
+            cornfield(cells, level, shift)
+        };
         Ok(Ci {
             lower,
             upper,
@@ -439,39 +550,56 @@ impl Table {
         })
     }
 
-    /// Effect size. `Independence`: [`EffectKind::CramersV`] (the `Default`)
-    /// = √(χ²/(N·min(r − 1, c − 1))), uncorrected (Cramér 1946), r and c
-    /// counting only rows and columns with a non-zero total; matches
+    /// Effect size, the `Default` [`EffectKind::OddsRatio`] for a 2×2 table and
+    /// [`EffectKind::CramersV`] for a larger one.
+    ///
+    /// [`EffectKind::CramersV`] = √(χ²/(N·min(r − 1, c − 1))), uncorrected (Cramér
+    /// 1946) and from the χ² without continuity correction under every method, r
+    /// and c counting only rows and columns with a non-zero total; matches
     /// `scipy.stats.contingency.association(table, method='cramer')`.
-    /// `FisherExact`: [`EffectKind::OddsRatio`] (the `Default`), the
-    /// conditional maximum-likelihood odds ratio, where the noncentral mean
-    /// of a equals a (0 when a is the support minimum, +∞ at the maximum), not
-    /// the sample `ad/bc`, found as `ci`'s ends are; matches R
-    /// `fisher.test`'s estimate and
+    ///
+    /// [`EffectKind::OddsRatio`]: for `ChiSq` and `ChiSqCorr` the sample `ad/(bc)`. For
+    /// `Exact` the conditional maximum-likelihood odds ratio, where the noncentral mean
+    /// of a equals a (0 when a is the support minimum, +∞ at the maximum), found as
+    /// `ci`'s ends are; matches R `fisher.test`'s estimate and
     /// `scipy.stats.contingency.odds_ratio(kind='conditional')`
     /// (`tests/fixtures/htest_fisher.json`; within 2.3e-15 relative of mpmath
     /// there). Cost: as one end of `ci`, about 0.4 µs per unit of the null's sd
     /// near ψ = 1 (about 4 s at sd 1e7, measured roughly).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for any other kind, for `Independence` with
-    /// fewer than 2 rows or 2 columns with a non-zero total, and for
-    /// `FisherExact` with a table `test` rejects; [`StatError::NoConvergence`]
-    /// as in `ci`.
+    /// [`StatError::Unsupported`] for any other kind, and for `OddsRatio` with a
+    /// table that is not 2×2;
+    /// [`StatError::DomainError`] for a table `h`'s method rejects in `test`, and
+    /// for `CramersV` with fewer than 2 rows or 2 columns with a non-zero total;
+    /// [`StatError::TooLarge`] as in `test`; [`StatError::NoConvergence`] as in `ci`.
     pub fn effect_size(&self, h: TableH, kind: EffectKind) -> Result<EffectSize, StatError> {
-        match h {
-            TableH::FisherExact => {
-                if !matches!(kind, EffectKind::Default | EffectKind::OddsRatio) {
-                    return effect(kind, EffectKind::OddsRatio, |_| None);
-                }
-                let or = fisher2(&self.cells)?.mle()?;
-                return effect(kind, EffectKind::OddsRatio, |_| Some(or));
+        let TableH::Independence { method } = h;
+        let by = self.pick(method)?;
+        let default = if self.is_2x2() {
+            EffectKind::OddsRatio
+        } else {
+            EffectKind::CramersV
+        };
+        if by == TableMethod::Exact {
+            let f = fisher2(&self.cells)?;
+            if matches!(kind, EffectKind::Default | EffectKind::OddsRatio) {
+                let or = f.mle()?;
+                return effect(kind, default, |_| Some(or));
             }
-            TableH::Independence => self.independence_kept()?,
+        } else if by == TableMethod::ChiSqCorr {
+            whole_cells(&self.cells)?;
         }
-        let k = ((self.rows_kept - 1).min(self.cols_kept - 1)) as f64;
-        effect(kind, EffectKind::CramersV, |e| {
-            (e == EffectKind::CramersV).then(|| sqrt_ratio(self.chi2, self.grand_ext, k))
+        if by != TableMethod::Exact || kind == EffectKind::CramersV {
+            self.independence_kept()?;
+        }
+        effect(kind, default, |e| match e {
+            EffectKind::OddsRatio if self.is_2x2() => Some(sample_or(&self.cells)),
+            EffectKind::CramersV => {
+                let k = ((self.rows_kept - 1).min(self.cols_kept - 1)) as f64;
+                Some(sqrt_ratio(self.chi2, self.grand_ext, k))
+            }
+            _ => None,
         })
     }
 }

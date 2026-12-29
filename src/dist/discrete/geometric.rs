@@ -120,7 +120,7 @@ impl DiscreteCdf for Geometric {
         }
         math::exp(count_f64(k) * self.ln_q)
     }
-    /// `DomainError` where the root exceeds `i64::MAX`: `p = 1` for any
+    /// `TooLarge` where the root exceeds `i64::MAX`: `p = 1` for any
     /// `self.p < 1` (the support is unbounded, so the quantile is +∞), or a
     /// tiny `self.p`. At `self.p = 1` all mass is at `k = 1`, so `quantile(1)`
     /// is 1. Above 2⁵³ the closed form `⌈ln(1 − p)/ln(1 − self.p)⌉` is a
@@ -160,11 +160,10 @@ impl DiscreteCdf for Geometric {
             };
             let hi = math::floor(r.0);
             let ki = hi as i128 + math::ceil((r.0 - hi) + r.1) as i128;
-            return i64::try_from(ki)
-                .map_err(|_| StatError::DomainError("quantile exceeds i64::MAX"));
+            return i64::try_from(ki).map_err(|_| StatError::TooLarge("quantile exceeds i64::MAX"));
         }
         if k >= TWO63 {
-            return Err(StatError::DomainError("quantile exceeds i64::MAX"));
+            return Err(StatError::TooLarge("quantile exceeds i64::MAX"));
         }
         Ok(k as i64)
     }

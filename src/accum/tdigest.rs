@@ -40,6 +40,10 @@ struct Centroid {
 /// | log-uniform over 20 decades, any of the three | 2.0% | 0.4% |
 /// | log-uniform over 600 decades, any of the three | 62% | 4.3% |
 ///
+/// The error is absolute in rank. It shrinks towards the ends, but more slowly than
+/// q: near q = 0.001 or 0.999 it can be a large part of q itself; raise `delta` for
+/// tail quantiles.
+///
 /// For data over many decades digest the logarithms, or raise `delta`.
 /// `min`/`max` and `quantile(0)`/`quantile(1)` are exact. On tied data the error
 /// is that of the generalized inverse; `cdf` at a tied value may fall anywhere in
@@ -257,7 +261,7 @@ fn cdf_core(centroids: &[Centroid], total: f64, n: u64, min: f64, max: f64, x: f
 ///
 /// # Errors
 /// `DomainError("quantile_edges requires k >= 1")` if `k == 0`;
-/// `DomainError("quantile_edges: too many edges")` if `k >` [`MAX_BINS`](super::MAX_BINS) (1e7);
+/// `TooLarge("quantile_edges: too many edges")` if `k >` [`MAX_BINS`](super::MAX_BINS) (1e7);
 /// `DomainError("quantile_edges on empty digest")` if the digest has no data.
 /// A digest that has seen NaN gives `k + 1` NaN edges.
 ///
@@ -275,7 +279,7 @@ pub fn quantile_edges(digest: &TDigest, k: usize) -> Result<Vec<f64>, StatError>
         return Err(StatError::DomainError("quantile_edges requires k >= 1"));
     }
     if k > super::histogram::MAX_BINS {
-        return Err(StatError::DomainError("quantile_edges: too many edges"));
+        return Err(StatError::TooLarge("quantile_edges: too many edges"));
     }
     if digest.count() == 0 && digest.nan == 0 {
         return Err(StatError::DomainError("quantile_edges on empty digest"));
@@ -439,7 +443,7 @@ impl Mergeable for TDigest {
     /// exact `min`/`max`/`n` and the NaN counts combine.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] if both are non-empty and were built with
+    /// [`StatError::MergeMismatch`] if both are non-empty and were built with
     /// different compression `delta`.
     fn merge(&mut self, other: &Self) -> Result<(), StatError> {
         if other.n == 0 {
@@ -453,8 +457,8 @@ impl Mergeable for TDigest {
             return Ok(());
         }
         if self.delta != other.delta {
-            return Err(StatError::DomainError(
-                "merge: t-digests with different compression",
+            return Err(StatError::MergeMismatch(
+                "t-digests with different compression",
             ));
         }
         self.flush();

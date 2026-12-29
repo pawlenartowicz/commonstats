@@ -18,7 +18,7 @@ use core::ops::{Add, Sub};
 /// ranks at it and no sizes.
 pub(super) fn pooled_ranks(a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<u32>) {
     let pooled: Vec<f64> = a.iter().chain(b).copied().collect();
-    let ranks = rank(&pooled, Ties::Average).expect("a fitted sample has at least 2 values");
+    let ranks = rank(&pooled, Ties::Average).expect("a fitted sample is not empty");
     if pooled.iter().any(|x| x.is_nan()) {
         return (ranks, Vec::new());
     }
@@ -67,11 +67,8 @@ pub(super) fn brunner_munzel(p: &Pooled2, place: &mut [f64]) -> Bm {
     let (mut i, mut j) = (0, 0);
     let (mut i0, mut j0) = (0, 0);
     for (&is_a, &end) in p.in_a.iter().zip(&p.end) {
-        if is_a {
-            i += 1;
-        } else {
-            j += 1;
-        }
+        i += usize::from(is_a);
+        j += usize::from(!is_a);
         if end {
             xa[i0..i].fill((j0 + j) as f64 / 2.0);
             xb[j0..j].fill((i0 + i) as f64 / 2.0);

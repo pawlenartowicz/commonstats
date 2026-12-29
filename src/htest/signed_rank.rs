@@ -13,6 +13,7 @@ use crate::htest::rank::{radius, series_tail, tie_sizes};
 use crate::htest::rank_ties::{Complex, Group, cis, gcd, mul, one_minus, tie_groups};
 use crate::htest::signed_rank_table::SIGNED_RANK;
 use crate::htest::tails::side_p;
+use crate::linalg::dot;
 use crate::math;
 use crate::special::masses::binom_tails;
 use crate::transform::{Ties, rank};
@@ -56,7 +57,7 @@ impl SignedRanks {
     /// From at least one difference.
     pub(super) fn new(d: &[f64]) -> Self {
         let size: Vec<f64> = d.iter().map(|&d| math::fabs(d)).collect();
-        let mut signed = rank(&size, Ties::Average).expect("a fitted sample has at least 2 values");
+        let mut signed = rank(&size, Ties::Average).expect("a fitted sample is not empty");
         let nan = d.iter().any(|d| d.is_nan());
         if nan {
             signed.fill(f64::NAN);
@@ -96,11 +97,7 @@ impl SignedRanks {
         if self.groups.is_empty() {
             return f64::NAN;
         }
-        signs
-            .iter()
-            .zip(&self.signed)
-            .fold(0.0, |sum, (s, r)| sum + s * r)
-            / 4.0
+        dot(signs, &self.signed) / 4.0
     }
 
     pub(super) fn w(&self) -> f64 {

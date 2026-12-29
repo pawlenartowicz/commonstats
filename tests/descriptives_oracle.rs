@@ -234,6 +234,19 @@ fn batch_propagates_nan() {
     assert_eq!(describe(&[]), Err(StatError::EmptyInput));
 }
 
+// scipy.stats.describe([x]) and R quantile(x): one value has no spread to measure.
+#[test]
+fn describe_one_value() {
+    for x in [3.25, f64::MAX, 5e-324, f64::NEG_INFINITY] {
+        let d = describe(&[x]).unwrap();
+        assert_eq!(d.n, 1);
+        for v in [d.min, d.q1, d.median, d.q3, d.max, d.mean] {
+            assert_eq!(v, x);
+        }
+        assert!(d.sd_sample.is_nan() && d.skewness.is_nan() && d.kurtosis_excess.is_nan());
+    }
+}
+
 #[test]
 fn inf_is_ordinary() {
     let inf = f64::INFINITY;

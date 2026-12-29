@@ -24,15 +24,16 @@ fn col_scale(norm: f64) -> f64 {
     if norm < TINY { UP } else { 1.0 }
 }
 
-/// `DomainError` unless `‖y‖ < 2¹⁰²¹` (`NORM_MAX`) and no entry is ±∞; a NaN
-/// in `y` without ±∞ passes and propagates.
+/// `NonFinite` for an entry ±∞ and `TooLarge` for `‖y‖ ≥ 2¹⁰²¹` (`NORM_MAX`); a
+/// NaN in `y` without ±∞ passes and propagates.
 fn check_norm(y: &[f64]) -> Result<(), StatError> {
     let norm = norm2(y);
     // `norm2` is NaN for data with ±∞, but a NaN alone can give that too.
-    if norm >= NORM_MAX || (norm.is_nan() && y.iter().any(|v| v.is_infinite())) {
-        return Err(StatError::DomainError(
-            "qr: the norm of y is 2^1021 or more",
-        ));
+    if norm.is_nan() && y.iter().any(|v| v.is_infinite()) {
+        return Err(StatError::NonFinite("qr: y has ±∞"));
+    }
+    if norm >= NORM_MAX {
+        return Err(StatError::TooLarge("qr: the norm of y is 2^1021 or more"));
     }
     Ok(())
 }
@@ -81,8 +82,9 @@ pub struct Qr {
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if `x.len() != n·p`;
-/// [`StatError::DomainError`] if `n < p`, if `n·p` overflows `usize`, if an
-/// entry is NaN or ±∞, or a column's norm is 2¹⁰²¹ or more;
+/// [`StatError::DomainError`] if `n < p`; [`StatError::NonFinite`] if an entry
+/// is NaN or ±∞; [`StatError::TooLarge`] if `n·p` overflows `usize` or a
+/// column's norm is 2¹⁰²¹ or more;
 /// [`StatError::RankDeficient`] by the rank rule above.
 ///
 /// ```
@@ -135,14 +137,14 @@ impl Qr {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `x.len() != n·p`;
-    /// [`StatError::DomainError`] if `n·p` overflows `usize`, an entry is NaN
-    /// or ±∞, or a column's norm is 2¹⁰²¹ or more; [`StatError::RankDeficient`]
-    /// as [`qr`].
+    /// [`StatError::NonFinite`] if an entry is NaN or ±∞;
+    /// [`StatError::TooLarge`] if `n·p` overflows `usize` or a column's norm is
+    /// 2¹⁰²¹ or more; [`StatError::RankDeficient`] as [`qr`].
     pub fn refactor(&mut self, x: &[f64]) -> Result<(), StatError> {
         let (n, p) = (self.n, self.p);
         check_len(n, p, x.len())?;
         if x.iter().any(|v| !v.is_finite()) {
-            return Err(StatError::DomainError("qr: an entry is NaN or ±∞"));
+            return Err(StatError::NonFinite("qr: an entry is NaN or ±∞"));
         }
         self.a.copy_from_slice(x);
         rank_norms(&self.a, n, &mut self.norms);
@@ -177,9 +179,7 @@ impl Qr {
     fn householder(&mut self) -> Result<(), StatError> {
         let (n, p) = (self.n, self.p);
         if self.norms.iter().any(|&s| s >= NORM_MAX) {
-            return Err(StatError::DomainError(
-                "qr: a column's norm is 2^1021 or more",
-            ));
+            return Err(StatError::TooLarge("qr: a column's norm is 2^1021 or more"));
         }
         for (j, &norm) in self.norms.iter().enumerate() {
             let up = col_scale(norm);
@@ -225,7 +225,8 @@ impl Qr {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `y.len() != n`;
-    /// [`StatError::DomainError`] if `‖y‖` is 2¹⁰²¹ or more, or an entry is ±∞.
+    /// [`StatError::TooLarge`] if `‖y‖` is 2¹⁰²¹ or more;
+    /// [`StatError::NonFinite`] if an entry is ±∞.
     /// NaN in `y` propagates.
     pub fn apply_qt(&self, y: &mut [f64]) -> Result<(), StatError> {
         check_len(self.n, 1, y.len())?;
@@ -250,7 +251,8 @@ impl Qr {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `y.len() != n`;
-    /// [`StatError::DomainError`] if `‖y‖` is 2¹⁰²¹ or more, or an entry is ±∞.
+    /// [`StatError::TooLarge`] if `‖y‖` is 2¹⁰²¹ or more;
+    /// [`StatError::NonFinite`] if an entry is ±∞.
     /// NaN in `y` propagates.
     pub fn apply_q(&self, y: &mut [f64]) -> Result<(), StatError> {
         check_len(self.n, 1, y.len())?;
@@ -278,7 +280,8 @@ impl Qr {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `y.len() != n`;
-    /// [`StatError::DomainError`] if `‖y‖` is 2¹⁰²¹ or more, or an entry is ±∞.
+    /// [`StatError::TooLarge`] if `‖y‖` is 2¹⁰²¹ or more;
+    /// [`StatError::NonFinite`] if an entry is ±∞.
     /// NaN in `y` propagates.
     pub fn project_out(&self, y: &mut [f64]) -> Result<(), StatError> {
         check_len(self.n, 1, y.len())?;
@@ -297,7 +300,8 @@ impl Qr {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `y.len() != n`;
-    /// [`StatError::DomainError`] if `‖y‖` is 2¹⁰²¹ or more, or an entry is ±∞.
+    /// [`StatError::TooLarge`] if `‖y‖` is 2¹⁰²¹ or more;
+    /// [`StatError::NonFinite`] if an entry is ±∞.
     /// NaN in `y` propagates.
     pub fn solve_ls(&self, y: &[f64]) -> Result<Vec<f64>, StatError> {
         let mut c = y.to_vec();
@@ -520,7 +524,7 @@ mod tests {
         ));
         assert!(matches!(
             qr(&[1.0, f64::INFINITY], 2, 1),
-            Err(StatError::DomainError(_))
+            Err(StatError::NonFinite(_))
         ));
         assert_eq!(
             qr(&[1.0, 2.0], 3, 1).unwrap_err(),
@@ -559,17 +563,18 @@ mod tests {
         for (b, &want) in big_y.iter().zip(&base) {
             assert!(close(b * 2f64.powi(-1017), want));
         }
-        let domain = |r: Result<(), StatError>| matches!(r, Err(StatError::DomainError(_)));
-        assert!(domain(
+        let large = |r: Result<(), StatError>| matches!(r, Err(StatError::TooLarge(_)));
+        let inf_y = |r: Result<(), StatError>| matches!(r, Err(StatError::NonFinite(_)));
+        assert!(large(
             qr(&[1e308, 0.0, 1e308, 0.0, 1.0, 2.0], 6, 1).map(drop)
         ));
-        assert!(domain(qr(&up(&[1.0; 4], 1020), 4, 1).map(drop)));
+        assert!(large(qr(&up(&[1.0; 4], 1020), 4, 1).map(drop)));
         let f = qr(&x, 6, 2).unwrap();
         let mut huge = up(&y, 1018);
-        assert!(domain(f.solve_ls(&huge).map(drop)));
-        assert!(domain(f.apply_qt(&mut huge)));
-        assert!(domain(f.apply_q(&mut huge)));
-        assert!(domain(f.project_out(&mut huge)));
+        assert!(large(f.solve_ls(&huge).map(drop)));
+        assert!(large(f.apply_qt(&mut huge)));
+        assert!(large(f.apply_q(&mut huge)));
+        assert!(large(f.project_out(&mut huge)));
         // A NaN in y still propagates.
         let mut nan = y;
         nan[2] = f64::NAN;
@@ -579,10 +584,10 @@ mod tests {
             for inf in [f64::INFINITY, f64::NEG_INFINITY] {
                 let mut y = y;
                 (y[0], y[3]) = (with, inf);
-                assert!(domain(f.solve_ls(&y).map(drop)));
-                assert!(domain(f.apply_qt(&mut y)));
-                assert!(domain(f.apply_q(&mut y)));
-                assert!(domain(f.project_out(&mut y)));
+                assert!(inf_y(f.solve_ls(&y).map(drop)));
+                assert!(inf_y(f.apply_qt(&mut y)));
+                assert!(inf_y(f.apply_q(&mut y)));
+                assert!(inf_y(f.project_out(&mut y)));
             }
         }
     }

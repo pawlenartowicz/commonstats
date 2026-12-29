@@ -99,8 +99,8 @@ impl Histogram {
     ///
     /// # Errors
     /// [`StatError::DomainError`] if `lo` or `hi` is NaN or infinite, `lo >= hi`,
-    /// `hi − lo` overflows, `n_bins == 0`, `n_bins > MAX_BINS`, or the edges are
-    /// not strictly increasing.
+    /// `hi − lo` overflows, `n_bins == 0`, or the edges are not strictly
+    /// increasing; [`StatError::TooLarge`] if `n_bins > MAX_BINS`.
     pub fn new(lo: f64, hi: f64, n_bins: usize) -> Result<Self, StatError> {
         if !lo.is_finite() || !hi.is_finite() || lo >= hi {
             return Err(StatError::DomainError("histogram: need finite lo < hi"));
@@ -112,7 +112,7 @@ impl Histogram {
             return Err(StatError::DomainError("histogram: need n_bins >= 1"));
         }
         if n_bins > MAX_BINS {
-            return Err(StatError::DomainError("histogram: too many bins"));
+            return Err(StatError::TooLarge("histogram: too many bins"));
         }
         let w = (hi - lo) / n_bins as f64;
         let h = Self {
@@ -188,7 +188,7 @@ impl Mergeable for Histogram {
     /// An unconfigured [`Histogram::empty`] on either side is absorbed.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] if both are configured with different `lo`,
+    /// [`StatError::MergeMismatch`] if both are configured with different `lo`,
     /// `hi` or bin count.
     fn merge(&mut self, o: &Self) -> Result<(), StatError> {
         // Absorb the configured operand when self is the empty identity —
@@ -205,9 +205,7 @@ impl Mergeable for Histogram {
             return Ok(());
         }
         if (self.lo, self.hi, self.n_bins) != (o.lo, o.hi, o.n_bins) {
-            return Err(StatError::DomainError(
-                "merge: histograms with different edges",
-            ));
+            return Err(StatError::MergeMismatch("histograms with different edges"));
         }
         for (c, &oc) in self.counts.iter_mut().zip(o.counts.iter()) {
             *c += oc;
@@ -405,7 +403,7 @@ mod tests {
         let before = a.clone().finalize();
         let mut b = Histogram::new(0.0, 2.0, 4).unwrap();
         b.update(1.5);
-        assert!(matches!(a.merge(&b), Err(StatError::DomainError(_))));
+        assert!(matches!(a.merge(&b), Err(StatError::MergeMismatch(_))));
         assert_eq!(a.clone().finalize().counts, before.counts);
         assert!(a.merge(&Histogram::new(0.0, 1.0, 2).unwrap()).is_err());
         assert!(a.merge(&Histogram::empty()).is_ok());

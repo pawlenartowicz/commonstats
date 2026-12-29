@@ -233,6 +233,33 @@ fn signed_rank_edges() {
         let t = test(d, Sidedness::TwoSided, AN);
         (t.statistic, t.p_value)
     };
+    // R wilcox.test(3.25, mu = 1, exact = TRUE): one value, whose sign is all it has.
+    let one = OneSample::fit(&[3.25]).unwrap();
+    let h = OneSampleH::SignedRank { mu0: 1.0 };
+    let all = Method::Permutation { n_perm: 9, seed: 1 };
+    for (side, want) in [
+        (Sidedness::Less, 1.0),
+        (Sidedness::Greater, 0.5),
+        (Sidedness::TwoSided, 1.0),
+    ] {
+        for method in [AN, all] {
+            let t = one.test(h, side, method).unwrap();
+            assert_eq!((t.statistic, t.p_value), (1.0, want), "{side:?}");
+        }
+    }
+    let mean = OneSampleH::Mean { mu0: 1.0 };
+    let few = Some(StatError::TooFewObservations { needed: 2, got: 1 });
+    assert_eq!(one.test(mean, Sidedness::Less, AN).err(), few);
+    assert_eq!(one.ci(mean, 0.95).err(), few);
+    assert_eq!(one.effect_size(mean, EffectKind::CohenD).err(), few);
+    let diff = |f: &OneSample, mu0| {
+        let e = f.effect_size(OneSampleH::Mean { mu0 }, EffectKind::Unstandardised);
+        e.unwrap().value
+    };
+    assert_eq!(diff(&one, 1.0), 2.25);
+    // a − b alone overflows.
+    let far = OneSample::fit_paired(&[1.7e308], &[-1.7e308]).unwrap();
+    assert_eq!(diff(&far, 1.7e308), 1.7e308);
     // One nonzero difference: rank 2 on either side.
     assert_eq!(p(&[0.0, 3.0]), (2.0, 1.0));
     // An infinite difference has the largest rank.
@@ -265,8 +292,10 @@ fn signed_rank_edges() {
     let h = OneSampleH::SignedRank { mu0: nan };
     domain(f.test(h, Sidedness::Less, AN).map(drop));
     domain(f.effect_size(h, EffectKind::Default).map(drop));
-    domain(f.ci(H0, 0.95).map(drop));
-    domain(f.effect_size(H0, EffectKind::CohenD).map(drop));
+    let unsupported =
+        |r: Result<(), StatError>| assert!(matches!(r, Err(StatError::Unsupported(_))));
+    unsupported(f.ci(H0, 0.95).map(drop));
+    unsupported(f.effect_size(H0, EffectKind::CohenD).map(drop));
     let zero = OneSample::fit(&[0.0; 3]).unwrap();
     assert!(
         zero.effect_size(H0, EffectKind::Default)

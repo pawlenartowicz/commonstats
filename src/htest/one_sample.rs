@@ -1,10 +1,10 @@
 //! The one-sample and paired t-test and Wilcoxon signed-rank test ([`OneSample`]).
 use crate::Sidedness;
 use crate::accum::moments::Variance;
-use crate::descriptive::{Ddof, need_two};
+use crate::descriptive::{Ddof, need_n, need_one};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
-use crate::htest::effect::hedges_j;
+use crate::htest::effect::hedges_g;
 use crate::htest::perm::{Exact, Null};
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect,
@@ -82,15 +82,18 @@ impl OneSample {
     /// t and d are NaN when the mean equals `mu0` (0/0) and ±inf otherwise, with
     /// p from the limit (0, or 1 on the other side) and a CI of width 0.
     ///
+    /// One value has no sd, so it has no t, CI or d; the signed-rank test and the
+    /// unstandardised difference work.
+    ///
     /// # Errors
-    /// [`StatError::EmptyInput`] for an empty `x`,
-    /// [`StatError::TooFewObservations`] for fewer than 2 values.
+    /// [`StatError::EmptyInput`] for an empty `x`.
     #[doc(alias = "ttest_1samp")]
     pub fn fit(x: &[f64]) -> Result<OneSample, StatError> {
-        need_two(x)?;
+        need_one(x)?;
         let s = Variance::two_pass(x);
         let x = x.to_vec();
-        if in_range(s.var(Ddof::Sample)) {
+        // One value has no squares to keep in range.
+        if x.len() == 1 || in_range(s.var(Ddof::Sample)) {
             return Ok(OneSample { x, s, scale_exp: 0 });
         }
         let zeros = alloc::vec![0.0; x.len()];
@@ -125,14 +128,15 @@ impl OneSample {
     #[doc(alias = "ttest_rel")]
     pub fn fit_paired(a: &[f64], b: &[f64]) -> Result<OneSample, StatError> {
         crate::linalg::check_len(a.len(), 1, b.len())?;
-        need_two(a)?;
+        need_one(a)?;
         let mut x = Vec::with_capacity(3 * a.len());
         x.extend(a.iter().zip(b).map(|(x, y)| x - y));
         let s = Variance::two_pass(&x);
         // A difference of finite values that overflows: halve every operand.
         let overflow =
             |((x, y), d): ((&f64, &f64), &f64)| d.is_infinite() && x.is_finite() && y.is_finite();
-        let mut f = if in_range(s.var(Ddof::Sample)) {
+        let one = x.len() == 1 && x[0].is_finite();
+        let mut f = if one || in_range(s.var(Ddof::Sample)) {
             OneSample { x, s, scale_exp: 0 }
         } else if a.iter().zip(b).zip(&x).any(overflow) {
             let half = a.iter().zip(b).map(|(x, y)| x * 0.5 - y * 0.5).collect();
@@ -190,8 +194,10 @@ impl OneSample {
     /// the signs of the ranks, and its draws are W⁺ less its mean.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a NaN `mu0`. Under `Permutation`:
-    /// [`StatError::DomainError`] when `n_perm` is 0 or above `u32::MAX` or its draws do not fit in memory.
+    /// [`StatError::DomainError`] for a NaN `mu0`;
+    /// [`StatError::TooFewObservations`] for `Mean` with one value. Under `Permutation`:
+    /// [`StatError::DomainError`] when `n_perm` is 0, and [`StatError::TooLarge`]
+    /// when it is above `u32::MAX` or its draws do not fit in memory.
     pub fn test(
         &self,
         h: OneSampleH,
@@ -203,6 +209,7 @@ impl OneSample {
             OneSampleH::SignedRank { mu0 } => return self.signed_rank_test(mu0, side, method),
         };
         check_h(mu0)?;
+        need_n(2, self.s.count() as usize)?;
         let t = t_one(&self.s, libm::scalbn(mu0, -self.scale_exp));
         let df = self.s.count() as f64 - 1.0;
         match method {
@@ -240,7 +247,8 @@ impl OneSample {
         self.whole_differences(mu0).unwrap_or_else(|| {
             let (x, pair) = self.parts();
             if pair.is_empty() {
-                // Unscaled values are far too small for an overflow here.
+                // Unscaled values are far too small for an overflow here, except
+                // a single one, whose rank does not depend on its size.
                 return x.iter().map(|x| x - mu0).collect();
             }
             let (a, b) = pair.split_at(x.len());
@@ -336,17 +344,20 @@ impl OneSample {
     /// R `t.test(x)$conf.int` (`tests/fixtures/ttests.json`).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a NaN `mu0` and for
-    /// [`OneSampleH::SignedRank`]; [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1).
+    /// [`StatError::DomainError`] for a NaN `mu0`;
+    /// [`StatError::Unsupported`] for [`OneSampleH::SignedRank`];
+    /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
+    /// [`StatError::TooFewObservations`] for one value.
     pub fn ci(&self, h: OneSampleH, level: f64) -> Result<Ci, StatError> {
         let mu0 = match h {
             OneSampleH::Mean { mu0 } => mu0,
             OneSampleH::SignedRank { .. } => {
-                return Err(StatError::DomainError("the signed-rank test has no CI"));
+                return Err(StatError::Unsupported("the signed-rank test has no CI"));
             }
         };
         check_h(mu0)?;
         check_level(level)?;
+        need_n(2, self.s.count() as usize)?;
         let n = self.s.count() as f64;
         let se = self.s.sd(Ddof::Sample) / math::sqrt(n);
         let t = t_crit(level, n - 1.0);
@@ -368,7 +379,9 @@ impl OneSample {
     /// `hedges_g(a, b, paired = TRUE)` (`tests/fixtures/htest_effects.json`).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a NaN `mu0` and for any other kind.
+    /// [`StatError::DomainError`] for a NaN `mu0`;
+    /// [`StatError::Unsupported`] for any other kind;
+    /// [`StatError::TooFewObservations`] for d and g of one value.
     pub fn effect_size(&self, h: OneSampleH, kind: EffectKind) -> Result<EffectSize, StatError> {
         let mu0 = match h {
             OneSampleH::Mean { mu0 } => mu0,
@@ -381,15 +394,18 @@ impl OneSample {
             }
         };
         check_h(mu0)?;
+        if matches!(
+            kind,
+            EffectKind::Default | EffectKind::CohenD | EffectKind::HedgesG
+        ) {
+            need_n(2, self.s.count() as usize)?;
+        }
         let diff = self.s.mean_minus(libm::scalbn(mu0, -self.scale_exp), 0.0);
         let d = diff / self.s.sd(Ddof::Sample);
         let df = self.s.count() as f64 - 1.0;
-        let j = hedges_j(df);
         effect(kind, EffectKind::CohenD, |k| match k {
             EffectKind::CohenD => Some(d),
-            // J(1) = 0 makes g = ±0 for every finite d, so also in the limit d = ±inf.
-            EffectKind::HedgesG if j == 0.0 && d.is_infinite() => Some(math::copysign(0.0, d)),
-            EffectKind::HedgesG => Some(d * j),
+            EffectKind::HedgesG => Some(hedges_g(d, df)),
             EffectKind::Unstandardised => Some(libm::scalbn(diff, self.scale_exp)),
             _ => None,
         })

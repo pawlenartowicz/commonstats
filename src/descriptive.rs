@@ -10,13 +10,26 @@ use crate::error::{StatError, check_prob};
 use crate::htest::rankcor::{Kendall, midranks};
 use crate::math::{self, pow2_exp, scaled};
 
-/// `Err(EmptyInput)` for an empty slice, else `Err(TooFewObservations)` below 2 values.
-pub(crate) fn need_two(xs: &[f64]) -> Result<(), StatError> {
-    match xs.len() {
-        0 => Err(StatError::EmptyInput),
-        1 => Err(StatError::TooFewObservations { needed: 2, got: 1 }),
-        _ => Ok(()),
+/// `Err(EmptyInput)` for an empty slice.
+pub(crate) fn need_one(xs: &[f64]) -> Result<(), StatError> {
+    if xs.is_empty() {
+        return Err(StatError::EmptyInput);
     }
+    Ok(())
+}
+
+/// `Err(EmptyInput)` for an empty slice, else `Err(TooFewObservations)` below 2 values.
+fn need_two(xs: &[f64]) -> Result<(), StatError> {
+    need_one(xs)?;
+    need_n(2, xs.len())
+}
+
+/// `Err(TooFewObservations)` for `got` values where a statistic needs `needed`.
+pub(crate) fn need_n(needed: usize, got: usize) -> Result<(), StatError> {
+    if got < needed {
+        return Err(StatError::TooFewObservations { needed, got });
+    }
+    Ok(())
 }
 
 /// Largest |x| of `xs`; +∞ when any value is NaN, so no rescale is tried on
@@ -214,11 +227,11 @@ fn variance_of(xs: &[f64]) -> Result<(Variance, i32), StatError> {
 }
 /// Degrees-of-freedom convention for [`var`] / [`sd`]: the divisor is `n − ddof`.
 ///
-/// There is no default: the two give different numbers, so the caller names the
-/// estimator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The default is `Sample`, as in R `var` and `sd`; NumPy divides by n.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ddof {
     /// Sample estimator: divisor `n − 1` (Bessel-corrected, ddof = 1). Matches `numpy.var(ddof=1)`.
+    #[default]
     Sample,
     /// Population estimator: divisor `n` (ddof = 0). Matches `numpy.var(ddof=0)`.
     Population,
@@ -453,7 +466,7 @@ pub struct Describe {
     pub max: f64,
     /// Arithmetic mean.
     pub mean: f64,
-    /// Sample standard deviation (ddof = 1).
+    /// Sample standard deviation (ddof = 1); NaN for one value.
     pub sd_sample: f64,
     /// Sample skewness (Fisher–Pearson g1).
     pub skewness: f64,
@@ -466,11 +479,12 @@ pub struct Describe {
 /// its own function ([`min`], [`median`], [`mean`], [`sd`], [`skewness`], …):
 /// every field but `n` is NaN if any value is NaN. The mean, sd, skewness and
 /// kurtosis equal those of their own functions bit for bit, except that an sd
-/// below about 1e-152 can differ in the last bit.
+/// below about 1e-152 can differ in the last bit. For one value, where [`sd`],
+/// [`skewness`] and [`kurtosis_excess`] return an error, those three fields are
+/// NaN and the others are that value.
 ///
 /// # Errors
-/// [`StatError::EmptyInput`] if `xs` is empty;
-/// [`StatError::TooFewObservations`] for one value.
+/// [`StatError::EmptyInput`] if `xs` is empty.
 ///
 /// ```
 /// let d = commonstats::describe(&[1., 2., 3., 4., 5., 6., 7., 8., 9.]).unwrap();
@@ -478,7 +492,7 @@ pub struct Describe {
 /// assert_eq!(d.median, 5.0);
 /// ```
 pub fn describe(xs: &[f64]) -> Result<Describe, StatError> {
-    need_two(xs)?;
+    need_one(xs)?;
     if xs.iter().any(|x| x.is_nan()) {
         let nan = f64::NAN;
         return Ok(Describe {
@@ -494,8 +508,7 @@ pub fn describe(xs: &[f64]) -> Result<Describe, StatError> {
             kurtosis_excess: nan,
         });
     }
-    let mut v = xs.to_vec();
-    v.sort_by(f64::total_cmp);
+    let v = math::sorted_total(xs);
     // On the unsorted data, so the mean, sd, skewness and kurtosis equal their
     // own functions bit for bit; the M2 of this pass is that of `sd`, which
     // rescales only at a smaller spread.
@@ -806,12 +819,10 @@ mod tests {
                         last = got;
                     }
                 }
-                if n > 1 {
-                    let d = describe(&xs).unwrap();
-                    let five = [d.min, d.q1, d.median, d.q3, d.max];
-                    for (q, want) in [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().zip(five) {
-                        assert!(same(quantile(&xs, q).unwrap(), want), "{xs:?} at {q}");
-                    }
+                let d = describe(&xs).unwrap();
+                let five = [d.min, d.q1, d.median, d.q3, d.max];
+                for (q, want) in [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().zip(five) {
+                    assert!(same(quantile(&xs, q).unwrap(), want), "{xs:?} at {q}");
                 }
             }
         }

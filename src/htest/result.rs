@@ -20,11 +20,12 @@ use alloc::vec::Vec;
 /// // The statistic is the analytic test's; only the p-value is from the draws.
 /// assert_eq!(r.statistic, f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap().statistic);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Method {
     /// The analytic reference distribution of the statistic (t, F, χ², exact
     /// binomial, a rank statistic's exact counts or its approximation).
+    #[default]
     Analytic,
     /// Permutation null with `n_perm` draws in total, the identity included:
     /// draw 0 is the observed data, draws `1..n_perm` are random, drawn from
@@ -45,9 +46,10 @@ pub enum Method {
     /// draw statistic is U − nA·nB/2, so `PermInfo::null` and `null_max` are on
     /// that centred scale while `statistic` is U). Each fit's `test`
     /// names its draw rule; a hypothesis without one returns
-    /// [`StatError::DomainError`], as does `n_perm` of 0 or above `u32::MAX`,
-    /// or more draws than memory can hold (16 bytes each, kept in
-    /// [`PermInfo::null`] and [`PermInfo::null_err`]).
+    /// [`StatError::Unsupported`], `n_perm = 0` a [`StatError::DomainError`],
+    /// and `n_perm` above `u32::MAX` or more draws than memory can hold
+    /// (16 bytes each, kept in [`PermInfo::null`] and [`PermInfo::null_err`]) a
+    /// [`StatError::TooLarge`].
     Permutation {
         /// Total draw count `B`, the identity included; `1 ≤ n_perm ≤ u32::MAX`.
         n_perm: u64,
@@ -134,11 +136,12 @@ pub struct Ci {
 }
 
 /// Which effect size to report. Each fit's `effect_size` lists the kinds its
-/// hypotheses accept; any other kind is a [`StatError::DomainError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// hypotheses accept; any other kind is a [`StatError::Unsupported`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum EffectKind {
     /// The hypothesis's usual measure, named on each fit's `effect_size`.
+    #[default]
     Default,
     /// Cohen's d: mean difference over a standard deviation (ddof 1).
     CohenD,
@@ -180,8 +183,9 @@ pub enum EffectKind {
     ProbSuperiority,
     /// The rank-biserial correlation, 2·`ProbSuperiority` − 1.
     RankBiserial,
-    /// The conditional maximum-likelihood odds ratio of a 2×2 table (Fisher's
-    /// noncentral hypergeometric), R `fisher.test`'s estimate.
+    /// The odds ratio of a 2×2 table: for `TableMethod::Exact` the conditional
+    /// maximum-likelihood one (Fisher's noncentral hypergeometric), R
+    /// `fisher.test`'s estimate; for the χ² methods the sample one, `ad/(bc)`.
     OddsRatio,
 }
 
@@ -206,7 +210,7 @@ pub struct EffectSize {
 }
 
 /// `kind` with `Default` replaced by `default`, paired with the value `value`
-/// gives for it; `DomainError` when `value` returns `None` (the kind does not
+/// gives for it; `Unsupported` when `value` returns `None` (the kind does not
 /// apply to the hypothesis).
 pub(crate) fn effect(
     kind: EffectKind,
@@ -220,24 +224,24 @@ pub(crate) fn effect(
     };
     value(kind)
         .map(|value| EffectSize { kind, value })
-        .ok_or(StatError::DomainError(
+        .ok_or(StatError::Unsupported(
             "effect kind does not apply to this hypothesis",
         ))
 }
 
 /// The error of a hypothesis that has no permutation scheme.
 pub(crate) fn no_scheme() -> StatError {
-    StatError::DomainError("this hypothesis has no permutation scheme")
+    StatError::Unsupported("this hypothesis has no permutation scheme")
 }
 
-/// `Ok` for [`Sidedness::Greater`], the only side of an F or χ² omnibus
-/// statistic (its upper tail); `DomainError` otherwise.
-pub(crate) fn upper_only(side: Sidedness) -> Result<(), StatError> {
-    if side == Sidedness::Greater {
+/// `Ok` for [`Sidedness::TwoSided`], the only side of an F or χ² test of any
+/// difference (p is the upper tail of the statistic); `Unsupported` otherwise.
+pub(crate) fn two_sided_only(side: Sidedness) -> Result<(), StatError> {
+    if side == Sidedness::TwoSided {
         Ok(())
     } else {
-        Err(StatError::DomainError(
-            "an F or χ² omnibus test has only the Greater side",
+        Err(StatError::Unsupported(
+            "an F or χ² test of any difference has only the TwoSided side",
         ))
     }
 }

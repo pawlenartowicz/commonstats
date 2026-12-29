@@ -86,7 +86,7 @@ fn cornish_fisher_guess(mean: f64, sd: f64, skew: f64, p: f64) -> f64 {
 /// about 2 `cdf` calls when the guess is right and `O(log distance)` otherwise.
 /// Every comparison uses the direct `cdf` or `sf`, never a running sum of
 /// masses. On unbounded support, if `i64::MAX` fails the comparison the quantile is not an `i64` and
-/// the result is `DomainError`, never a clamped `k`; so it is at `p = 1`, which on bounded support is `hi`.
+/// the result is `TooLarge`, never a clamped `k`; so it is at `p = 1`, which on bounded support is `hi`.
 ///
 /// Below `p = 1e-305` a cdf rounds to the subnormal grid. There the comparison is on `margin_700(k)`:
 /// `(cdf(k) − p)·e^{700}` from the unrounded lower tail, or any value of that sign where the cdf is far above `p`.
@@ -105,7 +105,7 @@ fn discrete_quantile<D: DiscreteCdf + ?Sized>(
         return Ok(lo);
     }
     if p == 1.0 {
-        return hi.ok_or(StatError::DomainError("quantile exceeds i64::MAX"));
+        return hi.ok_or(StatError::TooLarge("quantile exceeds i64::MAX"));
     }
     if p < 1e-305 {
         return discrete_search(margin_700, (TIE_REL * (p * EXP_700), 0.0), lo, hi, guess);
@@ -175,7 +175,7 @@ fn discrete_search(
             if bad.0 >= top {
                 return match hi {
                     Some(h) => Ok(h),
-                    None => Err(StatError::DomainError("quantile exceeds i64::MAX")),
+                    None => Err(StatError::TooLarge("quantile exceeds i64::MAX")),
                 };
             }
             let t = bad.0.saturating_add(step).min(top);

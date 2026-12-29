@@ -31,27 +31,27 @@ pub enum GofH<'a> {
 
 /// How the two-sided one-sample Kolmogorov–Smirnov p-value of [`GofH::Ks`]
 /// is computed where no closed form applies: from a table, by Durbin's exact
-/// matrix or by the large-n approximation. With `k = ⌈n·d⌉` (`d` the statistic,
+/// matrix, or by the large-n approximation with or without a correction. With `k = ⌈n·d⌉` (`d` the statistic,
 /// `w = n·d²`), Durbin's matrix is m × m with `m = 2k − 1`; it costs at most
 /// O(m³·log n) double-double operations and `48·m²` bytes. The table holds the
 /// matrix's eigenvalues as series in `1/(n·d)` and costs under 1 µs at any n.
-/// The approximation costs O(n).
+/// The approximation costs about as much as the one-sided p-value.
 /// [`Gof::test`] gives the regions and how each was measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum KsExact {
     /// The table for n ≥ 12 and `w < 3.7`, which is p above about 1e-3.
-    /// Outside it Durbin's matrix while `k ≤ 100` (about 16 ms at `k = 100`,
-    /// n = 1e4), and the approximation above. The relative error is at most
-    /// 3.4e-13 with the table, and above 1e-14 only for p below 0.05; at most
-    /// 1.5e-16 with the matrix and 6.2e-14 with the approximation.
+    /// Outside it Durbin's matrix for n < 40, and the corrected approximation
+    /// from there. The relative error is at most 3.4e-13 with the table, and
+    /// above 1e-14 only for p below 0.05; at most 1.5e-16 with the matrix and
+    /// 2.0e-15 with the corrected approximation.
     #[default]
     Auto,
     /// Durbin's matrix up to `k = 500` (m = 999: 48 MB, about 0.4 s at n =
-    /// 5e4); above it the test returns [`StatError::DomainError`]. Within
+    /// 5e4); above it the test returns [`StatError::TooLarge`]. Within
     /// 1.5e-16 relative.
     Always,
-    /// The approximation (about 26 ms at n = 1e5). Relative error up to about
+    /// The approximation without the correction. Relative error up to about
     /// 0.07/n² from n = 50, more below: 3.5e-2 at n = 3, 1.9e-3 at n = 10.
     Never,
 }
@@ -118,33 +118,37 @@ impl Gof {
     /// terms, exact under every `exact`. Two-sided: `P(D_n ≥ d)` with `w =
     /// n·d²`: the exact Ruben–Gambino forms for `n·d ≤ 1`; `2·P(D⁺ ≥ d)` for
     /// `d ≥ ½` (exact) and for `w ≥ 6` (the left-out `P(D⁺ ≥ d, D⁻ ≥ d)` is
-    /// under 2.3e-16 relative). Elsewhere [`KsExact`] chooses between three
-    /// methods. The table (`Auto` for n ≥ 12 and `w < 3.7`) holds the
+    /// under 2.3e-16 relative). Elsewhere [`KsExact`] chooses the
+    /// method. The table (`Auto` for n ≥ 12 and `w < 3.7`) holds the
     /// eigenvalues and weights of Durbin's matrix as series in `1/(n·d)`, so
     /// it is the exact null at every n. Durbin's matrix (`Always`, and `Auto`
-    /// outside the table while `⌈n·d⌉ ≤ 100`) takes one row of its n-th power
-    /// and then `1 − cdf`, both in double-double. The approximation (`Never`,
-    /// and `Auto` for the rest) is `2·P(D⁺ ≥ d)` plus the `l ≥ 2` terms of the
-    /// Pelz–Good (1976) expansion through `n^{−3/2}` in its large-z form, and
-    /// `1 −` the Pelz–Good series itself below `w = 0.55`.
+    /// outside the table for n < 40) takes one row of its n-th power and then
+    /// `1 − cdf`, both in double-double. The approximation (`Never`) is
+    /// `2·P(D⁺ ≥ d)` plus the `l ≥ 2` terms of the Pelz–Good (1976) expansion
+    /// through `n^{−3/2}` in its large-z form, and `1 −` the Pelz–Good series
+    /// itself below `w = 0.55`. `Auto` for the rest adds terms in `n^{−2}` to
+    /// `n^{−4}`, fitted to Durbin's matrix.
     ///
     /// Accuracy against Durbin's matrix in ball arithmetic and mpmath
     /// (`tests/fixtures/htest_ks1.json`), n = 1 to 1e5 (the approximation to
     /// 3e5), w = 0.1 to 18: one-sided within 2.3e-16 relative; two-sided by
     /// Durbin's matrix or a closed form within 1.5e-16. The table is within
-    /// 3.4e-13 of the matrix on 1.3 million points with `⌈n·d⌉ ≤ 500`. The
+    /// 3.4e-13 of the matrix on 1.3 million points with `⌈n·d⌉ ≤ 500`, and the
+    /// corrected approximation within 2.0e-15 on 50,480 (n = 40 to 40,000). The
     /// approximation is worst near `w = 0.3` and within 1e-12 from `w = 4.5`
     /// at every n ≥ 50; [`KsExact`] gives its error by n. Matches
     /// `scipy.stats.kstest(method='exact')` within SciPy's own error (2e-5 at
-    /// n = 141). Cost: O(n log n) for the sort; the one-sided sum O(n·(1 − d))
-    /// binomial masses, and the approximation that plus a few `exp`; the table
+    /// n = 141). Cost: O(n log n) for the sort; the one-sided sum at most
+    /// n·(1 − d) binomial masses, and fewer than 256·max(1, 2/w) where `n·d >
+    /// 40 + 2w`; the approximation that plus a few `exp`; the table
     /// and Durbin's matrix as [`KsExact`] gives.
     ///
     /// # Errors
     /// [`StatError::TooFewObservations`] for `Skewness` when n < 8 (checked
     /// after the NaN rule: data with a NaN gives NaN, not this error);
-    /// [`StatError::DomainError`] under `Method::Permutation`, which no
-    /// hypothesis here has, and for two-sided `Ks` under `KsExact::Always`
+    /// [`StatError::Unsupported`] under `Method::Permutation`, which no
+    /// hypothesis here has; [`StatError::TooLarge`] for two-sided `Ks` under
+    /// `KsExact::Always`
     /// when Durbin's matrix would pass `k = ⌈n·d⌉ = 500`.
     pub fn test(&self, h: GofH, side: Sidedness, method: Method) -> Result<TestResult, StatError> {
         if matches!(method, Method::Permutation { .. }) {
@@ -175,9 +179,7 @@ impl Gof {
     ) -> Result<TestResult, StatError> {
         let (n, nf) = (self.x.len(), self.x.len() as f64);
         let (mut dp, mut dm) = (0.0f64, 0.0f64);
-        let mut x = self.x.clone();
-        x.sort_unstable_by(f64::total_cmp);
-        for (i, &x) in x.iter().enumerate() {
+        for (i, x) in math::sorted_total(&self.x).into_iter().enumerate() {
             let f = dist.cdf(x);
             // f64::max would skip a NaN cdf.
             if f.is_nan() {

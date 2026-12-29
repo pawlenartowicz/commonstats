@@ -9,7 +9,7 @@ use crate::math;
 use alloc::{vec, vec::Vec};
 
 /// How [`quantile_normalize`] treats ±∞. NaN is missing under both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Infinities {
     /// ±∞ is missing, like NaN: it takes no rank, adds nothing to the target,
@@ -20,6 +20,7 @@ pub enum Infinities {
     /// average rank, as any tie), and both count toward the column's `m`.
     /// Infinite entries are returned unchanged; see [`quantile_normalize`]
     /// for how they shape the target.
+    #[default]
     AsExtremes,
 }
 

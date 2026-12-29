@@ -193,9 +193,9 @@ impl Logistic {
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `x.len() != n·p` or
     /// `y.len() != n`; [`StatError::TooFewObservations`] when `n ≤ p`;
-    /// [`StatError::DomainError`] if `n·p` overflows `usize`, for ±∞ in `x`,
-    /// when a column of `x` has a norm of 2¹⁰²¹ (≈ 2.2e307) or more, or for a
-    /// `y` other than 0, 1 or NaN;
+    /// [`StatError::NonFinite`] for ±∞ in `x`; [`StatError::TooLarge`] if `n·p`
+    /// overflows `usize` or a column of `x` has a norm of 2¹⁰²¹ (≈ 2.2e307) or
+    /// more; [`StatError::DomainError`] for a `y` other than 0, 1 or NaN;
     /// [`StatError::RankDeficient`]` { column }` for the first column that is
     /// a linear combination of the earlier ones, by the rule of
     /// [`qr`](crate::linalg::qr); [`StatError::NoConvergence`] when the rule
@@ -213,7 +213,7 @@ impl Logistic {
             });
         }
         if x.iter().any(|v| v.is_infinite()) {
-            return Err(StatError::DomainError("logistic: x has ±∞"));
+            return Err(StatError::NonFinite("logistic: x has ±∞"));
         }
         if y.iter().any(|&v| !(v == 0.0 || v == 1.0 || v.is_nan())) {
             return Err(StatError::DomainError("logistic: y must be 0 or 1"));
@@ -297,8 +297,8 @@ impl Logistic {
     /// are. A NaN in `v`, or a NaN fit, gives NaN `statistic` and `p_value`.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] under [`Method::Permutation`] and for ±∞ in
-    /// `v`; [`StatError::MismatchedLengths`] if `v.len() != n`;
+    /// [`StatError::Unsupported`] under [`Method::Permutation`];
+    /// [`StatError::NonFinite`] for ±∞ in `v`; [`StatError::MismatchedLengths`] if `v.len() != n`;
     /// [`StatError::RankDeficient`]` { column: p }` when `v` is a linear
     /// combination of the columns of `x` (its residual norm at most 1e-7 of
     /// its norm); [`StatError::NotPositiveDefinite`] when the weighted normal
@@ -316,7 +316,7 @@ impl Logistic {
         let n = self.mu.len();
         check_len(n, 1, v.len())?;
         if v.iter().any(|v| v.is_infinite()) {
-            return Err(StatError::DomainError("logistic: the added column has ±∞"));
+            return Err(StatError::NonFinite("logistic: the added column has ±∞"));
         }
         if self.mu[0].is_nan() || v.iter().any(|v| v.is_nan()) {
             return Ok(analytic(f64::NAN, None, None, f64::NAN, side));

@@ -53,8 +53,9 @@ pub struct SymEig {
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if `m ≥ 1` and `e.len() + 1 != m`;
-/// [`StatError::DomainError`] for a non-finite entry, `k > m`, or `m·k` above
-/// 1e8 (the vectors would pass 800 MB);
+/// [`StatError::NonFinite`] for a non-finite entry;
+/// [`StatError::DomainError`] for `k > m`; [`StatError::TooLarge`] for `m·k`
+/// above 1e8 (the vectors would pass 800 MB);
 /// [`StatError::NoConvergence`] if inverse iteration fails `dstein`'s growth
 /// test after 5 solves.
 ///
@@ -72,13 +73,13 @@ pub fn tridiag_top_k(d: &[f64], e: &[f64], k: usize) -> Result<SymEig, StatError
         return Err(StatError::MismatchedLengths { a: m, b: e.len() });
     }
     if d.iter().chain(e).any(|x| !x.is_finite()) {
-        return Err(StatError::DomainError("tridiag_top_k: non-finite entry"));
+        return Err(StatError::NonFinite("tridiag_top_k: non-finite entry"));
     }
     if k > m {
         return Err(StatError::DomainError("tridiag_top_k: k > m"));
     }
     if m.checked_mul(k).is_none_or(|len| len > 100_000_000) {
-        return Err(StatError::DomainError("tridiag_top_k: m·k is above 1e8"));
+        return Err(StatError::TooLarge("tridiag_top_k: m·k is above 1e8"));
     }
     if k == 0 {
         return Ok(SymEig {
@@ -399,16 +400,19 @@ mod tests {
             tridiag_top_k(&[1.0, 2.0], &[], 1),
             Err(StatError::MismatchedLengths { a: 2, b: 0 })
         );
-        for (d, e, k) in [
-            (&[1.0, f64::NAN][..], &[0.5][..], 1),
-            (&[1.0, 2.0], &[f64::INFINITY], 1),
-            (&[1.0, 2.0], &[0.5], 3),
+        for (d, e) in [
+            (&[1.0, f64::NAN][..], &[0.5][..]),
+            (&[1.0, 2.0], &[f64::INFINITY]),
         ] {
             assert!(matches!(
-                tridiag_top_k(d, e, k),
-                Err(StatError::DomainError(_))
+                tridiag_top_k(d, e, 1),
+                Err(StatError::NonFinite(_))
             ));
         }
+        assert!(matches!(
+            tridiag_top_k(&[1.0, 2.0], &[0.5], 3),
+            Err(StatError::DomainError(_))
+        ));
     }
 
     #[test]
@@ -682,7 +686,7 @@ mod tests {
             let (d, e) = (alloc::vec![1.0; m], alloc::vec![0.0; m - 1]);
             assert_eq!(
                 tridiag_top_k(&d, &e, m),
-                Err(StatError::DomainError("tridiag_top_k: m·k is above 1e8"))
+                Err(StatError::TooLarge("tridiag_top_k: m·k is above 1e8"))
             );
         }
     }

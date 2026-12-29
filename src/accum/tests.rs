@@ -272,7 +272,7 @@ fn finite_lines() -> Vec<alloc::string::String> {
     for s in 0..20usize {
         let mut r = crate::rng::CommonStatsRng::new(s as u64, 0);
         let n = 2 + (s * 998) / 19;
-        let scale = 10f64.powf(-100.0 + 200.0 * u(&mut r));
+        let scale = libm::pow(10.0, -100.0 + 200.0 * u(&mut r));
         let x: Vec<f64> = (0..n)
             .map(|_| {
                 scale

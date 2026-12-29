@@ -11,7 +11,7 @@ use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
 use crate::htest::perm::{Null, f_err, t_err};
 use crate::htest::result::{
-    Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, upper_only,
+    Ci, EffectKind, EffectSize, Method, TestResult, analytic, effect, two_sided_only,
 };
 use crate::htest::scale::{scale_down, scale_exp};
 use crate::htest::steps::whole_steps;
@@ -137,9 +137,9 @@ impl Ols {
     ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] if `x.len() != n·p` or
-    /// `y.len() != n`; [`StatError::DomainError`] if `n·p` overflows `usize`,
-    /// for ±∞ in `x` or `y`, or when a column of `x` or `y` has a norm of
-    /// 2¹⁰²¹ (≈ 2.2e307) or more;
+    /// `y.len() != n`; [`StatError::NonFinite`] for ±∞ in `x` or `y`;
+    /// [`StatError::TooLarge`] if `n·p` overflows `usize` or a column of `x` or
+    /// `y` has a norm of 2¹⁰²¹ (≈ 2.2e307) or more;
     /// [`StatError::TooFewObservations`] when `n ≤ p`;
     /// [`StatError::RankDeficient`]` { column }` for the first column that is
     /// a linear combination of the earlier ones, by R's `lm` rule (the column
@@ -264,7 +264,7 @@ impl Ols {
     /// p of `side` from its own tail (`Greater`: the coefficient is above 0);
     /// two-sided it equals `p[j]`. More columns, `k` of them: the partial F
     /// `((RSS_Z − RSS)/k) / (RSS/(n − p))`, `df` = `k`, `df2` =
-    /// `Some(n − p)`, upper tail, `Greater` only. The drop `RSS_Z − RSS` is
+    /// `Some(n − p)`, upper tail, `TwoSided` only. The drop `RSS_Z − RSS` is
     /// `‖(I − QQ')X_tested b_tested‖²`, with `Q` an orthonormal basis of `Z`,
     /// the other columns, so a small F keeps its digits at large `n`: within
     /// 1e-12 of the exact value up to n = 100 000 on well-conditioned designs
@@ -291,10 +291,11 @@ impl Ols {
     ///
     /// # Errors
     /// [`StatError::DomainError`] when `tested` is empty, out of range or
-    /// repeats a column; for a side other than `Greater` with several
-    /// columns; under `Permutation`, when a tested column is constant (a row
-    /// shuffle leaves it unchanged, so every draw equals draw 0), or when
-    /// `n_perm` is 0 or above `u32::MAX` or its draws do not fit in memory.
+    /// repeats a column, and under `Permutation` when a tested column is
+    /// constant (a row shuffle leaves it unchanged, so every draw equals draw
+    /// 0) or `n_perm` is 0; [`StatError::Unsupported`] for a side other than
+    /// `TwoSided` with several columns; [`StatError::TooLarge`] when `n_perm` is
+    /// above `u32::MAX` or its draws do not fit in memory.
     pub fn test(
         &self,
         h: OlsH<'_>,
@@ -308,7 +309,7 @@ impl Ols {
         let (stat, df1, df2) = if k == 1 {
             (self.t[tested[0]], df, None)
         } else {
-            upper_only(side)?;
+            two_sided_only(side)?;
             let f = self.effect_norm(tested)?;
             (f * f * (df / k as f64), k as f64, Some(df))
         };
@@ -480,14 +481,14 @@ impl Ols {
     ///
     /// # Errors
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
-    /// [`StatError::DomainError`] when `h` does not name exactly one valid
-    /// column.
+    /// [`StatError::DomainError`] when `tested` is empty, out of range or
+    /// repeats a column; [`StatError::Unsupported`] when it names more than one.
     pub fn ci(&self, h: OlsH<'_>, level: f64) -> Result<Ci, StatError> {
         let OlsH::Columns(tested) = h;
         self.check(tested)?;
         check_level(level)?;
         let &[j] = tested else {
-            return Err(StatError::DomainError(
+            return Err(StatError::Unsupported(
                 "Ols::ci: a CI is for one column only",
             ));
         };
@@ -507,7 +508,7 @@ impl Ols {
     ///
     /// # Errors
     /// [`StatError::DomainError`] for an invalid `tested` (as
-    /// [`Ols::test`]) or any other kind.
+    /// [`Ols::test`]); [`StatError::Unsupported`] for any other kind.
     pub fn effect_size(&self, h: OlsH<'_>, kind: EffectKind) -> Result<EffectSize, StatError> {
         let OlsH::Columns(tested) = h;
         self.check(tested)?;

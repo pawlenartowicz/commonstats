@@ -1,5 +1,6 @@
 //! The Kolmogorov limit and the one-sample finite-n null distributions.
 use super::ks_table::{COEF, LEN, PIECES};
+use crate::accum::{Accumulator, simple::Sum};
 use crate::dd::{Dd, dd_add, dd_div, dd_mul, dd_neg, dd_sqrt, two_prod, two_sum};
 use crate::error::StatError;
 use crate::htest::gof::KsExact;
@@ -48,8 +49,9 @@ pub(in crate::htest) fn kolmogorov_limit_sf(z: f64) -> f64 {
 /// (1951) sum `d·Σ_j b(j; n, d + j/n)/(d + j/n)` over `d + j/n < 1`, with
 /// `b(j; n, p)` the binomial mass in Loader's saddle-point form (no `ln C(n,
 /// j)` cancellation). Every term is positive and the sum is compensated, so
-/// the tail is never `1 − cdf`. 1 for `d ≤ 0`, 0 for `d ≥ 1`. Cost
-/// O(n·(1 − d)) mass evaluations.
+/// the tail is never `1 − cdf`. 1 for `d ≤ 0`, 0 for `d ≥ 1`. With `w = n·d²`
+/// it costs at most `n·(1 − d)` mass evaluations, and fewer than
+/// `256·max(1, 2/w)` where `n·d > 40 + 2w`.
 pub(in crate::htest) fn smirnov_sf(n: usize, d: f64) -> f64 {
     if d.is_nan() {
         return f64::NAN;
@@ -61,8 +63,16 @@ pub(in crate::htest) fn smirnov_sf(n: usize, d: f64) -> f64 {
         return 0.0;
     }
     let nf = n as f64;
-    let (mut sum, mut comp) = (0.0, 0.0);
-    for j in 0..n {
+    // The terms are a smooth bump over `j/n`, and where `step > 1` the first is below e^(−40) of the
+    // sum, so the sum over every `step`-th of them, times `step`, is the same to rounding.
+    let w = nf * d * d;
+    let step = if nf * d > 40.0 + 2.0 * w {
+        ((nf / (128.0 * (2.0 / w).max(1.0))) as usize).max(1)
+    } else {
+        1
+    };
+    let mut sum = Sum::empty();
+    for j in (0..n).step_by(step) {
         let (jf, rest) = (j as f64, (n - j) as f64);
         let q = dd_div((jf, 0.0), (nf, 0.0));
         let (p, lo) = two_sum(d, q.0);
@@ -73,11 +83,9 @@ pub(in crate::htest) fn smirnov_sf(n: usize, d: f64) -> f64 {
         // the rounding of p alone would cost up to n·d·ε relative; first order in the lost bits.
         let slope = jf / p - rest / (1.0 - p);
         let mass = binom_mass(jf, rest, p) * (1.0 + slope * (lo + q.1));
-        let (s, e) = two_sum(sum, mass * (d / p));
-        sum = s;
-        comp += e;
+        sum.update(mass * (d / p));
     }
-    sum + comp
+    sum.finalize() * step as f64
 }
 
 /// `P(D_n ≥ d)`, the two-sided one-sample KS tail, with `w = n·d²`:
@@ -89,9 +97,10 @@ pub(in crate::htest) fn smirnov_sf(n: usize, d: f64) -> f64 {
 /// - `w ≥ 6`: `2·P(D⁺ ≥ d)` (Miller). Its excess over the exact tail,
 ///   `P(D⁺ ≥ d, D⁻ ≥ d)`, is under 2.3e-16 relative from `w = 6`.
 /// - `Auto` with `n ≥ N_TABLE` and `w < W_TABLE`: [`table_sf`].
-/// - Otherwise, if `exact` asks for it (`Auto`: `k = ⌈n·d⌉ ≤ 100`),
-///   [`durbin_sf`]; `Always` above `k = DURBIN_MAX_K` is a `DomainError`.
-/// - Otherwise [`kolmogorov_approx_sf`].
+/// - `Auto` with `n ≥ N_GAP` and `w ≥ W_TABLE`: [`gap_sf`].
+/// - `Never`: [`kolmogorov_approx_sf`].
+/// - Otherwise [`durbin_sf`]; `Always` above `k = ⌈n·d⌉ = DURBIN_MAX_K` is
+///   `TooLarge`.
 pub(in crate::htest) fn kolmogorov_sf(n: usize, d: f64, exact: KsExact) -> Result<f64, StatError> {
     if d.is_nan() {
         return Ok(f64::NAN);
@@ -119,23 +128,38 @@ pub(in crate::htest) fn kolmogorov_sf(n: usize, d: f64, exact: KsExact) -> Resul
     if nd * d >= 6.0 {
         return Ok(2.0 * smirnov_sf(n, d));
     }
-    if exact == KsExact::Auto && n >= N_TABLE && nd * d < W_TABLE {
-        return Ok(table_sf(n, d));
-    }
-    let use_exact = match exact {
-        KsExact::Always => true,
-        KsExact::Never => false,
-        KsExact::Auto => math::ceil(nd) <= 100.0,
-    };
-    if !use_exact {
-        return Ok(kolmogorov_approx_sf(n, d));
-    }
-    if math::ceil(nd) > DURBIN_MAX_K {
-        return Err(StatError::DomainError(
+    match exact {
+        KsExact::Auto if n >= N_TABLE && nd * d < W_TABLE => Ok(table_sf(n, d)),
+        KsExact::Auto if n >= N_GAP => Ok(gap_sf(n, d)),
+        KsExact::Never => Ok(kolmogorov_approx_sf(n, d)),
+        _ if math::ceil(nd) > DURBIN_MAX_K => Err(StatError::TooLarge(
             "KsExact::Always: Durbin's matrix would pass about 1000 × 1000; use Auto or Never",
-        ));
+        )),
+        _ => Ok(durbin_sf(n, d)),
     }
-    Ok(durbin_sf(n, d))
+}
+
+/// From this n on, `gap_sf` covers `W_TABLE ≤ w < 6`.
+const N_GAP: usize = 40;
+
+/// What `kolmogorov_approx_sf` lacks, over `2·exp(−8w)`, the size of its first term left out: row `i`
+/// is a polynomial in `w`, times `n^(−(4 + i)/2)`. Fitted by `scripts/gen_ks_gap.py`; the tail is `e^{6w}`
+/// times larger.
+const GAP: [[f64; 4]; 5] = [
+    [1.2956505e4, -1.1543737e4, 3.7143734e3, -4.5901684e2],
+    [-3.1330885e5, 2.561252e5, -7.1742245e4, 7.1083366e3],
+    [1.3662991e6, -8.7336907e5, 1.5618178e5, -4.5870511e3],
+    [4.8865268e6, -5.7628484e6, 2.1853464e6, -2.7250535e5],
+    [-2.795884e7, 2.6316611e7, -8.3663931e6, 9.0061147e5],
+];
+
+/// `P(D_n ≥ d)` for `n ≥ N_GAP`, `W_TABLE ≤ w < 6`, within 2.0e-15 relative of [`durbin_sf`] on 50,480
+/// points, n = 40 to 40,000.
+fn gap_sf(n: usize, d: f64) -> f64 {
+    let (w, s) = (n as f64 * d * d, 1.0 / math::sqrt(n as f64));
+    let poly = |x: f64, c: &[f64]| c.iter().rev().fold(0.0, |sum, a| sum * x + a);
+    let gap = poly(s, &GAP.map(|c| poly(w, &c))) * s * s * s * s;
+    kolmogorov_approx_sf(n, d) + 2.0 * math::exp(-8.0 * w) * gap
 }
 
 /// `table_sf` starts at this n: the series lengths in `ks_table` are cut for
@@ -552,21 +576,21 @@ mod tests {
         assert_eq!(kolmogorov_sf(usize::MAX, d, KsExact::Auto), Ok(1.0));
     }
 
-    // Outside the table `Auto` takes the matrix up to ⌈n·d⌉ = 100 and the
-    // approximation above: the last n below it, and w = 3.7 at n = 2000 and
-    // 3000 (n·d = 86 and 105).
+    // Outside the table `Auto` takes the matrix below `N_GAP` and `gap_sf` from there on.
     #[test]
     fn auto_outside_the_table() {
-        for (n, w, method) in [
-            (11, 1.0, KsExact::Always),
-            (2_000, 3.701, KsExact::Always),
-            (3_000, 3.701, KsExact::Never),
-        ] {
-            assert_eq!(
-                ks(n, w, KsExact::Auto),
-                ks(n, w, method),
-                "n = {n}, w = {w}"
-            );
+        for (n, w) in [(11, 1.0), (39, 3.701)] {
+            assert_eq!(ks(n, w, KsExact::Auto), ks(n, w, KsExact::Always));
+        }
+        for n in [40, 43, 50, 60, 100, 145, 176, 300, 1000, 2000, 3000] {
+            for i in 0..23 {
+                let w = 3.701 + 0.1 * i as f64;
+                let (auto, want) = (ks(n, w, KsExact::Auto), ks(n, w, KsExact::Always));
+                assert!(
+                    (auto - want).abs() <= 1e-14 * want,
+                    "n = {n}, w = {w}: {auto:e} vs {want:e}"
+                );
+            }
         }
         assert_ne!(
             ks(3_000, 3.701, KsExact::Always),
@@ -574,14 +598,14 @@ mod tests {
         );
     }
 
-    // From n·d = 0.9 to w = 4.2 (or d = ½) in steps of 0.1%: over n·d = 1,
-    // every piece and w = 3.7.
+    // From n·d = 0.9 to w = 6.2 (or d = ½) in steps of 0.1%: over n·d = 1,
+    // every piece, w = 3.7 and w = 6.
     #[test]
     fn auto_never_rises_with_d() {
-        for n in [12, 20, 400, 3_000] {
+        for n in [12, 20, 40, 400, 3_000] {
             let nf = n as f64;
             let (mut d, mut before) = (0.9 / nf, 1.0);
-            while d < 0.5 && nf * d * d < 4.2 {
+            while d < 0.5 && nf * d * d < 6.2 {
                 let p = kolmogorov_sf(n, d, KsExact::Auto).unwrap();
                 assert!(p <= before, "n = {n}, d = {d}: {p:e} after {before:e}");
                 (d, before) = (d * 1.001, p);

@@ -10,8 +10,8 @@ use commonstats::error::StatError;
 use commonstats::resample::{NullDist, Scheme, draw_permutation, draw_sign_flips, run_serial};
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Counts, CountsH, Groups, GroupsH, Method, OneSample,
-    OneSampleH, Proportion, ProportionH, RankMethod, Sidedness, Table, TableH, TestResult,
-    TwoSample, TwoSampleH, VarAssumption,
+    OneSampleH, Proportion, ProportionH, ProportionMethod, RankMethod, Sidedness, Table, TableH,
+    TableMethod, TestResult, TwoSample, TwoSampleH, VarAssumption,
 };
 use serde::Deserialize;
 
@@ -151,11 +151,15 @@ fn run(c: &Case) -> (TestResult, TestResult) {
         "table" => {
             let t: Vec<&[f64]> = c.table.iter().map(Vec::as_slice).collect();
             let f = Table::fit(&t).unwrap();
-            both(&|m| f.test(TableH::Independence, s, m).unwrap())
+            both(&|m| f.test(CHISQ, s, m).unwrap())
         }
         other => panic!("unknown test {other}"),
     }
 }
+
+const CHISQ: TableH = TableH::Independence {
+    method: TableMethod::ChiSq,
+};
 
 #[test]
 fn published_draws_match_the_replayed_stream() {
@@ -216,7 +220,7 @@ fn permutation_p_matches_the_replay() {
         assert!(an.perm.is_none());
     }
     // 4 sign-flip fits × 3 sides, 3 two-sample × 3, correlation × 3, 2 ANOVA
-    // and 4 tables × Greater, 2 rank-sum samples × 3, 2 Brunner–Munzel × 3,
+    // and 4 tables × TwoSided, 2 rank-sum samples × 3, 2 Brunner–Munzel × 3,
     // 1 KS × 3, 2 samples under Spearman and under Kendall × 3.
     assert_eq!(f.cases.len(), 57);
 }
@@ -326,35 +330,47 @@ fn run_serial_equals_a_test_with_one_more_draw() {
 #[test]
 fn permutation_errors() {
     let dom = |r: Result<TestResult, StatError>| matches!(r, Err(StatError::DomainError(_)));
+    let unsupported =
+        |r: Result<TestResult, StatError>| matches!(r, Err(StatError::Unsupported(_)));
     let x = [0.3, -1.2, 0.8, 2.1, -0.4];
     let one = OneSample::fit(&x).unwrap();
     let h = OneSampleH::Mean { mu0: 0.0 };
-    for n_perm in [0, u64::from(u32::MAX) + 1] {
-        let m = Method::Permutation { n_perm, seed: 1 };
-        assert!(dom(one.test(h, Sidedness::TwoSided, m)), "n_perm {n_perm}");
-    }
+    let m = Method::Permutation { n_perm: 0, seed: 1 };
+    assert!(dom(one.test(h, Sidedness::TwoSided, m)));
+    let m = Method::Permutation {
+        n_perm: u64::from(u32::MAX) + 1,
+        seed: 1,
+    };
+    let r = one.test(h, Sidedness::TwoSided, m);
+    assert!(matches!(r, Err(StatError::TooLarge(_))), "{r:?}");
     let m = Method::Permutation {
         n_perm: 100,
         seed: 1,
     };
     let two = TwoSample::fit(&x, &[1.0, 2.0, 0.5]).unwrap();
-    assert!(dom(two.test(TwoSampleH::Var, Sidedness::TwoSided, m)));
+    assert!(unsupported(two.test(
+        TwoSampleH::Var,
+        Sidedness::TwoSided,
+        m
+    )));
     let counts = Counts::fit(&[3.0, 5.0, 2.0]).unwrap();
     let gof = CountsH::Gof {
         expected: &[4.0, 4.0, 2.0],
     };
-    assert!(dom(counts.test(gof, Sidedness::Greater, m)));
+    assert!(unsupported(counts.test(gof, Sidedness::Greater, m)));
     let prop = Proportion::fit(3, 10).unwrap();
-    assert!(dom(prop.test(
-        ProportionH::Rate { p0: 0.5 },
+    assert!(unsupported(prop.test(
+        ProportionH::Rate {
+            p0: 0.5,
+            method: ProportionMethod::Exact
+        },
         Sidedness::TwoSided,
         m
     )));
     for bad in [-1.0, 2.5, f64::NAN, f64::INFINITY] {
         let t: [&[f64]; 2] = [&[3.0, bad], &[1.0, 4.0]];
         // Negative and non-finite counts fail at `fit`, a fractional one at `test`.
-        let r = Table::fit(&t)
-            .and_then(|table| table.test(TableH::Independence, Sidedness::Greater, m));
+        let r = Table::fit(&t).and_then(|table| table.test(CHISQ, Sidedness::TwoSided, m));
         assert!(dom(r), "count {bad}");
     }
 }

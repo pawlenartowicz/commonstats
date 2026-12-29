@@ -1,8 +1,8 @@
 //! Replays the reference points in `tests/fixtures/accuracy_*.json`: a fixed
 //! sample of reference values correct to about 1 ulp of f64, up to 2,000 per
 //! function spread evenly over its input regimes, and in `accuracy_extra.json`
-//! the functions the sample has no rows for (`logsumexp`, `logit`, `logistic` and the moments, from
-//! `scripts/gen_accuracy_extra.py`). Each truth is the answer at the exact input,
+//! what the sample has no rows for (`logsumexp`, `logit`, `logistic`, the moments, `loc_scale` and the
+//! log-normal at `μ ≠ 0`, from `scripts/gen_accuracy_extra.py`). Each truth is the answer at the exact input,
 //! and `x` is that input rounded to f64; `k` covers the difference. A float
 //! passes when its relative error `|got − truth| / max(|truth|, 2⁻¹⁰²²)` is at
 //! most 1e-14, or at most 1e-12 with

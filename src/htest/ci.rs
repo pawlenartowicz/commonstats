@@ -3,7 +3,7 @@
 use crate::error::StatError;
 use crate::math;
 use crate::special::student;
-use crate::special::{erfc_inv, inv_beta_reg};
+use crate::special::{erf_inv, inv_beta_reg};
 
 /// Reject a confidence `level` outside the open interval (0, 1).
 pub(crate) fn check_level(level: f64) -> Result<(), StatError> {
@@ -26,16 +26,17 @@ pub(crate) fn t_crit(level: f64, df: f64) -> f64 {
     })
 }
 
-/// Two-sided normal critical value z_{1-α/2} = √2 · erfc_inv(1-level).
-/// e.g. level 0.95 → √2·erfc_inv(0.05) = 1.95996 (pinned in the proportion-CI test).
+/// Two-sided normal critical value z_{1-α/2} = √2 · erf_inv(level), so a tiny
+/// level is not lost in 1-level.
+/// e.g. level 0.95 → 1.95996 (scipy norm.ppf(0.975)).
 pub(crate) fn z_crit(level: f64) -> f64 {
-    core::f64::consts::SQRT_2 * erfc_inv(1.0 - level)
+    core::f64::consts::SQRT_2 * erf_inv(level)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::error::StatError;
-    use crate::htest::{OneSample, OneSampleH, Proportion, ProportionH};
+    use crate::htest::{OneSample, OneSampleH};
     #[test]
     fn level_outside_open_interval_errors() {
         let f = OneSample::fit(&[1., 2., 3., 4., 5.]).unwrap();
@@ -48,23 +49,5 @@ mod tests {
                 "level {level} accepted"
             );
         }
-    }
-    #[test]
-    fn proportion_ci_known() {
-        // Wald 95% for p̂=0.4, n=100: p̂ ± 1.959964·√(p̂q̂/n) (scipy norm.ppf(0.975)).
-        let ci = Proportion::fit(40, 100)
-            .unwrap()
-            .ci(ProportionH::Rate { p0: 0.5 }, 0.95)
-            .unwrap();
-        assert!(
-            (ci.lower - 0.3039817664728938).abs() < 1e-9,
-            "lower {}",
-            ci.lower
-        );
-        assert!(
-            (ci.upper - 0.4960182335271062).abs() < 1e-9,
-            "upper {}",
-            ci.upper
-        );
     }
 }

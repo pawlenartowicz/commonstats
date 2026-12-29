@@ -9,16 +9,18 @@ use crate::math;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-/// `DomainError` unless `1 ≤ n_perm ≤ u32::MAX` and the `n` shuffled units fit
-/// the `u32` indices of the draws.
+/// `DomainError` for `n_perm = 0`; `TooLarge` for `n_perm` above `u32::MAX` or
+/// `n` shuffled units past the `u32` indices of the draws.
 pub(crate) fn check(n_perm: u64, n: u64) -> Result<(), StatError> {
-    if n_perm == 0 || n_perm > u64::from(u32::MAX) {
-        return Err(StatError::DomainError(
-            "permutation: n_perm must be in 1..=u32::MAX",
-        ));
+    const RANGE: &str = "permutation: n_perm must be in 1..=u32::MAX";
+    if n_perm == 0 {
+        return Err(StatError::DomainError(RANGE));
+    }
+    if n_perm > u64::from(u32::MAX) {
+        return Err(StatError::TooLarge(RANGE));
     }
     if u32::try_from(n).is_err() {
-        return Err(StatError::DomainError(
+        return Err(StatError::TooLarge(
             "permutation: more than u32::MAX units to shuffle",
         ));
     }
@@ -109,7 +111,7 @@ impl Null {
         let reserved = || {
             let mut v = Vec::new();
             v.try_reserve_exact(b as usize).map_err(|_| {
-                StatError::DomainError("permutation: n_perm draws do not fit in memory")
+                StatError::TooLarge("permutation: n_perm draws do not fit in memory")
             })?;
             Ok(v)
         };
@@ -213,7 +215,7 @@ fn share_err(b: f64, u: f64, eta: f64, direct: f64) -> f64 {
 /// p = NaN. Failed draws are counted in `PermInfo::failed` and enter `null_max`
 /// as +∞.
 ///
-/// `DomainError` when the `b` values of the null and their errors cannot be
+/// `TooLarge` when the `b` values of the null and their errors cannot be
 /// reserved: on wasm32 above about 2²⁷ draws, and wherever the allocator
 /// refuses.
 pub(crate) fn result(
@@ -275,7 +277,7 @@ mod tests {
     use crate::htest::TestResult;
     use crate::htest::{
         Bivariate, BivariateH, CorMethod, Groups, GroupsH, Method, OneSample, OneSampleH,
-        RankMethod, Table, TableH, TwoSample, TwoSampleH, VarAssumption,
+        RankMethod, Table, TableH, TableMethod, TwoSample, TwoSampleH, VarAssumption,
     };
     use crate::resample::min_p_value;
     use crate::{Sidedness, StatError, math};
@@ -339,7 +341,7 @@ mod tests {
         let groups = Groups::fit(&[&a[..3], &b, &a[3..]])?;
         checks.push((
             first(groups.shuffle_stat(1)),
-            groups.test(GroupsH::Omnibus, up, an)?,
+            groups.test(GroupsH::Omnibus, Sidedness::TwoSided, an)?,
         ));
         for method in [CorMethod::Pearson, CorMethod::Spearman, CorMethod::Kendall] {
             let cor = Bivariate::fit(&a, &b[..8], method)?;
@@ -351,7 +353,13 @@ mod tests {
         let table = Table::fit(&[&[7.0, 2.0, 3.0], &[2.0, 9.0, 4.0]])?;
         checks.push((
             first(table.shuffle_stat(1)),
-            table.test(TableH::Independence, up, an)?,
+            table.test(
+                TableH::Independence {
+                    method: TableMethod::ChiSq,
+                },
+                Sidedness::TwoSided,
+                an,
+            )?,
         ));
 
         for (i, (t0, r)) in checks.iter().enumerate() {

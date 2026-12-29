@@ -1035,7 +1035,7 @@
 0.5241815783584235
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 6,
 "n_draws": 2000,
@@ -1070,7 +1070,7 @@
 3.5887656789611238
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 7,
 "n_draws": 2000,
@@ -1094,7 +1094,7 @@
 2
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 9,
 "n_draws": 2000,
@@ -1116,7 +1116,7 @@
 6
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 10,
 "n_draws": 2000,
@@ -1138,7 +1138,7 @@
 5150
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 12,
 "n_draws": 2000,
@@ -1167,7 +1167,7 @@
 2
 ]
 ],
-"side": "greater",
+"side": "two_sided",
 "n_perm": 2000,
 "seed": 13,
 "n_draws": 2000,

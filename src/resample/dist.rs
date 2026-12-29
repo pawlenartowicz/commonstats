@@ -96,7 +96,7 @@ impl Mergeable for NullDist {
     /// An unconfigured [`NullDist::empty`] on either side is absorbed.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] if both are configured with a different
+    /// [`StatError::MergeMismatch`] if both are configured with a different
     /// `observed` value (compared bitwise, so NaN matches NaN), `side` or
     /// rounding error.
     fn merge(&mut self, o: &Self) -> Result<(), StatError> {
@@ -110,8 +110,8 @@ impl Mergeable for NullDist {
                 || self.side != o.side
                 || self.err != o.err)
         {
-            return Err(StatError::DomainError(
-                "merge: null distributions with different observed value, side or rounding error",
+            return Err(StatError::MergeMismatch(
+                "null distributions with different observed value, side or rounding error",
             ));
         }
         self.draws.extend_from_slice(&o.draws);
@@ -204,13 +204,13 @@ impl Mergeable for BootDist {
     /// An unconfigured [`BootDist::empty`] on either side is absorbed.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] if both are configured with different `level`.
+    /// [`StatError::MergeMismatch`] if both are configured with different `level`.
     fn merge(&mut self, o: &Self) -> Result<(), StatError> {
         if self.level.is_nan() {
             self.level = o.level;
         } else if !o.level.is_nan() && self.level != o.level {
-            return Err(StatError::DomainError(
-                "merge: bootstrap distributions with different levels",
+            return Err(StatError::MergeMismatch(
+                "bootstrap distributions with different levels",
             ));
         }
         // `finalize` sorts, so the merge order does not matter.
@@ -241,8 +241,7 @@ impl Accumulator for BootDist {
                 level: self.level,
             };
         }
-        let mut sorted = self.stats.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sorted = crate::math::sorted_total(&self.stats);
         let alpha = 1.0 - self.level;
         Ci {
             lower: quantile_sorted(&sorted, alpha / 2.0),
@@ -320,7 +319,7 @@ mod tests {
         }
         let plain = NullDist::new(1.0, Sidedness::Greater);
         for other in [with(1e-8).unwrap(), plain] {
-            assert!(matches!(d.merge(&other), Err(StatError::DomainError(_))));
+            assert!(matches!(d.merge(&other), Err(StatError::MergeMismatch(_))));
         }
         let mut all = NullDist::empty();
         all.merge(&d).unwrap();

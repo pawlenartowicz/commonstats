@@ -107,6 +107,34 @@ pub use descriptive::{
 pub use htest::{
     Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Gof, GofH,
     Group, Groups, GroupsH, KsExact, Logistic, LogisticH, Method, Ols, OlsH, OneSample, OneSampleH,
-    PermInfo, Proportion, ProportionH, RankMethod, Table, TableH, TestResult, TwoSample,
-    TwoSampleH, VarAssumption, p_adjust_bh,
+    PermInfo, Proportion, ProportionH, ProportionMethod, RankMethod, Table, TableH, TableMethod,
+    TestResult, TwoSample, TwoSampleH, VarAssumption, p_adjust_bh,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::density::{Bandwidth, Bins, Kernel, Norm, Rule};
+    use crate::transform::{Infinities, Ties};
+
+    /// The usual choice of every option type; changing one changes results.
+    #[test]
+    fn defaults() {
+        assert_eq!(Sidedness::default(), Sidedness::TwoSided);
+        assert_eq!(Method::default(), Method::Analytic);
+        assert_eq!(EffectKind::default(), EffectKind::Default);
+        assert_eq!(TableMethod::default(), TableMethod::Auto);
+        assert_eq!(ProportionMethod::default(), ProportionMethod::Exact);
+        assert_eq!(VarAssumption::default(), VarAssumption::Welch);
+        assert_eq!(RankMethod::default(), RankMethod::Auto);
+        assert_eq!(KsExact::default(), KsExact::Auto);
+        assert_eq!(CorMethod::default(), CorMethod::Pearson);
+        assert_eq!(Ddof::default(), Ddof::Sample);
+        assert_eq!(Ties::default(), Ties::Average);
+        assert_eq!(Infinities::default(), Infinities::AsExtremes);
+        assert_eq!(Kernel::default(), Kernel::Gaussian);
+        assert_eq!(Bandwidth::default(), Bandwidth::Scott);
+        assert_eq!(Bins::default(), Bins::Rule(Rule::Sturges));
+        assert_eq!(Norm::default(), Norm::Count);
+    }
+}

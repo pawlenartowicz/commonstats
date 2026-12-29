@@ -591,13 +591,23 @@ fn edge_cases() {
     let few = |needed, got| StatError::TooFewObservations { needed, got };
     for m in RANKED {
         let fit = |a: &[f64], b: &[f64]| Bivariate::fit(a, b, m).map(drop);
-        assert_eq!(fit(&[1.0, 2.0], &[2.0, 1.0]), Err(few(3, 2)));
-        assert_eq!(fit(&[], &[]), Err(few(3, 0)));
+        // Spearman's t has n − 2 df; Kendall's S needs only a pair of pairs.
+        let least = if m == CorMethod::Kendall { 2 } else { 3 };
+        let (short, back) = (&up[..least - 1], &up[1..least]);
+        assert_eq!(fit(short, back), Err(few(least, least - 1)));
+        assert_eq!(fit(&[], &[]), Err(few(least, 0)));
         let e = StatError::MismatchedLengths { a: 5, b: 4 };
         assert_eq!(fit(&up, &up[..4]), Err(e));
         // The smallest sample: 3! orders.
         for (side, p) in SIDES.into_iter().zip([1.0, 1.0 / 6.0, 1.0 / 3.0]) {
             assert_eq!(test(&up[..3], &up[1..4], m, side, AN).p_value, p);
+        }
+        // R cor.test(1:2, 3:4, method = "kendall").
+        if m == CorMethod::Kendall {
+            for (side, p) in SIDES.into_iter().zip([1.0, 0.5, 1.0]) {
+                let r = test(&up[..2], &up[2..4], m, side, AN);
+                assert_eq!((r.statistic, r.p_value), (1.0, p));
+            }
         }
         // ±∞ is the largest or smallest value.
         let (a, b) = ([3.0, -inf, 0.5, inf], [inf, 2.0, -inf, 7.0]);
@@ -663,7 +673,7 @@ fn edge_cases() {
     );
     assert!(matches!(
         ci(5, CorMethod::Kendall, 0.95),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
 }
 

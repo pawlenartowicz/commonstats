@@ -11,9 +11,11 @@ mod solve;
 pub use beta::inv_beta_reg;
 pub use normal::{erf_inv, erfc_inv};
 
+pub(crate) use beta::inv_beta_reg_upper;
 pub(crate) use normal::norm_quantile;
+pub(crate) use solve::bracketed_newton;
 #[cfg(feature = "dist")]
 pub(crate) use {
-    beta::{as109_seed, beta_root, inv_beta_reg_upper, inv_beta_reg_with},
-    solve::{bracketed_newton, cut_ln_mass, polish_root},
+    beta::{as109_seed, beta_root, inv_beta_reg_with},
+    solve::{cut_ln_mass, polish_root},
 };

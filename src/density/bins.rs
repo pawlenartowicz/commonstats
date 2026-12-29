@@ -1,5 +1,4 @@
 //! Histograms with a bin rule, a width or given edges ([`histogram`]).
-use crate::accum;
 use crate::accum::simple::MinMax;
 use crate::accum::{Accumulator, HistResult, Histogram, from_slice};
 use crate::descriptive;
@@ -27,6 +26,13 @@ pub enum Bins {
     Rule(Rule),
 }
 
+/// `Bins::Rule` with the default rule.
+impl Default for Bins {
+    fn default() -> Bins {
+        Bins::Rule(Rule::default())
+    }
+}
+
 /// Automatic bin-count rule for [`histogram`].
 ///
 /// The formulas are those of `numpy.histogram_bin_edges` with the same rule
@@ -36,10 +42,11 @@ pub enum Bins {
 /// squares leave f64, NumPy's Scott count does not follow the formula.
 /// n = non-NaN observation count; sd = population std dev (ddof=0);
 /// IQR = type-7 interquartile range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Rule {
     /// Sturges (1926): k = ⌈log₂ n⌉ + 1. Good for near-Normal, small n.
+    #[default]
     Sturges,
     /// Scott (1979): w = (24√π/n)^(1/3)·sd ≈ 3.49·sd·n^(−1/3), k = ⌈range/w⌉;
     /// 1 bin when sd = 0 (possible with min ≠ max when the sd underflows).
@@ -54,10 +61,11 @@ pub enum Rule {
 }
 
 /// Normalization applied to bin counts by [`HistResult::values`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Norm {
     /// Raw counts (integers stored as f64).
+    #[default]
     Count,
     /// Probability density: count / (n_in · bin_width), `n_in` the count inside
     /// the bins. Matches numpy `density=True`.
@@ -93,15 +101,18 @@ pub enum Norm {
 ///
 /// # Errors
 /// - `EmptyInput` — `xs` is empty.
-/// - `DomainError` — min == max (single-point cloud, can't form bins), or every
-///   value is NaN (no range), except on the `Edges` path.
+/// - `DomainError` — min == max (single-point cloud, can't form bins), except on
+///   the `Edges` path.
+/// - `NonFinite` — every value is NaN, or `xs` holds ±∞ (no range), except on
+///   the `Edges` path.
 /// - `DomainError` — `Fixed(0)`.
-/// - `DomainError` — the bin count passes `MAX_BINS` (1e7; e.g. `Fixed(1 << 31)`, a
-///   tiny `Width`, or a rule whose bin width is vanishingly small), or the range is
-///   too narrow for distinct bin edges (see `Histogram::new`).
+/// - `TooLarge` — the bin count passes `MAX_BINS` (1e7; e.g. `Fixed(1 << 31)`, a
+///   tiny `Width`, or a rule whose bin width is vanishingly small).
+/// - `DomainError` — the range is too narrow for distinct bin edges (see
+///   `Histogram::new`).
 /// - `DomainError` — `Width(w)` where w ≤ 0 or not finite.
-/// - `DomainError` — `hi − lo` is not finite (`±∞` in `xs`, or a span past
-///   `f64::MAX`), except on the `Edges` path.
+/// - `DomainError` — `hi − lo` of finite `xs` is past `f64::MAX`, except on the
+///   `Edges` path.
 /// - `DomainError` — `Width(w)` whose last edge `lo + n_bins·w` overflows f64.
 /// - `DomainError` — `Edges` with fewer than 2 edges or not strictly increasing.
 ///
@@ -125,7 +136,7 @@ pub fn histogram(xs: &[f64], bins: Bins) -> Result<HistResult, StatError> {
 
     let finite: Vec<f64> = xs.iter().copied().filter(|x| !x.is_nan()).collect();
     if finite.is_empty() {
-        return Err(StatError::DomainError(
+        return Err(StatError::NonFinite(
             "histogram: every value is NaN, no range for the bins",
         ));
     }
@@ -140,6 +151,9 @@ pub fn histogram(xs: &[f64], bins: Bins) -> Result<HistResult, StatError> {
     }
 
     // ±∞ in the data or a span past f64::MAX leaves no finite bin width.
+    if lo.is_infinite() || hi.is_infinite() {
+        return Err(StatError::NonFinite("histogram: data range is not finite"));
+    }
     if !(hi - lo).is_finite() {
         return Err(StatError::DomainError(
             "histogram: data range is not finite",
@@ -198,10 +212,8 @@ fn rule_bin_count(finite: &[f64], rule: Rule, range: f64) -> Result<usize, StatE
         }
         Rule::FreedmanDiaconis => {
             // w = 2 * IQR * n^(-1/3); a zero width gives 1 bin, as numpy does.
-            let mut sorted = finite.to_vec();
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let q1 = accum::quantile_sorted(&sorted, 0.25);
-            let q3 = accum::quantile_sorted(&sorted, 0.75);
+            let q1 = descriptive::quantile(finite, 0.25)?;
+            let q3 = descriptive::quantile(finite, 0.75)?;
             let iqr = q3 - q1;
             if iqr == 0.0 {
                 return Ok(1);
@@ -351,36 +363,38 @@ mod tests {
     fn hist_bin_count_too_large() {
         assert!(matches!(
             histogram(&[0.0, 1.0], Bins::Width(1e-300)).unwrap_err(),
-            StatError::DomainError(_)
+            StatError::TooLarge(_)
         ));
         assert!(matches!(
             histogram(&[0.0, 1.0], Bins::Fixed(usize::MAX)).unwrap_err(),
-            StatError::DomainError(_)
+            StatError::TooLarge(_)
         ));
         let xs = &[0.0, 1.0, 1.0, 1.0 + 2.2e-16, 1.0, 1e300];
         assert!(matches!(
             histogram(xs, Bins::Rule(Rule::FreedmanDiaconis)).unwrap_err(),
-            StatError::DomainError(_)
+            StatError::TooLarge(_)
         ));
     }
 
     #[test]
     fn hist_non_finite_range() {
-        for xs in [
+        let inf = [
             &[0.0, 1.0, f64::INFINITY][..],
             &[f64::NEG_INFINITY, 0.0, 1.0],
-            &[-1.7e308, 1.7e308],
-        ] {
+            &[f64::NAN, f64::NAN],
+        ];
+        for xs in inf.into_iter().chain([&[-1.7e308, 1.7e308][..]]) {
             for bins in [
                 Bins::Fixed(2),
                 Bins::Width(1.0),
                 Bins::Rule(Rule::Sturges),
                 Bins::Rule(Rule::Scott),
             ] {
-                assert!(matches!(
-                    histogram(xs, bins).unwrap_err(),
-                    StatError::DomainError(_)
-                ));
+                let e = histogram(xs, bins).unwrap_err();
+                match xs.iter().all(|x| x.is_finite()) {
+                    true => assert!(matches!(e, StatError::DomainError(_))),
+                    false => assert!(matches!(e, StatError::NonFinite(_))),
+                }
             }
         }
         assert!(matches!(

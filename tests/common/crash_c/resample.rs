@@ -159,7 +159,7 @@ pub(super) fn resample_fam(c: &mut Ctx) {
         format!("gen_resample_indices(Scheme::Permutation, {too_big}, 1, 1, &mut [0u32; 4])"),
         || gen_resample_indices(Scheme::Permutation, too_big, 1, 1, &mut [0u32; 4]),
         |r| {
-            (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}, documented DomainError"))
+            (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}, documented TooLarge"))
         },
     );
     cl(
@@ -167,7 +167,7 @@ pub(super) fn resample_fam(c: &mut Ctx) {
         format!("draw_permutation({too_big}, 1, 1, &mut [0u32; 4])"),
         || draw_permutation(too_big, 1, 1, &mut [0u32; 4]),
         |r| {
-            (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}, documented DomainError"))
+            (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}, documented TooLarge"))
         },
     );
     cl(
@@ -257,7 +257,7 @@ pub(super) fn resample_fam(c: &mut Ctx) {
                 &mut NullDist::new(0.0, Sidedness::Greater),
             )
         },
-        |r| (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}")),
+        |r| (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}")),
     );
 
     // NullDist

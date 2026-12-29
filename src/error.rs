@@ -27,8 +27,22 @@ pub enum StatError {
     },
     /// No usable (non-NaN) observations remained after dropping NaN (Omit).
     AllNaN,
-    /// Input violated a structural precondition; the message names it.
+    /// A parameter or data value outside its domain, or input of the wrong
+    /// shape; the message names it.
     DomainError(&'static str),
+    /// The hypothesis has no such thing, whatever the data are: a confidence
+    /// interval, an effect size of this kind, a permutation scheme or this
+    /// side. The message names it.
+    Unsupported(&'static str),
+    /// The data or a matrix hold NaN or ±∞ where the function cannot take it;
+    /// the message names where.
+    NonFinite(&'static str),
+    /// A valid request past a size, memory or cost limit of the crate, or an
+    /// answer past the range of its integer type; the message names it.
+    TooLarge(&'static str),
+    /// `merge` of two accumulators with different settings; the message names
+    /// the setting.
+    MergeMismatch(&'static str),
     /// A probability or confidence-level argument fell outside its valid range.
     ProbabilityOutOfRange(f64),
     /// A matrix column is a linear combination of the columns before it
@@ -63,6 +77,10 @@ impl fmt::Display for StatError {
             StatError::MismatchedLengths { a, b } => write!(f, "mismatched lengths: {a} vs {b}"),
             StatError::AllNaN => write!(f, "no usable (non-NaN) observations"),
             StatError::DomainError(m) => write!(f, "domain error: {m}"),
+            StatError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            StatError::NonFinite(m) => write!(f, "non-finite value: {m}"),
+            StatError::TooLarge(m) => write!(f, "too large: {m}"),
+            StatError::MergeMismatch(m) => write!(f, "cannot merge: {m}"),
             // No interval: some callers also reject 0, 1 or both.
             StatError::ProbabilityOutOfRange(p) => write!(
                 f,
@@ -101,6 +119,15 @@ mod tests {
     #[test]
     fn display_is_human_readable() {
         assert_eq!(StatError::EmptyInput.to_string(), "input slice is empty");
+        for (e, text) in [
+            (StatError::DomainError("m"), "domain error: m"),
+            (StatError::Unsupported("m"), "unsupported: m"),
+            (StatError::NonFinite("m"), "non-finite value: m"),
+            (StatError::TooLarge("m"), "too large: m"),
+            (StatError::MergeMismatch("m"), "cannot merge: m"),
+        ] {
+            assert_eq!(e.to_string(), text);
+        }
         assert_eq!(
             StatError::TooFewObservations { needed: 2, got: 1 }.to_string(),
             "too few observations, groups or table rows: need at least 2, got 1",

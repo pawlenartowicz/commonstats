@@ -19,7 +19,7 @@ use crate::math;
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if `a.len() != n²`;
-/// [`StatError::DomainError`] if `n²` overflows `usize`;
+/// [`StatError::TooLarge`] if `n²` overflows `usize`;
 /// [`StatError::NotPositiveDefinite`]` { column: j }` when pivot `j` is not
 /// a finite number `> 0`; `a` is then partly overwritten.
 ///
@@ -66,8 +66,8 @@ pub fn cholesky(a: &mut [f64], n: usize) -> Result<(), StatError> {
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if `l.len() != n²` or `x.len() != n`;
-/// [`StatError::DomainError`] if `n²` overflows `usize` or `L` has a 0 on its
-/// diagonal.
+/// [`StatError::TooLarge`] if `n²` overflows `usize`;
+/// [`StatError::DomainError`] if `L` has a 0 on its diagonal.
 pub fn solve_lower(l: &[f64], n: usize, x: &mut [f64]) -> Result<(), StatError> {
     check_len(n, n, l.len())?;
     check_len(n, 1, x.len())?;
@@ -93,8 +93,8 @@ pub fn solve_lower(l: &[f64], n: usize, x: &mut [f64]) -> Result<(), StatError> 
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if `l.len() != n²` or `x.len() != n`;
-/// [`StatError::DomainError`] if `n²` overflows `usize` or `L` has a 0 on its
-/// diagonal.
+/// [`StatError::TooLarge`] if `n²` overflows `usize`;
+/// [`StatError::DomainError`] if `L` has a 0 on its diagonal.
 pub fn solve_lower_t(l: &[f64], n: usize, x: &mut [f64]) -> Result<(), StatError> {
     check_len(n, n, l.len())?;
     check_len(n, 1, x.len())?;

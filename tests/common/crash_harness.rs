@@ -3,7 +3,8 @@
 //! A test binary is a list of families (`(name, fn(&mut Ctx))`). Run without
 //! arguments, the binary is the parent: it re-runs itself once per family as a
 //! child process (`<exe> child <family> <start>`), under a virtual-memory limit
-//! (`ulimit -v`). The child prints `CALL <idx> <label>` to stderr before every
+//! (`ulimit -v`; macOS refuses it and Windows has none, so the child runs
+//! unlimited there). The child prints `CALL <idx> <label>` to stderr before every
 //! call. If no line arrives within the hang budget the parent kills the child
 //! and records a HANG at the last call; if the child dies (stack overflow,
 //! failed allocation, abort) the parent records DIED at the last call. Either
@@ -184,12 +185,19 @@ fn parent_family(
     let (mut start, mut restarts) = (0u64, 0usize);
     let (mut calls, mut fails, mut hangs, mut died, mut slow) = (0u64, 0, 0, 0, 0);
     loop {
-        let mut ch = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "ulimit -v {mem_kb} 2>/dev/null; ulimit -c 0; exec \"$0\" child \"$1\" \"$2\""
-            ))
-            .arg(exe)
+        let mut cmd = if cfg!(windows) {
+            Command::new(exe)
+        } else {
+            let mut sh = Command::new("sh");
+            sh.arg("-c")
+                .arg(format!(
+                    "ulimit -v {mem_kb} 2>/dev/null; ulimit -c 0; exec \"$0\" \"$@\""
+                ))
+                .arg(exe);
+            sh
+        };
+        let mut ch = cmd
+            .arg("child")
             .arg(fam)
             .arg(start.to_string())
             .stdout(Stdio::null())

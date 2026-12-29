@@ -251,6 +251,8 @@ fn fit_errors_and_nan() {
     };
     let domain =
         |x: &[f64], y: &[f64]| matches!(Logistic::fit(x, 12, 2, y), Err(StatError::DomainError(_)));
+    let non_finite =
+        |x: &[f64], y: &[f64]| matches!(Logistic::fit(x, 12, 2, y), Err(StatError::NonFinite(_)));
     assert_eq!(
         Logistic::fit(&x, 12, 2, &y[..11]).unwrap_err(),
         StatError::MismatchedLengths { a: 12, b: 11 }
@@ -268,8 +270,8 @@ fn fit_errors_and_nan() {
         StatError::RankDeficient { column: 1 }
     );
     let (inf, nan) = (f64::INFINITY, f64::NAN);
-    assert!(domain(&with(&x, 15, inf), &y));
-    assert!(domain(&with(&x, 15, inf), &with(&y, 3, nan)));
+    assert!(non_finite(&with(&x, 15, inf), &y));
+    assert!(non_finite(&with(&x, 15, inf), &with(&y, 3, nan)));
     for bad in [0.5, inf] {
         assert!(domain(&x, &with(&y, 3, bad)));
         assert!(domain(&with(&x, 15, nan), &with(&y, 3, bad)));
@@ -297,7 +299,7 @@ fn test_errors_and_nan() {
     let perm = Method::Permutation { n_perm: 9, seed: 1 };
     assert!(matches!(
         f.test(LogisticH::Added(&v), Sidedness::TwoSided, perm),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
     for f in [&f, &nan_fit] {
         assert_eq!(
@@ -317,5 +319,5 @@ fn test_errors_and_nan() {
     let r = score(&f, &v).unwrap();
     assert!(r.statistic.is_nan() && r.p_value.is_nan());
     v[5] = f64::NEG_INFINITY;
-    assert!(matches!(score(&f, &v), Err(StatError::DomainError(_))));
+    assert!(matches!(score(&f, &v), Err(StatError::NonFinite(_))));
 }

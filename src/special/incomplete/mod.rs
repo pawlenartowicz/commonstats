@@ -40,7 +40,7 @@ pub use gamma::{gamma_p, gamma_q, ln_gamma_p, ln_gamma_q};
 
 pub(crate) use beta::{beta_mass_and_slope, beta_reg_parts, beta_step};
 pub(crate) use beta_expansions::{f_sf_sum, int_shape};
-pub(crate) use beta_prefactor::{BetaConst, NO_CONST, beta_const};
+pub(crate) use beta_prefactor::{BetaConst, NO_CONST, const_or_new};
 pub(crate) use parts::{EXP_M700, pq_from_parts, value_of_dd, value_of_parts};
 #[cfg(feature = "dist")]
 pub(crate) use {
@@ -49,8 +49,8 @@ pub(crate) use {
         stored_beta_const,
     },
     beta_prefactor::{
-        brcomp, brcomp_saddle, const_or_new, inv_x_beta, ln_a_beta, ln_beta_const,
-        ln_beta_reg_small_z, shapes_take_dd,
+        brcomp, brcomp_saddle, inv_x_beta, ln_a_beta, ln_beta_const, ln_beta_reg_small_z,
+        shapes_take_dd,
     },
     gamma::{
         GAMMA_SMALL_DD_FROM, gamma_dev, gamma_prefactor, gamma_tail_slope, poisson_tail_parts,

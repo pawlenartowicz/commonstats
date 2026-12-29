@@ -1,6 +1,6 @@
 # Accuracy summary
 
-**Every f64 that a distribution or special function returns has a relative error of at most 1e-12, for any valid input.** Three exceptions are listed below. In everyday use the error is about 1e-16, the rounding of f64 itself.
+**On every one of the 1.4 million reference points, extreme inputs included, each f64 that a distribution or special function returns has a relative error of at most 1e-12.** The exceptions are listed below. Inputs between the points are covered by design, not by measurement; a counterexample is a bug. In everyday use the error is about 1e-16, the rounding of f64 itself.
 
 Each table gives two numbers:
 
@@ -30,9 +30,10 @@ Relative error against 1.4 million high-precision reference points. The medians 
 
 A result below 2.2e-308, the smallest normal f64, is measured relative to that number.
 
-Three exceptions go past 1e-12:
+Four exceptions go past 1e-12:
 
-- Log densities of `Gamma` and `Weibull` in small regions where their terms cancel. The absolute error there stays below 1e-13.
+- Log densities of `Gamma`, `Weibull` and `LogNormal` in small regions where their terms cancel. The absolute error there stays below 1e-13.
+- Quantiles of `LogNormal` with `mu` beyond about ±1000: up to about 5e-16 × |mu|, for example 7e-12 near 10,000.
 - `StudentizedRange` with fewer than 1.02 groups and `df` below 0.01: up to 5e-5.
 - `.loc_scale()`: next to a finite upper end, for `cdf` next to a finite lower end other than 0, and for a distribution very narrow for its position. The docs of `LocScale` give the errors.
 
@@ -75,8 +76,8 @@ These p-values are exact up to some sample size and approximate above it. The er
 | | Pearson curve: no ties, n > 100 | 0.0004% | 0.02% | 0.4% | 7% |
 | | exact: with ties up to about 25 values, or 60 on 3 levels, and thousands of values on few levels where one value takes up nearly all of both samples | 0 | 7.9e-16 | 13% | 94% |
 | | Pearson curves: other samples with ties | 0.3% | 4% | 2% | 34% |
-| Kolmogorov–Smirnov, one sample | exact: one-sided always; two-sided while n·D ≤ 100 or n·D² ≥ 6 (from a table while n·D² < 3.7) | 5.6e-17 | 3.4e-13 | 1.2e-16 | 8.7e-6 |
-| | two-sided, n·D > 100 and n·D² < 6: the same table, or a series approximation from n·D² = 3.7 | 2.2e-15 | 1.2e-13 | 6.8e-10 | 4.6e-7 |
+| Kolmogorov–Smirnov, one sample | exact: one-sided always; two-sided for n < 40, for n·D² < 3.7 (from a table) and for n·D² ≥ 6 | 5.6e-17 | 3.4e-13 | 1.2e-16 | 8.7e-6 |
+| | series approximation with a fitted correction: two-sided, n ≥ 40 and 3.7 ≤ n·D² < 6 | 0 | 2.0e-15 | 1.4e-13 | 4.7e-11 |
 | Kolmogorov–Smirnov, two samples | exact: up to about 50,000 values a sample, at any size when nA = nB without ties | 1.9e-16 | 2e-13 | 1.6e-16 | 15% |
 | | large-sample approximation: larger samples | 0.02% | 6% | 0.2% | 55% |
 

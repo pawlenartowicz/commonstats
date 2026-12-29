@@ -20,13 +20,13 @@ pub use qr::{Qr, qr};
 pub(crate) use qr::{RANK_TOL, rank_norms};
 pub use tridiag::{SymEig, tridiag_top_k};
 
-/// [`StatError::DomainError`] if `rows·cols` overflows `usize`, else
+/// [`StatError::TooLarge`] if `rows·cols` overflows `usize`, else
 /// [`StatError::MismatchedLengths`] unless a slice of length `got` has the
 /// `rows·cols` entries the matrix shape asks for. Runs before any allocation.
 pub(crate) fn check_len(rows: usize, cols: usize, got: usize) -> Result<(), StatError> {
     let want = rows
         .checked_mul(cols)
-        .ok_or(StatError::DomainError("matrix size overflows usize"))?;
+        .ok_or(StatError::TooLarge("matrix size overflows usize"))?;
     if want == got {
         Ok(())
     } else {
@@ -114,8 +114,8 @@ pub(crate) fn norm2_from(s: f64, x: &[f64]) -> f64 {
 /// matrix). Returns `m × m`, full and symmetric.
 ///
 /// # Errors
-/// [`StatError::DomainError`] if `vectors.len()` is not a multiple of `m`, or
-/// if `m > 10_000` (the result would pass 800 MB).
+/// [`StatError::DomainError`] if `vectors.len()` is not a multiple of `m`;
+/// [`StatError::TooLarge`] if `m > 10_000` (the result would pass 800 MB).
 ///
 /// ```
 /// use commonstats::linalg::gram;
@@ -127,7 +127,7 @@ pub fn gram(vectors: &[f64], m: usize) -> Result<Vec<f64>, StatError> {
         return Ok(Vec::new());
     }
     if m > 10_000 {
-        return Err(StatError::DomainError("gram: m is above 10000"));
+        return Err(StatError::TooLarge("gram: m is above 10000"));
     }
     if vectors.len() % m != 0 {
         return Err(StatError::DomainError(

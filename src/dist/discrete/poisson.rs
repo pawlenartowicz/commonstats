@@ -156,7 +156,7 @@ impl DiscreteCdf for Poisson {
         let (m, e, lower) = poisson_tail_parts(k, self.lambda);
         pq_from_parts(m, e, lower).0
     }
-    /// `DomainError` at `p = 1` (the support is unbounded, so the quantile is
+    /// `TooLarge` at `p = 1` (the support is unbounded, so the quantile is
     /// +∞), and where the quantile exceeds `i64::MAX`, e.g.
     /// `Poisson::new(1e19).quantile(0.5)`. About 2 `cdf` calls when the
     /// Cornish–Fisher start is right, `O(log distance)` otherwise (at most about 126).

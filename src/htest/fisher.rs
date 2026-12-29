@@ -7,17 +7,12 @@ use crate::accum::simple::Sum;
 use crate::dd::Dd;
 use crate::error::StatError;
 use crate::htest::ci::z_crit;
+use crate::htest::tails::side_p;
 use crate::math;
 use crate::rng::hypergeometric::hyper_mode;
 use crate::special::incomplete::{EXP_M700, value_of_parts};
 use crate::special::masses::{hyper_mass_parts, hyper_saddle_base};
 use alloc::vec::Vec;
-
-/// The two-sided p counts a mass as no larger than the observed one up to this
-/// factor, as SciPy, so masses equal on paper are not split by rounding: they
-/// come out within 5e-16 of each other, for totals up to 8e15 and sds up to 1e7.
-/// R's factor, `1 + 1e-7`, also counts larger masses that lie that close.
-const REL_ERR: f64 = 1.0 + 1e-14;
 
 /// A sum stops once its rest is at most this share of it: far below half an
 /// ulp, so it is the sum over the whole support.
@@ -52,31 +47,34 @@ enum Target {
     Lower(f64),
 }
 
-/// The 2×2 table of the row-major `cells`.
+/// The row-major `cells` of a 2×2 table as whole numbers.
 ///
 /// # Errors
-/// `DomainError` unless `cells` is a 2×2 table of whole numbers with a total
-/// of at most 2⁵³, or when the null's standard deviation is above 1e7 (the
+/// `DomainError` for a count that is not whole; `TooLarge` for a total above 2⁵³.
+pub(super) fn whole_cells(cells: &[f64]) -> Result<[i64; 4], StatError> {
+    const WHOLE: &str = "a 2×2 table needs whole counts with a total of at most 2^53 here";
+    if cells.iter().any(|&c| math::trunc(c) != c) {
+        return Err(StatError::DomainError(WHOLE));
+    }
+    if cells.iter().sum::<f64>() > 9_007_199_254_740_992.0 {
+        return Err(StatError::TooLarge(WHOLE));
+    }
+    Ok([0, 1, 2, 3].map(|i| cells[i] as i64))
+}
+
+/// The null of the row-major `cells` of a 2×2 table.
+///
+/// # Errors
+/// As [`whole_cells`]; `TooLarge` for a null standard deviation above 1e7 (the
 /// cap of `dist::discrete::Hypergeometric`).
 pub(super) fn fisher2(cells: &[f64]) -> Result<Fisher2, StatError> {
-    if cells.len() != 4 {
-        return Err(StatError::DomainError(
-            "Fisher's exact test needs a 2×2 table",
-        ));
-    }
-    let total: f64 = cells.iter().sum();
-    if cells.iter().any(|&c| math::trunc(c) != c) || total > 9_007_199_254_740_992.0 {
-        return Err(StatError::DomainError(
-            "Fisher's exact test needs whole counts with a total of at most 2^53",
-        ));
-    }
-    let [a, b, c, d] = [0, 1, 2, 3].map(|i| cells[i] as i64);
+    let [a, b, c, d] = whole_cells(cells)?;
     let (kk, n) = (a + c, a + b);
     let big_n = kk + b + d;
     // `Hypergeometric::new`'s variance and cap; change together.
     let (nn, kf, nf) = (big_n as f64, kk as f64, n as f64);
     if nn > 1.0 && nf * (kf / nn) * ((nn - kf) / nn) * ((nn - nf) / (nn - 1.0)) > 1e14 {
-        return Err(StatError::DomainError(
+        return Err(StatError::TooLarge(
             "Fisher's exact test: the null's sd is above 1e7",
         ));
     }
@@ -202,7 +200,8 @@ impl Fisher2 {
         }
     }
 
-    /// The p-value of `side`, each tail summed from its own masses.
+    /// The p-value of `side`, each tail summed from its own masses; two-sided,
+    /// twice the smaller one.
     pub(super) fn p(&self, side: Sidedness) -> f64 {
         let (lo, hi, x, mode) = (self.lo, self.hi, self.x, self.mode());
         // The tail is the whole support.
@@ -221,35 +220,9 @@ impl Fisher2 {
             Sidedness::Greater if x >= mode => self.walks(&[(x, 1, hi)]),
             Sidedness::Greater => self.walks(&[up, &[(mode, -1, x)]].concat()),
             Sidedness::TwoSided => {
-                // Compared relative to the observed mass, which may underflow.
-                let (mx, ex) = self.mass_part(x);
-                let lim = mx * REL_ERR;
-                let small = |j: i64| {
-                    let (m, e) = self.mass_part(j);
-                    m * math::exp(e - ex) <= lim
-                };
-                if small(mode) {
-                    return 1.0;
-                }
-                // The masses rise to the mode, so each side's small masses
-                // run from the support end to the last one found by bisection.
-                let left = small(lo).then(|| {
-                    let (mut l, mut h) = (lo, mode);
-                    while h - l > 1 {
-                        let mid = l + (h - l) / 2;
-                        if small(mid) { l = mid } else { h = mid }
-                    }
-                    (l, -1, lo)
-                });
-                let right = small(hi).then(|| {
-                    let (mut l, mut h) = (mode, hi);
-                    while h - l > 1 {
-                        let mid = l + (h - l) / 2;
-                        if small(mid) { h = mid } else { l = mid }
-                    }
-                    (h, 1, hi)
-                });
-                self.walks(&[left, right].into_iter().flatten().collect::<Vec<_>>())
+                let one = |side| move || self.p(side);
+                let (less, greater) = (one(Sidedness::Less), one(Sidedness::Greater));
+                return side_p(side, x > mode, less, greater);
             }
         };
         // The masses are normalised; rounding can take a sum of nearly all past 1.

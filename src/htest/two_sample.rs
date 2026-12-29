@@ -3,10 +3,10 @@
 use crate::Sidedness;
 use crate::accum::moments::{Variance, pooled_var};
 use crate::dd::{dd_add, dd_i128, dd_mul};
-use crate::descriptive::{Ddof, max, min, need_two, variance_scaled};
+use crate::descriptive::{Ddof, max, min, need_n, need_one, variance_scaled};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
-use crate::htest::effect::hedges_j;
+use crate::htest::effect::hedges_g;
 use crate::htest::ks::{ks2_merged, ks2_stat, pooled2, smirnov2_sf};
 use crate::htest::perm::{Exact, Null};
 use crate::htest::rank::{brunner_munzel, pooled_ranks, rank_sum_p, u_a};
@@ -17,7 +17,7 @@ use crate::htest::scale::{in_range, scale_exp, square_inexact};
 use crate::htest::steps::{exact_sums, from_first, max_abs, sums_fit, whole_steps};
 use crate::htest::tails::{f_cdf, f_sf, f_two_sided, t_p};
 use crate::math::{self, scaled};
-use crate::{htest::perm, resample::draw_permutation};
+use crate::{htest::perm, resample::draw_split};
 use alloc::vec::Vec;
 
 /// Variance assumption for the two-sample t-test.
@@ -26,7 +26,8 @@ use alloc::vec::Vec;
 pub enum VarAssumption {
     /// Pooled-variance Student's t (assumes equal population variances).
     Equal,
-    /// Welch's t with Satterthwaite df (does not assume equal variances).
+    /// Welch's t with Satterthwaite df (does not assume equal variances): the
+    /// default, as in R `t.test`. SciPy `ttest_ind` defaults to [`Self::Equal`].
     #[default]
     Welch,
 }
@@ -46,8 +47,9 @@ pub enum RankMethod {
     /// Brunner–Munzel when both groups have at least 10 values and do not
     /// separate completely (every value of one above every value of the other),
     /// else Mann–Whitney. The spread of the data plays no part. A permutation p
-    /// needs no t distribution, so under [`Method::Permutation`] it is always
-    /// Brunner–Munzel.
+    /// needs no t distribution, so under [`Method::Permutation`] it is
+    /// Brunner–Munzel from 2 values in both groups, and Mann–Whitney where a group
+    /// has one value, which has no rank variance.
     ///
     /// For a level far below 0.05 with small groups choose
     /// [`MannWhitney`](Self::MannWhitney): at level 0.001 with 10 against 10,
@@ -60,7 +62,7 @@ pub enum RankMethod {
     #[doc(alias("wilcox.test", "mannwhitneyu"))]
     MannWhitney,
     /// Brunner–Munzel t, with a confidence interval. No analytic p for
-    /// completely separated groups.
+    /// completely separated groups. Needs 2 values in each group.
     #[doc(alias("brunnermunzel", "brunnermunzel.test"))]
     BrunnerMunzel,
 }
@@ -148,7 +150,7 @@ fn exact_t(a: &[f64], b: &[f64], var: VarAssumption) -> Exact {
 /// Shuffle draw `d` of the pooled positions into `idx` and mark in `in_a`, of
 /// the same length, the first `na` as group A.
 fn mark_a(na: usize, d: u64, seed: u64, idx: &mut [u32], in_a: &mut [bool]) {
-    draw_permutation(idx.len(), d, seed, idx).expect("buffer of length n ≤ u32::MAX");
+    draw_split(idx.len(), na, d, seed, idx).expect("buffer of length n ≤ u32::MAX");
     in_a.fill(false);
     for &i in &idx[..na] {
         in_a[i as usize] = true;
@@ -265,7 +267,12 @@ pub struct TwoSample {
 }
 
 impl TwoSample {
-    /// Fit the samples `a` and `b`.
+    /// Fit the samples `a` and `b`, of at least one value each.
+    ///
+    /// A group of one value has no variance. The Welch t, the variance ratio and
+    /// Brunner–Munzel then return [`StatError::TooFewObservations`]. The pooled t,
+    /// d and g take the variance of the other group, and need 3 values in both
+    /// together. Mann–Whitney and Kolmogorov–Smirnov work at every size.
     ///
     /// NaN in either sample propagates: t, F, p, the CI and every effect size
     /// are NaN (omit with [`crate::nan::complete`] first). A ±inf value makes
@@ -276,13 +283,13 @@ impl TwoSample {
     /// have no spread, and 0 or +inf with p from the limit when one has.
     ///
     /// # Errors
-    /// For either sample: [`StatError::EmptyInput`] when empty,
-    /// [`StatError::TooFewObservations`] for fewer than 2 values.
+    /// [`StatError::EmptyInput`] when either sample is empty.
     pub fn fit(a: &[f64], b: &[f64]) -> Result<TwoSample, StatError> {
-        need_two(a)?;
-        need_two(b)?;
+        need_one(a)?;
+        need_one(b)?;
         let (sa, sb) = (Variance::two_pass(a), Variance::two_pass(b));
         let (a, b) = (a.to_vec(), b.to_vec());
+        // Never for a group of one value, whose variance is NaN.
         if in_range(sa.var(Ddof::Sample)) && in_range(sb.var(Ddof::Sample)) {
             return Ok(TwoSample {
                 a,
@@ -297,10 +304,12 @@ impl TwoSample {
         let mut k = scale_exp(&[&a, &b]);
         let mut down = (scaled(&a, k), scaled(&b, k));
         let (mut sa, mut sb) = (Variance::two_pass(&down.0), Variance::two_pass(&down.1));
-        let (va, vb) = (
-            sa.var_unchecked(Ddof::Sample),
-            sb.var_unchecked(Ddof::Sample),
-        );
+        // One finite value has no spread, as constant data: 0.
+        let var = |s: &Variance| match s.count() {
+            1 => s.m2,
+            _ => s.var_unchecked(Ddof::Sample),
+        };
+        let (va, vb) = (var(&sa), var(&sb));
         let mut var_ratio = va / vb;
         // The spread of a sample far below the largest value underflows in the
         // squares; then the factor is taken from the spread instead. A NaN
@@ -325,6 +334,19 @@ impl TwoSample {
     /// Pooled midranks (a then b) and the tie-group sizes.
     fn pooled_ranks(&self) -> (Vec<f64>, Vec<u32>) {
         pooled_ranks(&self.a, &self.b)
+    }
+
+    /// The smaller group has the 2 values its own variance needs.
+    fn need_variances(&self) -> Result<(), StatError> {
+        need_n(2, self.a.len().min(self.b.len()))
+    }
+
+    /// The groups have the sizes that the t of `Mean` under `var` needs.
+    fn need_t(&self, var: VarAssumption) -> Result<(), StatError> {
+        match var {
+            VarAssumption::Equal => need_n(3, self.a.len() + self.b.len()),
+            VarAssumption::Welch => self.need_variances(),
+        }
     }
 
     /// Test of `h` with the p of `side`.
@@ -454,7 +476,7 @@ impl TwoSample {
     /// `df2` is `None` for all but `Var`.
     ///
     /// Under `Method::Permutation`, `Mean`, `Rank` and `Ks` only
-    /// (`RankMethod::Auto` is Brunner–Munzel at every size): the values of `a` then `b` are pooled and shuffled, the
+    /// (`RankMethod::Auto` is Brunner–Munzel from 2 values in both groups): the values of `a` then `b` are pooled and shuffled, the
     /// first nA after the shuffle are group A, and each draw's t is the pooled
     /// or Welch t (as `var`) of the regrouped values, or for Mann–Whitney
     /// the U of the pooled ranks at the group A positions (O(N) a
@@ -472,10 +494,13 @@ impl TwoSample {
     /// the published stream (`tests/fixtures/htest_perm.json`).
     ///
     /// # Errors
-    /// None under [`Method::Analytic`]. Under `Permutation`:
-    /// [`StatError::DomainError`] for `Var` (a label shuffle tests equal
-    /// distributions, not equal variances) and when `n_perm` is 0 or above
-    /// `u32::MAX` or its draws do not fit in memory.
+    /// [`StatError::TooFewObservations`] for the pooled t with fewer than 3 values
+    /// in both groups together, and for the Welch t, `Var` and
+    /// `RankMethod::BrunnerMunzel` with a group of one value. Under `Permutation`:
+    /// [`StatError::Unsupported`] for `Var` (a label shuffle tests equal
+    /// distributions, not equal variances); [`StatError::DomainError`] when
+    /// `n_perm` is 0; [`StatError::TooLarge`] when it is above `u32::MAX` or its
+    /// draws do not fit in memory.
     pub fn test(
         &self,
         h: TwoSampleH,
@@ -486,6 +511,7 @@ impl TwoSample {
         let (na, nb) = (sa.count() as f64, sb.count() as f64);
         match h {
             TwoSampleH::Mean { var } => {
+                self.need_t(var)?;
                 let (t, df) = mean_diff_t(sa, sb, var, self.var_ratio);
                 match method {
                     Method::Analytic => Ok(analytic(t, Some(df), None, t_p(t, df, side), side)),
@@ -537,6 +563,7 @@ impl TwoSample {
                 if method != Method::Analytic {
                     return Err(no_scheme());
                 }
+                self.need_variances()?;
                 let (d1, d2) = (na - 1.0, nb - 1.0);
                 let f = self.var_ratio;
                 let p = match side {
@@ -554,6 +581,9 @@ impl TwoSample {
     fn resolve(&self, rank: RankMethod, method: Method) -> RankMethod {
         if rank != RankMethod::Auto {
             return rank;
+        }
+        if self.need_variances().is_err() {
+            return RankMethod::MannWhitney;
         }
         let (a, b) = (&self.a[..], &self.b[..]);
         let above = |x, y| matches!((min(x), max(y)), (Ok(lo), Ok(hi)) if lo > hi);
@@ -591,6 +621,7 @@ impl TwoSample {
         side: Sidedness,
         method: Method,
     ) -> Result<TestResult, StatError> {
+        self.need_variances()?;
         let (a, b) = (&self.a, &self.b);
         if a.iter().chain(b).any(|x| x.is_nan()) {
             return self.nan_rank_result(Some(f64::NAN), side, method);
@@ -670,13 +701,10 @@ impl TwoSample {
             mark_a(na, d, seed, &mut idx, &mut in_a);
             let (mut ka, mut kb) = (0, na);
             for (&x, &is_a) in x.iter().zip(&in_a) {
-                if is_a {
-                    buf[ka] = x;
-                    ka += 1;
-                } else {
-                    buf[kb] = x;
-                    kb += 1;
-                }
+                // Without a branch, which a random label mispredicts half the time.
+                buf[if is_a { ka } else { kb }] = x;
+                ka += usize::from(is_a);
+                kb += usize::from(!is_a);
             }
             let (a, b) = buf.split_at(na);
             let (sa, sb) = (Variance::two_pass(a), Variance::two_pass(b));
@@ -703,7 +731,7 @@ impl TwoSample {
         let centre = na as u64 * (n as u64 + 1);
         let mut idx = alloc::vec![0u32; n];
         move |d, null| {
-            draw_permutation(n, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
+            draw_split(n, na, d, seed, &mut idx).expect("buffer of length n ≤ u32::MAX");
             let sum: u64 = idx[..na].iter().map(|&i| twice[i as usize]).sum();
             // |2U − nA·nB| ≤ nA·nB < 2⁶³.
             null.push(sum.wrapping_sub(centre) as i64 as f64 / 2.0, 0.0, || None);
@@ -797,18 +825,20 @@ impl TwoSample {
     ///
     /// # Errors
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
-    /// [`StatError::DomainError`] for `Var`, `Ks` and a `Rank` that takes
+    /// [`StatError::Unsupported`] for `Var`, `Ks` and a `Rank` that takes
     /// Mann–Whitney (`RankMethod::MannWhitney`, or `Auto` for other groups than
-    /// those above), which have no CI here.
+    /// those above), which have no CI here; [`StatError::TooFewObservations`] at
+    /// the sizes where [`test`](Self::test) returns it.
     pub fn ci(&self, h: TwoSampleH, level: f64) -> Result<Ci, StatError> {
         let var = match h {
             TwoSampleH::Rank { method } => {
                 if self.resolve(method, Method::Analytic) == RankMethod::MannWhitney {
-                    return Err(StatError::DomainError(
+                    return Err(StatError::Unsupported(
                         "Mann–Whitney has no confidence interval; RankMethod::BrunnerMunzel has one",
                     ));
                 }
                 check_level(level)?;
+                self.need_variances()?;
                 let (a, b) = (&self.a, &self.b);
                 let bm = brunner_munzel(&pooled2(a, b), &mut alloc::vec![0.0; a.len() + b.len()]);
                 if bm.df.is_nan() || a.iter().chain(b).any(|x| x.is_nan()) {
@@ -827,13 +857,14 @@ impl TwoSample {
             }
             TwoSampleH::Mean { var } => var,
             TwoSampleH::Var => {
-                return Err(StatError::DomainError("Var has no confidence interval"));
+                return Err(StatError::Unsupported("Var has no confidence interval"));
             }
             TwoSampleH::Ks => {
-                return Err(StatError::DomainError("Ks has no confidence interval"));
+                return Err(StatError::Unsupported("Ks has no confidence interval"));
             }
         };
         check_level(level)?;
+        self.need_t(var)?;
         let (sa, sb) = (&self.sa, &self.sb);
         let (se, df) = mean_diff_se(sa, sb, var, self.var_ratio);
         // No spread: width 0, also where the Welch df (and so t) is NaN.
@@ -854,7 +885,8 @@ impl TwoSample {
     ///
     /// `Mean` (either `var`): [`EffectKind::CohenD`] (the `Default`) =
     /// (mean(a) − mean(b))/sp with the pooled sd sp (ddof 1);
-    /// [`EffectKind::HedgesG`] = d·J(nA + nB − 2); [`EffectKind::GlassDelta`] =
+    /// [`EffectKind::HedgesG`] = d·J(nA + nB − 2) (±0 at nA + nB = 3, where
+    /// J(1) = 0, also for d = ±inf); [`EffectKind::GlassDelta`] =
     /// (mean(a) − mean(b))/sd(control) (ddof 1, no adjustment);
     /// [`EffectKind::Unstandardised`] = mean(a) − mean(b).
     /// `Var`: [`EffectKind::VarianceRatio`] (the `Default`) = var(a)/var(b).
@@ -873,17 +905,28 @@ impl TwoSample {
     /// `Ks` has no effect size.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a kind not listed for `h`, and for `Ks`.
+    /// [`StatError::Unsupported`] for a kind not listed for `h`, and for `Ks`;
+    /// [`StatError::TooFewObservations`] for d and g with fewer than 3 values in
+    /// both groups together, Glass's Δ with one value in the control group, and
+    /// the variance ratio with one value in either group.
     pub fn effect_size(&self, h: TwoSampleH, kind: EffectKind) -> Result<EffectSize, StatError> {
         let (sa, sb) = (&self.sa, &self.sb);
         match h {
             TwoSampleH::Mean { .. } => {
+                match kind {
+                    EffectKind::Default | EffectKind::CohenD | EffectKind::HedgesG => {
+                        self.need_t(VarAssumption::Equal)?;
+                    }
+                    EffectKind::GlassDelta { control: Group::A } => need_n(2, self.a.len())?,
+                    EffectKind::GlassDelta { control: Group::B } => need_n(2, self.b.len())?,
+                    _ => {}
+                }
                 let diff = sa.mean_diff(sb);
                 let d = diff / math::sqrt(pooled_var(sa, sb));
                 let df = (sa.count() + sb.count()) as f64 - 2.0;
                 effect(kind, EffectKind::CohenD, |k| match k {
                     EffectKind::CohenD => Some(d),
-                    EffectKind::HedgesG => Some(d * hedges_j(df)),
+                    EffectKind::HedgesG => Some(hedges_g(d, df)),
                     EffectKind::GlassDelta { control } => {
                         // The control group's sd at its own scale: at the shared
                         // one a spread far below the other group's underflows.
@@ -898,9 +941,13 @@ impl TwoSample {
                     _ => None,
                 })
             }
-            TwoSampleH::Var => effect(kind, EffectKind::VarianceRatio, |k| {
-                (k == EffectKind::VarianceRatio).then_some(self.var_ratio)
-            }),
+            TwoSampleH::Var => {
+                let e = effect(kind, EffectKind::VarianceRatio, |k| {
+                    (k == EffectKind::VarianceRatio).then_some(self.var_ratio)
+                })?;
+                self.need_variances()?;
+                Ok(e)
+            }
             TwoSampleH::Rank { .. } => {
                 let (ranks, sizes) = self.pooled_ranks();
                 // The ranks of A can all be finite when the NaN is in B; there are
@@ -918,7 +965,7 @@ impl TwoSample {
                     _ => None,
                 })
             }
-            TwoSampleH::Ks => Err(StatError::DomainError("Ks has no effect size")),
+            TwoSampleH::Ks => Err(StatError::Unsupported("Ks has no effect size")),
         }
     }
 }

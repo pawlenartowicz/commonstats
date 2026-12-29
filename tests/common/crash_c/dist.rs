@@ -147,7 +147,7 @@ const NBR: [f64; 10] = [
     1e300,
     f64::MAX,
 ];
-const NBP: [f64; 5] = [5e-324, 1e-300, 1e-10, 0.3, 1.0 - 1e-10];
+const NBP: [f64; 5] = [f64::MIN_POSITIVE, 1e-300, 1e-10, 0.3, 1.0 - 1e-10];
 const HG: [(i64, i64, i64); 10] = [
     (10, 3, 4),
     (100, 50, 50),
@@ -523,8 +523,8 @@ fn d_quant<D: DiscreteCdf + Distribution>(c: &mut Ctx, n: &str, d: &D) {
                     .map(|q| (q, d.cdf(q), if q > i64::MIN { d.cdf(q - 1) } else { 0.0 }))
             },
             |r| match r {
-                // documented: DomainError when the quantile exceeds i64::MAX
-                Err(e) => (!(is_domain(e)
+                // documented: TooLarge when the quantile exceeds i64::MAX
+                Err(e) => (!(is_too_large(e)
                     && ((p == 1.0 && hi.is_infinite()) || d.cdf(i64::MAX) < p)))
                     .then(|| format!("Err({e:?})")),
                 Ok((q, f, fm)) => {
@@ -837,7 +837,7 @@ pub(super) fn dist_lntails(c: &mut Ctx) {
             },
         );
     }
-    // NegBinomial::from_mean_size: r = size, p = mu/(mu + size).
+    // NegBinomial::from_mean_size: r = size, 1 - p = mu/(mu + size).
     let g = [
         5e-324,
         1e-300,

@@ -18,11 +18,12 @@ jobs:
     name: build + test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
       - name: one version number everywhere, the tag included
         run: |
@@ -39,6 +40,8 @@ jobs:
       # `--features dist` is the default `std` math.
       - run: cargo test --all-features
       - run: cargo test --features dist
+      # The crash families the plain run skips (17 s).
+      - run: cargo test --features dist --test crash -- --ignored
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --features dist -- -D warnings
       # The default features, and `no_std`: what a user gets without `dist`.
@@ -48,13 +51,30 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  hosts:
+    name: tests on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --features dist
+
   msrv:
     name: MSRV 1.85 (library)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.85"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The library only: the test suites may use newer language rules.
       - run: cargo check --all-features --lib
 
@@ -62,11 +82,12 @@ jobs:
     name: wasm32 build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --all-features --target wasm32-unknown-unknown
       - run: cargo build --features dist --target wasm32-unknown-unknown
 
@@ -74,12 +95,13 @@ jobs:
     name: bit parity on wasm32
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: wasm32-wasip1
-      - uses: bytecodealliance/actions/wasmtime/setup@v1
-      - uses: Swatinem/rust-cache@v2
+      - uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1.1.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The bit pins were recorded on x86_64; passing them here is the
       # `bit-parity` promise.
       - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test dist_oracle sampler_known_answers
@@ -92,3 +114,7 @@ jobs:
       - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test htest_rankcor_oracle kendall_above_2_pow_32_pairs
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      # Every reference point; `--dir` opens the checkout, where the fixtures are.
+      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test accuracy
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}

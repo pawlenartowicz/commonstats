@@ -59,9 +59,13 @@ pub(super) fn density_fam(c: &mut Ctx) {
                             }
                             _ => None,
                         },
-                        Err(StatError::EmptyInput) | Err(StatError::TooFewObservations { .. }) => {
-                            (x.len() >= 2).then(|| format!("{r:?} with {} values", x.len()))
+                        Err(StatError::EmptyInput) => {
+                            (!x.is_empty()).then(|| format!("{r:?} with {} values", x.len()))
                         }
+                        // A rule needs the sd.
+                        Err(StatError::TooFewObservations { .. }) => (x.len() != 1
+                            || matches!(bw, Bandwidth::Fixed(_)))
+                        .then(|| format!("{r:?} with {} values", x.len())),
                         Err(StatError::DomainError(_)) => {
                             (!matches!(bw, Bandwidth::Fixed(h) if !(h > 0.0 && h.is_finite())))
                                 .then(|| format!("{r:?}"))
@@ -109,7 +113,10 @@ pub(super) fn density_fam(c: &mut Ctx) {
                                 lit(*v)
                             ));
                         }
-                        (e.iter().zip(s).any(|(a, b)| a.to_bits() != b.to_bits()))
+                        // Equal, or within rounding where `evaluate` sums in cells.
+                        let near = |a: f64, b: f64| (a - b).abs() <= 1e-14 * b;
+                        (e.iter().zip(s))
+                            .any(|(a, b)| a.to_bits() != b.to_bits() && !near(*a, *b))
                             .then(|| "evaluate differs from density".into())
                     },
                 );
@@ -198,7 +205,25 @@ pub(super) fn density_fam(c: &mut Ctx) {
                     })
                 },
                 |r| match r {
-                    Err(e) => (!is_domain(e)).then(|| format!("{e:?}")),
+                    Err(e) => {
+                        // Given edges need no data range.
+                        let ranged = !matches!(b, Bins::Edges(_));
+                        let nonfinite = ranged
+                            && (x.iter().all(|v| v.is_nan()) || x.iter().any(|v| v.is_infinite()));
+                        // Equal values are a DomainError, ±∞ or not.
+                        let flat = x
+                            .iter()
+                            .filter(|v| !v.is_nan())
+                            .all(|v| Some(v) == x.iter().find(|v| !v.is_nan()));
+                        let ok = match e {
+                            StatError::NonFinite(_) => nonfinite,
+                            StatError::DomainError(_) | StatError::TooLarge(_) => {
+                                !nonfinite || flat
+                            }
+                            _ => false,
+                        };
+                        (!ok).then(|| format!("{e:?}"))
+                    }
                     Ok((cnt, pr, de, h)) => {
                         let n_in: u64 = h.counts.iter().sum();
                         if h.edges.len() != h.counts.len() + 1 || cnt.len() != h.counts.len() {

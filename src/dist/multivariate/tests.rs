@@ -52,7 +52,7 @@ fn new_rejects_non_finite_cov() {
     ] {
         assert!(matches!(
             MultivariateNormal::new(&[0.0, 0.0], &cov),
-            Err(StatError::DomainError(_))
+            Err(StatError::NonFinite(_))
         ));
     }
     assert!(matches!(
@@ -81,7 +81,7 @@ fn from_cholesky_errors() {
     }
     assert!(matches!(
         MultivariateNormal::from_cholesky(&mu, &[1.0, f64::INFINITY, 0.0, 1.0]),
-        Err(StatError::DomainError(_))
+        Err(StatError::NonFinite(_))
     ));
     assert_eq!(
         MultivariateNormal::from_cholesky(&mu, &[1.0, 0.0, 0.0]),

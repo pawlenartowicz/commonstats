@@ -6,6 +6,7 @@ mod common;
 use common::{Tol, assert_close, load};
 
 use commonstats::density::{Bandwidth, Bins, Kde, Kernel, Norm, Rule, histogram};
+use commonstats::rng::CommonStatsRng;
 use serde::Deserialize;
 
 // ---- KDE oracle ----
@@ -158,6 +159,88 @@ fn histogram_oracle_edges_counts_density() {
     }
 }
 
+/// 1000 observations: about normal, rounded to 0.5, and in two groups 40 apart.
+fn samples() -> [Vec<f64>; 3] {
+    let mut rng = CommonStatsRng::new(3, 0);
+    let normal: Vec<f64> = (0..1000)
+        .map(|_| (0..12).map(|_| rng.uniform()).sum::<f64>() - 6.0)
+        .collect();
+    let rounded = normal.iter().map(|x| (x * 2.0).round() / 2.0).collect();
+    let groups = (normal.iter().enumerate())
+        .map(|(i, x)| x + 40.0 * (i % 2) as f64)
+        .collect();
+    [normal, rounded, groups]
+}
+
+/// `m` points from `beyond` below the smallest value of `x` to `beyond` above the largest.
+fn grid(x: &[f64], beyond: f64, m: usize) -> Vec<f64> {
+    let lo = x.iter().copied().fold(f64::INFINITY, f64::min) - beyond;
+    let hi = x.iter().copied().fold(f64::NEG_INFINITY, f64::max) + beyond;
+    let step = (hi - lo) / (m - 1) as f64;
+    (0..m).map(|i| lo + step * i as f64).collect()
+}
+
+/// The sums in cells against the direct sum, near the data and up to 30 bandwidths away.
+#[test]
+fn evaluate_in_cells_matches_density() {
+    for x in samples() {
+        for beyond in [3.0, 30.0] {
+            let k = Kde::fit(&x, Kernel::Gaussian, Bandwidth::Fixed(0.3)).unwrap();
+            let points = grid(&x, beyond * 0.3, 512);
+            let got = k.evaluate(&points);
+            let want: Vec<f64> = points.iter().map(|&p| k.density(p)).collect();
+            for ((p, g), w) in points.iter().zip(&got).zip(&want) {
+                assert!((g - w).abs() <= 1e-14 * w, "at {p}: {g:e}, density {w:e}");
+            }
+            assert_ne!(got, want, "the cells were not used");
+        }
+    }
+}
+
+/// One observation at 0 beside 100,000 equal ones, at points where both count: the sum of two
+/// exponentials.
+#[test]
+fn kde_one_observation_beside_many_equal_ones() {
+    let mut x = vec![1.4999; 100_000];
+    x.push(0.0);
+    let k = Kde::fit(&x, Kernel::Gaussian, Bandwidth::Fixed(1.0)).unwrap();
+    let points: Vec<f64> = (0..20).map(|i| -5.75 + 0.05 * i as f64).collect();
+    let kernel = |u: f64| (-0.5 * u * u).exp() / std::f64::consts::TAU.sqrt();
+    for (p, got) in points.iter().zip(k.evaluate(&points)) {
+        let want = (1e5 * kernel(p - 1.4999) + kernel(*p)) / 100_001.0;
+        assert!(
+            (got / want - 1.0).abs() <= 1e-14,
+            "at {p}: {got:e}, {want:e}"
+        );
+    }
+}
+
+/// `evaluate` keeps the direct sum, bit for bit, where the cells do not apply, and the rules for
+/// NaN and ±∞ points everywhere.
+#[test]
+fn evaluate_keeps_the_rules_of_density() {
+    let [x, ..] = samples();
+    let bits = |x: &[f64], h: f64, points: &[f64]| {
+        let k = Kde::fit(x, Kernel::Gaussian, Bandwidth::Fixed(h)).unwrap();
+        for (&p, e) in points.iter().zip(k.evaluate(points)) {
+            assert_eq!(e.to_bits(), k.density(p).to_bits(), "at {p}, h = {h}");
+        }
+    };
+    let mut points = grid(&x, 1.0, 512);
+    points[..3].copy_from_slice(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut y = x.clone();
+        y[17] = bad;
+        bits(&y, 0.3, &points);
+    }
+    bits(&x, 1e-5, &points);
+    let far: Vec<f64> = x.iter().map(|v| v + 1e16).collect();
+    bits(&far, 0.3, &grid(&far, 10.0, 512));
+    let k = Kde::fit(&x, Kernel::Gaussian, Bandwidth::Fixed(0.3)).unwrap();
+    let e = k.evaluate(&points);
+    assert!(e[0].is_nan() && e[1] == 0.0 && e[2] == 0.0);
+}
+
 /// `n · h` beyond f64: all of the data at x gives density K(0)/h there.
 #[test]
 fn kde_density_of_a_huge_bandwidth() {
@@ -185,7 +268,8 @@ fn kde_policy() {
     let inf = f64::INFINITY;
     let k = Kde::fit(&[1.0, 2.0, inf], Kernel::Gaussian, Bandwidth::Fixed(1.0)).unwrap();
     assert_eq!(k.n(), 3);
-    assert_eq!(k.density(1.5), 0.23471021784286636);
+    let d = k.density(1.5);
+    assert!((d / 0.23471021784286636 - 1.0).abs() <= 1e-14, "{d:e}");
     assert_eq!(k.density(inf), 0.0);
     for bw in [Bandwidth::Silverman, Bandwidth::Scott] {
         let k = Kde::fit(&[1.0, 2.0, inf], Kernel::Gaussian, bw).unwrap();

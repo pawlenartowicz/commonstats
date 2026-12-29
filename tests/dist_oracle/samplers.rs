@@ -152,7 +152,7 @@ fn sampler_moments_and_fit() {
         );
     }
     disc("geometric(0.4)", &Geometric::new(0.4).unwrap(), &mut next());
-    for (r, p) in [(4.0, 0.3), (0.3, 0.8)] {
+    for (r, p) in [(4.0, 0.7), (0.3, 0.2)] {
         let nb = NegBinomial::new(r, p).unwrap();
         disc(&format!("negbinomial({r}, {p})"), &nb, &mut next());
     }
@@ -305,7 +305,7 @@ fn sampler_direct_chi2() {
             &mut next(),
         );
     }
-    for (r, p) in [(4.0, 0.3), (0.3, 0.8)] {
+    for (r, p) in [(4.0, 0.7), (0.3, 0.2)] {
         let d = NegBinomial::new(r, p).unwrap();
         let mut rng = next();
         let draws: Vec<i64> = (0..CHI2_N).map(|_| d.sample(&mut rng)).collect();
@@ -454,7 +454,7 @@ fn sampler_known_answers() {
         [305, 290, 316, 292, 288, 306, 298, 313]
     );
     assert_eq!(
-        first8(&NegBinomial::new(4.0, 0.3).unwrap()),
+        first8(&NegBinomial::new(4.0, 0.7).unwrap()),
         [2, 2, 2, 5, 1, 0, 3, 3]
     );
     // Variance ≥ 10⁶: the position uniform is `uniform52()`. The NegBinomial

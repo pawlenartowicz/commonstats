@@ -4,7 +4,6 @@ use super::*;
 fn fit_err_ok(x: &[f64], e: &StatError) -> Option<String> {
     let ok = match e {
         StatError::EmptyInput => x.is_empty(),
-        StatError::TooFewObservations { .. } => x.len() == 1,
         StatError::MismatchedLengths { .. } => true,
         _ => false,
     };
@@ -38,7 +37,8 @@ fn signed_rank_checks(c: &mut Ctx, lab: &str, f: &OneSample, d: &[f64]) {
         format!("{lab}.ci({hl}, 0.95)"),
         || f.ci(h, 0.95),
         |r| {
-            (!matches!(r, Err(e) if is_domain(e))).then(|| format!("{r:?}, documented DomainError"))
+            (!matches!(r, Err(e) if is_unsupported(e)))
+                .then(|| format!("{r:?}, documented Unsupported"))
         },
     );
     for k in KINDS.into_iter().chain([EffectKind::RankBiserial]) {
@@ -60,8 +60,12 @@ fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
         let h = OneSampleH::Mean { mu0 };
         let hl = format!("OneSampleH::Mean {{ mu0: {} }}", lit(mu0));
         let nan_ok = nonfinite(x) || (constant(x) && x[0] == mu0);
+        // One value has no sd.
+        let one = x.len() == 1;
         let exp = if mu0.is_nan() {
             Exp::Err(is_domain)
+        } else if one {
+            Exp::Err(is_few)
         } else if nan_ok {
             Exp::OkNan { df: false }
         } else {
@@ -124,7 +128,13 @@ fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
                     c,
                     format!("{lab}.test({hl}, Sidedness::TwoSided, {})", meth_lit(m)),
                     || twice(|| f.test(h, Sidedness::TwoSided, m)),
-                    |r| tr_chk(r, Exp::Err(is_domain)),
+                    move |r| {
+                        let kind: fn(&StatError) -> bool = match m {
+                            Method::Permutation { n_perm: 0, .. } => is_domain,
+                            _ => is_too_large,
+                        };
+                        tr_chk(r, Exp::Err(if one { is_few } else { kind }))
+                    },
                 );
             }
             for l in LEVELS {
@@ -132,7 +142,11 @@ fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
                     c,
                     format!("{lab}.ci({hl}, {})", lit(l)),
                     || f.ci(h, l),
-                    move |r| ci_chk_nan(nonfinite(x), l, r, None),
+                    move |r| {
+                        few_or(one && l > 0.0 && l < 1.0, r, || {
+                            ci_chk_nan(nonfinite(x), l, r, None)
+                        })
+                    },
                 );
             }
             for k in KINDS {
@@ -153,7 +167,11 @@ fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
                     c,
                     format!("{lab}.effect_size({hl}, {})", kind_lit(k)),
                     || f.effect_size(h, k),
-                    move |r| es_chk_nan(nan_ok, allowed, r),
+                    move |r| {
+                        few_or(one && allowed && k != EffectKind::Unstandardised, r, || {
+                            es_chk_nan(nan_ok, allowed, r)
+                        })
+                    },
                 );
             }
         }
@@ -170,7 +188,7 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
             || OneSample::fit(x).map(|_| ()),
             |r| match r {
                 Err(e) => fit_err_ok(x, e),
-                Ok(_) => (x.len() < 2).then(|| "Ok with fewer than 2 values".into()),
+                Ok(_) => x.is_empty().then(|| "Ok without a value".into()),
             },
         );
         if let Ok(f) = OneSample::fit(x) {
@@ -187,13 +205,7 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
                 |r| match r {
                     Err(StatError::MismatchedLengths { .. }) if a.len() != b.len() => None,
                     Ok(_) if a.len() != b.len() => Some("Ok for mismatched lengths".into()),
-                    Err(e) => matches!(
-                        e,
-                        StatError::EmptyInput | StatError::TooFewObservations { .. }
-                    )
-                    .then_some(())
-                    .is_none()
-                    .then(|| format!("unexpected {e:?}")),
+                    Err(e) => fit_err_ok(a, e),
                     Ok(_) => None,
                 },
             );
@@ -206,7 +218,10 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
                 signed_rank_checks(c, &l, &f, &half);
                 // 0/0: every difference exactly 0 (halving could merge subnormal ones).
                 let zero = a.iter().zip(b).all(|(x, y)| x - y == 0.0);
-                let exp = if nf || zero {
+                let one = a.len() == 1;
+                let exp = if one {
+                    Exp::Err(is_few)
+                } else if nf || zero {
                     Exp::OkNan { df: false }
                 } else {
                     Exp::Ok
@@ -232,7 +247,7 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
                     c,
                     format!("{l}.ci(OneSampleH::Mean {{ mu0: 0.0 }}, 0.95)"),
                     || f.ci(h, 0.95),
-                    move |r| ci_chk_nan(nf, 0.95, r, None),
+                    move |r| few_or(one, r, || ci_chk_nan(nf, 0.95, r, None)),
                 );
                 cl(
                     c,
@@ -240,7 +255,7 @@ pub(super) fn htest_onesample(c: &mut Ctx) {
                         "{l}.effect_size(OneSampleH::Mean {{ mu0: 0.0 }}, EffectKind::HedgesG)"
                     ),
                     || f.effect_size(h, EffectKind::HedgesG),
-                    move |r| es_chk_nan(matches!(exp, Exp::OkNan { .. }), true, r),
+                    move |r| few_or(one, r, || es_chk_nan(nf || zero, true, r)),
                 );
             }
         }
@@ -257,7 +272,7 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                 fl.clone(),
                 || TwoSample::fit(a, b).map(|_| ()),
                 |r| match r {
-                    Err(e) => fit_err_ok(if a.len() < 2 { a } else { b }, e),
+                    Err(e) => fit_err_ok(if a.is_empty() { a } else { b }, e),
                     Ok(_) => None,
                 },
             );
@@ -293,7 +308,13 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                     == TwoSampleH::Mean {
                         var: VarAssumption::Welch,
                     };
-                let exp = if nf || zero_zero {
+                // The smaller group's own variance, or the pooled one.
+                let one = a.len().min(b.len()) == 1;
+                let no_pooled = a.len() + b.len() < 3;
+                let few = if vr || welch { one } else { no_pooled };
+                let exp = if few {
+                    Exp::Err(is_few)
+                } else if nf || zero_zero {
                     Exp::OkNan { df: welch }
                 } else if both_const && welch {
                     Exp::OkDfNan
@@ -311,7 +332,7 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                         c,
                         format!("{lab}.test({hl}, {}, {})", side_lit(s), meth_lit(PERM20)),
                         || twice(|| f.test(h, s, PERM20)),
-                        move |r| tr_chk(r, if vr { Exp::Err(is_domain) } else { exp }),
+                        move |r| tr_chk(r, if vr { Exp::Err(is_unsupported) } else { exp }),
                     );
                 }
                 for l in LEVELS {
@@ -323,15 +344,15 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                             if vr {
                                 match r {
                                     Err(e)
-                                        if is_domain(e)
+                                        if is_unsupported(e)
                                             || (is_prob(e) && !(l > 0.0 && l < 1.0)) =>
                                     {
                                         None
                                     }
-                                    r => Some(format!("{r:?}, documented DomainError")),
+                                    r => Some(format!("{r:?}, documented Unsupported")),
                                 }
                             } else {
-                                ci_chk_nan(nf, l, r, None)
+                                few_or(few && l > 0.0 && l < 1.0, r, || ci_chk_nan(nf, l, r, None))
                             }
                         },
                     );
@@ -378,11 +399,18 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
                         }
                         _ => nf || zero_zero,
                     };
+                    let few = match k {
+                        _ if vr => one,
+                        EffectKind::GlassDelta { control: Group::A } => a.len() == 1,
+                        EffectKind::GlassDelta { control: Group::B } => b.len() == 1,
+                        EffectKind::Unstandardised => false,
+                        _ => no_pooled,
+                    };
                     cl(
                         c,
                         format!("{lab}.effect_size({hl}, {})", kind_lit(k)),
                         || f.effect_size(h, k),
-                        move |r| es_chk_nan(nan_ok, allowed, r),
+                        move |r| few_or(few && allowed, r, || es_chk_nan(nan_ok, allowed, r)),
                     );
                 }
             }
@@ -420,10 +448,13 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
         let h = TwoSampleH::Rank { method };
         let hl = format!("TwoSampleH::Rank {{ method: RankMethod::{method:?} }}");
         let small = a.len().min(b.len()) < 10;
+        // No rank variance for Brunner–Munzel.
+        let one = a.len().min(b.len()) == 1;
         let auto = method == RankMethod::Auto;
         for m in [Method::Analytic, PERM20] {
             let analytic = m == Method::Analytic;
-            let mw = method == RankMethod::MannWhitney || auto && analytic && (small || apart);
+            let mw =
+                method == RankMethod::MannWhitney || auto && (one || analytic && (small || apart));
             let ran = if mw {
                 RankMethod::MannWhitney
             } else {
@@ -432,6 +463,7 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
             // Mann–Whitney has a statistic and no p for tied data; Brunner–Munzel is ±∞
             // without df for separated data, and then without an analytic p.
             let exp = match (nan, mw) {
+                (_, false) if one => Exp::Err(is_few),
                 (true, _) => Exp::OkNan { df: !mw },
                 (_, true) => Exp::Ok,
                 _ if tied => Exp::OkNan { df: true },
@@ -462,9 +494,11 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
                 format!("{lab}.ci({hl}, {})", lit(l)),
                 || f.ci(h, l),
                 move |r| match r {
-                    r if !no_ci => ci_chk_nan(nan || tied || apart, l, r, None),
-                    Err(e) if is_domain(e) => None,
-                    r => Some(format!("{r:?}, documented DomainError")),
+                    r if !no_ci => few_or(one && l > 0.0 && l < 1.0, r, || {
+                        ci_chk_nan(nan || tied || apart, l, r, None)
+                    }),
+                    Err(e) if is_unsupported(e) => None,
+                    r => Some(format!("{r:?}, documented Unsupported")),
                 },
             );
         }
@@ -506,10 +540,14 @@ pub(super) fn htest_groups(c: &mut Ctx) {
             gl.clone(),
             || Groups::fit(g).map(|_| ()),
             |r| match r {
-                Err(StatError::TooFewObservations { .. }) | Err(StatError::EmptyInput) => None,
-                Err(e) => Some(format!("unexpected {e:?}")),
-                Ok(_) if g.len() < 2 => Some("Ok with fewer than 2 groups".into()),
-                Ok(_) => None,
+                Err(StatError::EmptyInput) => {
+                    (!g.iter().any(|x| x.is_empty())).then(|| "EmptyInput".into())
+                }
+                // A df for each mean square.
+                r => {
+                    let few = g.len() < 2 || g.iter().all(|x| x.len() == 1);
+                    few_or(few, r, || r.as_ref().err().map(|e| format!("{e:?}")))
+                }
             },
         );
         let Ok(f) = Groups::fit(g) else { continue };
@@ -519,14 +557,14 @@ pub(super) fn htest_groups(c: &mut Ctx) {
         let nan_ok = g.iter().any(|x| nonfinite(x))
             || (g.iter().all(|x| constant(x)) && g.iter().all(|x| x[0] == g[0][0]));
         for s in SIDES {
-            let e = if s == Sidedness::Greater {
+            let e = if s == Sidedness::TwoSided {
                 if nan_ok {
                     Exp::OkNan { df: false }
                 } else {
                     Exp::Ok
                 }
             } else {
-                Exp::Err(is_domain)
+                Exp::Err(is_unsupported)
             };
             cl(
                 c,
@@ -660,8 +698,8 @@ fn bivariate_case(c: &mut Ctx, a: &[f64], b: &[f64], m: CorMethod) {
             || f.ci(BivariateH::Zero, l),
             move |r| {
                 if kendall {
-                    (!matches!(r, Err(e) if is_domain(e)))
-                        .then(|| format!("{r:?}, documented DomainError"))
+                    (!matches!(r, Err(e) if is_unsupported(e)))
+                        .then(|| format!("{r:?}, documented Unsupported"))
                 } else {
                     ci_chk_nan(nan_ok, l, r, Some(few))
                 }
@@ -757,130 +795,110 @@ pub(super) fn htest_table(c: &mut Ctx) {
         let kept = |n: usize, tot: &dyn Fn(usize) -> f64| (0..n).filter(|&i| tot(i) > 0.0).count();
         let empty_margin = kept(t.len(), &|i| t[i].iter().sum()) < 2
             || kept(t[0].len(), &|j| t.iter().map(|r| r[j]).sum()) < 2;
-        for s in SIDES {
-            let e = if s == Sidedness::Greater && !empty_margin {
-                Exp::Ok
-            } else {
-                Exp::Err(is_domain)
-            };
-            cl(
-                c,
-                format!(
-                    "{lab}.test(TableH::Independence, {}, Method::Analytic)",
-                    side_lit(s)
-                ),
-                || twice(|| f.test(TableH::Independence, s, Method::Analytic)),
-                move |r| tr_chk(r, e),
-            );
-        }
-        let integral = t.iter().flatten().all(|v| v.fract() == 0.0)
-            && t.iter().flatten().sum::<f64>() <= u32::MAX as f64;
-        let e = if integral && !empty_margin {
-            Exp::Ok
-        } else {
-            Exp::Err(is_domain)
-        };
-        cl(
-            c,
-            format!(
-                "{lab}.test(TableH::Independence, Sidedness::Greater, {})",
-                meth_lit(PERM20)
-            ),
-            || twice(|| f.test(TableH::Independence, Sidedness::Greater, PERM20)),
-            move |r| tr_chk(r, e),
-        );
-        cl(
-            c,
-            format!("{lab}.ci(TableH::Independence, 0.95)"),
-            || f.ci(TableH::Independence, 0.95),
-            |r| {
-                (!matches!(r, Err(e) if is_domain(e)))
-                    .then(|| format!("{r:?}, documented DomainError"))
-            },
-        );
-        for k in KINDS {
-            let allowed = matches!(k, EffectKind::Default | EffectKind::CramersV);
-            cl(
-                c,
-                format!("{lab}.effect_size(TableH::Independence, {})", kind_lit(k)),
-                || f.effect_size(TableH::Independence, k),
-                move |r| {
-                    es_chk(
-                        allowed,
-                        r,
-                        empty_margin.then_some(is_domain as fn(&StatError) -> bool),
-                    )
-                },
-            );
-        }
-        // Fisher: a 2×2 table of whole counts, total ≤ 2^53, null sd ≤ 1e7.
+        // `Exact`, `ChiSqCorr` and every interval: whole counts, total ≤ 2^53.
         let cells: Vec<f64> = t.iter().flatten().copied().collect();
-        let (n, kk, tot) = (
-            cells[0] + cells[1],
-            cells[0] + cells[2],
-            cells.iter().sum::<f64>(),
-        );
-        let var = n * (kk / tot) * ((tot - kk) / tot) * ((tot - n) / (tot - 1.0));
-        let fisher_ok = t.len() == 2
-            && t.iter().all(|r| r.len() == 2)
-            && cells.iter().all(|v| v.fract() == 0.0)
-            && tot <= 9_007_199_254_740_992.0
-            && !(tot > 1.0 && var > 1e14);
-        let fe = TableH::FisherExact;
-        for s in SIDES {
-            let e = if fisher_ok {
-                Exp::Ok
-            } else {
-                Exp::Err(is_domain)
+        let tot = cells.iter().sum::<f64>();
+        let small = cells.len() == 4;
+        let integral = cells.iter().all(|v| v.fract() == 0.0);
+        let whole: Option<fn(&StatError) -> bool> = if !integral {
+            Some(is_domain)
+        } else if tot > 9_007_199_254_740_992.0 {
+            Some(is_too_large)
+        } else {
+            None
+        };
+        let empty: Option<fn(&StatError) -> bool> = empty_margin.then_some(is_domain);
+        for method in [
+            TableMethod::Auto,
+            TableMethod::Exact,
+            TableMethod::ChiSq,
+            TableMethod::ChiSqCorr,
+        ] {
+            let h = TableH::Independence { method };
+            let hl = format!("TableH::Independence {{ method: TableMethod::{method:?} }}");
+            let by = match method {
+                TableMethod::Auto if small => TableMethod::Exact,
+                TableMethod::Auto => TableMethod::ChiSq,
+                m => m,
             };
-            cl(
-                c,
-                format!(
-                    "{lab}.test(TableH::FisherExact, {}, Method::Analytic)",
-                    side_lit(s)
-                ),
-                || twice(|| f.test(fe, s, Method::Analytic)),
-                move |r| tr_chk(r, e),
-            );
-        }
-        cl(
-            c,
-            format!(
-                "{lab}.test(TableH::FisherExact, Sidedness::TwoSided, {})",
-                meth_lit(PERM20)
-            ),
-            || twice(|| f.test(fe, Sidedness::TwoSided, PERM20)),
-            |r| tr_chk(r, Exp::Err(is_domain)),
-        );
-        let levels: &[f64] = if fisher_ok { &LEVELS } else { &[0.95] };
-        for &l in levels {
-            cl(
-                c,
-                format!("{lab}.ci(TableH::FisherExact, {})", lit(l)),
-                || f.ci(fe, l),
-                move |r| {
-                    ci_chk(
-                        l,
-                        r,
-                        (!fisher_ok).then_some(is_domain as fn(&StatError) -> bool),
-                    )
-                },
-            );
-        }
-        for k in KINDS.into_iter().chain([EffectKind::OddsRatio]) {
-            let allowed = matches!(k, EffectKind::Default | EffectKind::OddsRatio);
-            cl(
-                c,
-                format!("{lab}.effect_size(TableH::FisherExact, {})", kind_lit(k)),
-                || f.effect_size(fe, k),
-                move |r| {
-                    es_chk(
-                        allowed,
-                        r,
-                        (!fisher_ok).then_some(is_domain as fn(&StatError) -> bool),
-                    )
-                },
-            );
+            let exact = by == TableMethod::Exact;
+            let chi = by == TableMethod::ChiSq;
+            // The error of the method on this table, whatever is asked of it.
+            let shape: Option<fn(&StatError) -> bool> = (!small && !chi).then_some(is_domain);
+            let base = shape.or(match by {
+                TableMethod::Exact => whole.or_else(|| {
+                    let (n, kk) = (cells[0] + cells[1], cells[0] + cells[2]);
+                    let var = n * (kk / tot) * ((tot - kk) / tot) * ((tot - n) / (tot - 1.0));
+                    (tot > 1.0 && var > 1e14).then_some(is_too_large as fn(&StatError) -> bool)
+                }),
+                TableMethod::ChiSqCorr => empty.or(whole),
+                _ => empty,
+            });
+            for s in SIDES {
+                let e = match base {
+                    Some(e) => Exp::Err(e),
+                    None if s != Sidedness::TwoSided && !small => Exp::Err(is_unsupported),
+                    None => Exp::Ok,
+                };
+                cl(
+                    c,
+                    format!("{lab}.test({hl}, {}, Method::Analytic)", side_lit(s)),
+                    || twice(|| f.test(h, s, Method::Analytic)),
+                    move |r| tr_chk(r, e),
+                );
+                let e = if shape.is_some() {
+                    Exp::Err(is_domain)
+                } else if !(chi || method == TableMethod::Auto) {
+                    Exp::Err(is_unsupported)
+                } else if empty_margin {
+                    Exp::Err(is_domain)
+                } else if s != Sidedness::TwoSided {
+                    Exp::Err(is_unsupported)
+                } else if !integral {
+                    Exp::Err(is_domain)
+                } else if tot > u32::MAX as f64 {
+                    Exp::Err(is_too_large)
+                } else {
+                    Exp::Ok
+                };
+                cl(
+                    c,
+                    format!("{lab}.test({hl}, {}, {})", side_lit(s), meth_lit(PERM20)),
+                    || twice(|| f.test(h, s, PERM20)),
+                    move |r| tr_chk(r, e),
+                );
+            }
+            let no_ci = if small {
+                if exact { base } else { empty.or(whole) }
+            } else {
+                shape.or(Some(is_unsupported))
+            };
+            let levels: &[f64] = if no_ci.is_none() { &LEVELS } else { &[0.95] };
+            for &l in levels {
+                cl(
+                    c,
+                    format!("{lab}.ci({hl}, {})", lit(l)),
+                    || f.ci(h, l),
+                    move |r| ci_chk(l, r, no_ci),
+                );
+            }
+            for k in KINDS.into_iter().chain([EffectKind::OddsRatio]) {
+                let v = k == EffectKind::CramersV || (k == EffectKind::Default && !small);
+                let allowed =
+                    v || k == EffectKind::Default || (k == EffectKind::OddsRatio && small);
+                let e = base.or(if v { empty } else { None });
+                cl(
+                    c,
+                    format!("{lab}.effect_size({hl}, {})", kind_lit(k)),
+                    || f.effect_size(h, k),
+                    move |r| match (r, e) {
+                        // The table is checked before the kind.
+                        (r, Some(e)) => (!matches!(r, Err(x) if e(x)))
+                            .then(|| format!("{r:?}, documented error")),
+                        (r, None) => es_chk(allowed, r, None),
+                    },
+                );
+            }
         }
     }
 }
@@ -952,10 +970,10 @@ pub(super) fn htest_counts(c: &mut Ctx) {
                     Exp::Err(is_mismatch)
                 } else if bad_e || few {
                     Exp::Err(is_domain)
-                } else if s == Sidedness::Greater {
+                } else if s == Sidedness::TwoSided {
                     Exp::Ok
                 } else {
-                    Exp::Err(is_domain)
+                    Exp::Err(is_unsupported)
                 };
                 cl(
                     c,
@@ -966,18 +984,12 @@ pub(super) fn htest_counts(c: &mut Ctx) {
             }
             cl(
                 c,
-                format!("{lab}.test({hl}, Sidedness::Greater, {})", meth_lit(PERM20)),
-                || twice(|| f.test(h, Sidedness::Greater, PERM20)),
-                move |r| {
-                    tr_chk(
-                        r,
-                        Exp::Err(if mism {
-                            |e: &StatError| is_mismatch(e) || is_domain(e)
-                        } else {
-                            is_domain
-                        }),
-                    )
-                },
+                format!(
+                    "{lab}.test({hl}, Sidedness::TwoSided, {})",
+                    meth_lit(PERM20)
+                ),
+                || twice(|| f.test(h, Sidedness::TwoSided, PERM20)),
+                |r| tr_chk(r, Exp::Err(is_unsupported)),
             );
             for kd in KINDS {
                 let allowed = matches!(kd, EffectKind::Default | EffectKind::CohenW);
@@ -1039,10 +1051,28 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
         };
         let lab = format!("{fl}.unwrap()");
         for &p0 in &p0s {
-            let h = ProportionH::Rate { p0 };
-            let hl = format!("ProportionH::Rate {{ p0: {} }}", lit(p0));
+            let h = ProportionH::Rate {
+                p0,
+                method: ProportionMethod::Exact,
+            };
+            let hl = format!(
+                "ProportionH::Rate {{ p0: {}, method: ProportionMethod::Exact }}",
+                lit(p0)
+            );
             let valid = (0.0..=1.0).contains(&p0);
-            for sd in SIDES {
+            for (method, sd) in [
+                ProportionMethod::Exact,
+                ProportionMethod::Wilson,
+                ProportionMethod::WilsonCorr,
+            ]
+            .into_iter()
+            .flat_map(|m| SIDES.into_iter().map(move |sd| (m, sd)))
+            {
+                let h = ProportionH::Rate { p0, method };
+                let hl = format!(
+                    "ProportionH::Rate {{ p0: {}, method: ProportionMethod::{method:?} }}",
+                    lit(p0)
+                );
                 cl(
                     c,
                     format!("{lab}.test({hl}, {}, Method::Analytic)", side_lit(sd)),
@@ -1055,7 +1085,7 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
                             } else if !valid {
                                 Exp::Err(is_prob)
                             } else if n as u64 > 1 << 53 {
-                                Exp::Err(is_domain)
+                                Exp::Err(is_too_large)
                             } else {
                                 Exp::Ok
                             },
@@ -1070,10 +1100,10 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
                 move |r| {
                     tr_chk(
                         r,
-                        Exp::Err(if valid || p0.is_nan() {
+                        Exp::Err(if p0.is_nan() {
                             is_domain
                         } else {
-                            |e: &StatError| is_domain(e) || is_prob(e)
+                            is_unsupported
                         }),
                     )
                 },
@@ -1090,7 +1120,7 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
                                 .then(|| format!("{r:?}, documented DomainError for a NaN p0"));
                         }
                         if !valid {
-                            return (!matches!(r, Err(e) if is_prob(e) || (!allowed && is_domain(e)))).then(|| format!("{r:?} for p0 outside [0, 1]"));
+                            return (!matches!(r, Err(e) if is_prob(e) || (!allowed && is_unsupported(e)))).then(|| format!("{r:?} for p0 outside [0, 1]"));
                         }
                         es_chk(allowed, r, None)
                     },
@@ -1098,17 +1128,37 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
             }
         }
         for l in LEVELS {
-            cl(
-                c,
-                format!("{lab}.ci(ProportionH::Rate {{ p0: 0.5 }}, {})", lit(l)),
-                || f.ci(ProportionH::Rate { p0: 0.5 }, l),
-                |r| ci_chk(l, r, None),
-            );
+            for method in [
+                ProportionMethod::WilsonCorr,
+                ProportionMethod::Exact,
+                ProportionMethod::Wilson,
+            ] {
+                let h = ProportionH::Rate { p0: 0.5, method };
+                cl(
+                    c,
+                    format!(
+                        "{lab}.ci(ProportionH::Rate {{ p0: 0.5, method: ProportionMethod::{method:?} }}, {})",
+                        lit(l)
+                    ),
+                    || f.ci(h, l),
+                    |r| ci_chk(l, r, None),
+                );
+            }
         }
         cl(
             c,
-            format!("{lab}.ci(ProportionH::Rate {{ p0: f64::NAN }}, 0.95)"),
-            || f.ci(ProportionH::Rate { p0: NAN }, 0.95),
+            format!(
+                "{lab}.ci(ProportionH::Rate {{ p0: f64::NAN, method: ProportionMethod::Exact }}, 0.95)"
+            ),
+            || {
+                f.ci(
+                    ProportionH::Rate {
+                        p0: NAN,
+                        method: ProportionMethod::Exact,
+                    },
+                    0.95,
+                )
+            },
             |r| {
                 (!matches!(r, Err(e) if is_domain(e)))
                     .then(|| format!("{r:?}, documented DomainError"))
@@ -1242,15 +1292,13 @@ pub(super) fn htest_ols(c: &mut Ctx) {
             fl.clone(),
             || Ols::fit(&d.x, d.n, d.p, &d.y),
             |r| match r {
-                Err(StatError::DomainError(_)) => {
-                    (!d.x.iter().chain(&d.y).any(|v| v.is_infinite()))
-                        .then(|| "DomainError without ±inf".into())
-                }
+                Err(StatError::NonFinite(_)) => (!d.x.iter().chain(&d.y).any(|v| v.is_infinite()))
+                    .then(|| "NonFinite without ±inf".into()),
                 Err(StatError::TooFewObservations { .. })
                 | Err(StatError::RankDeficient { .. }) => None,
                 Err(e) => Some(format!("unexpected {e:?}")),
                 Ok(_) if d.x.iter().chain(&d.y).any(|v| v.is_infinite()) => {
-                    Some("Ok with ±inf (documented DomainError)".into())
+                    Some("Ok with ±inf (documented NonFinite)".into())
                 }
                 Ok(f) => {
                     let all: Vec<f64> = f
@@ -1320,8 +1368,10 @@ pub(super) fn htest_ols(c: &mut Ctx) {
                 s.len() == cols.len()
             };
             for s in SIDES {
-                let ex = if !valid || (cols.len() > 1 && s != Sidedness::Greater) {
+                let ex = if !valid {
                     Exp::Err(is_domain)
+                } else if cols.len() > 1 && s != Sidedness::TwoSided {
+                    Exp::Err(is_unsupported)
                 } else if nan_in {
                     Exp::OkNan { df: false }
                 } else {
@@ -1362,11 +1412,6 @@ pub(super) fn htest_ols(c: &mut Ctx) {
                     );
                 }
             }
-            let side = if cols.len() > 1 {
-                Sidedness::Greater
-            } else {
-                Sidedness::TwoSided
-            };
             let tested_const = valid
                 && cols.iter().any(|&j| {
                     let cj = &d.x[j * d.n..(j + 1) * d.n];
@@ -1381,8 +1426,11 @@ pub(super) fn htest_ols(c: &mut Ctx) {
             };
             cl(
                 c,
-                format!("{lab}.test({hl}, {}, {})", side_lit(side), meth_lit(PERM20)),
-                || twice(|| f.test(h, side, PERM20)),
+                format!(
+                    "{lab}.test({hl}, Sidedness::TwoSided, {})",
+                    meth_lit(PERM20)
+                ),
+                || twice(|| f.test(h, Sidedness::TwoSided, PERM20)),
                 move |r| tr_chk(r, ex),
             );
             for l in LEVELS {
@@ -1393,8 +1441,10 @@ pub(super) fn htest_ols(c: &mut Ctx) {
                     || f.ci(h, l),
                     move |r| {
                         if !one_col {
-                            return (!matches!(r, Err(e) if is_domain(e) || is_prob(e)))
-                                .then(|| format!("{r:?}, documented DomainError"));
+                            let kind: fn(&StatError) -> bool =
+                                if valid { is_unsupported } else { is_domain };
+                            return (!matches!(r, Err(e) if kind(e) || is_prob(e)))
+                                .then(|| format!("{r:?}, documented error"));
                         }
                         ci_chk_nan(nan_in, l, r, None)
                     },
@@ -1410,7 +1460,14 @@ pub(super) fn htest_ols(c: &mut Ctx) {
                     c,
                     format!("{lab}.effect_size({hl}, {})", kind_lit(k)),
                     || f.effect_size(h, k),
-                    |r| es_chk_nan(nan_in, allowed, r),
+                    |r| {
+                        // The columns are checked before the kind.
+                        if !valid {
+                            return (!matches!(r, Err(e) if is_domain(e)))
+                                .then(|| format!("{r:?}, documented DomainError"));
+                        }
+                        es_chk_nan(nan_in, allowed, r)
+                    },
                 );
             }
         }

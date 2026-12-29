@@ -5,7 +5,7 @@
 /// parameter is above its null value; each fit names its parameter. For a
 /// permutation p-value (`resample::NullDist`) the variants compare draws as
 /// below; a draw equal to the observed value up to rounding also counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sidedness {
     /// Lower tail: a draw is extreme when `draw ≤ observed`.
     Less,
@@ -14,6 +14,7 @@ pub enum Sidedness {
     /// Both tails: a draw is extreme when `|draw| ≥ |observed|`. Assumes the
     /// statistic is centred at zero under the null (true for difference /
     /// contrast statistics, the usual permutation-test inputs).
+    #[default]
     TwoSided,
 }
 

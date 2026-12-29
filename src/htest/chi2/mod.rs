@@ -1,6 +1,6 @@
-//! χ² tests: independence ([`Table`]) and goodness of fit ([`Counts`]),
-//! with p-values via the upper incomplete gamma gamma_q; Fisher's exact test
-//! of a 2×2 [`Table`].
+//! Tests of counts: independence in a [`Table`], by χ² or for a 2×2 table by
+//! Fisher's exact test, and goodness of fit ([`Counts`]). χ² p-values come from
+//! the upper incomplete gamma gamma_q.
 use crate::htest::scale::square_inexact;
 use crate::math::{pow2, scaled};
 use crate::special::gamma_q;
@@ -8,10 +8,11 @@ use alloc::vec::Vec;
 
 mod counts;
 mod ext;
+mod odds;
 mod table;
 
 pub use counts::{Counts, CountsH};
-pub use table::{Table, TableH};
+pub use table::{Table, TableH, TableMethod};
 
 /// χ² upper-tail p-value: Q(df/2, χ²/2).
 fn chi2_sf(chi2: f64, df: f64) -> f64 {

@@ -50,16 +50,12 @@ pub(in crate::htest) fn pooled2(a: &[f64], b: &[f64]) -> Pooled2 {
 /// `i·n − j·m`, `j·m − i·n` or `|i·n − j·m|` over the tie-group ends, with
 /// `i`, `j` the counts of A and B values up to that end.
 pub(in crate::htest) fn ks2_stat(p: &Pooled2, side: Sidedness) -> u64 {
-    let (m, n) = (i128::from(p.m), i128::from(p.n));
-    let (mut i, mut j, mut best) = (0i128, 0i128, 0i128);
+    // `i·n − j·m` is at most m·n ≤ 2⁶² in size: `order` is `u32`, so m + n ≤ 2³².
+    let (m, n) = (p.m as i64, p.n as i64);
+    let (mut diff, mut best) = (0i64, 0i64);
     for (&is_a, &end) in p.in_a.iter().zip(&p.end) {
-        if is_a {
-            i += 1;
-        } else {
-            j += 1;
-        }
+        diff += if is_a { n } else { -m };
         if end {
-            let diff = i * n - j * m;
             best = best.max(match side {
                 Sidedness::Greater => diff,
                 Sidedness::Less => -diff,
@@ -70,19 +66,11 @@ pub(in crate::htest) fn ks2_stat(p: &Pooled2, side: Sidedness) -> u64 {
     best as u64
 }
 
-/// The values as `u64` keys in the order of `total_cmp`, sorted. −0.0 is
-/// folded into 0.0 first, so two values are equal exactly when their keys are
-/// (NaN aside). Sorting integers takes about half the time of sorting the same
-/// values through `total_cmp`.
-fn sorted_keys(x: &[f64]) -> Vec<u64> {
-    let mut keys: Vec<u64> = x
-        .iter()
-        .map(|&v| {
-            let bits = (v + 0.0).to_bits();
-            // The sign bit of a non-negative value is flipped, every bit of a negative one.
-            bits ^ (((bits as i64 >> 63) as u64) | 1 << 63)
-        })
-        .collect();
+/// The [`math::order_key`] of the values, sorted. −0.0 is folded into 0.0 first,
+/// so two values are equal exactly when their keys are (NaN aside).
+fn sorted_keys(x: &[f64]) -> Vec<i64> {
+    let key = |v: &f64| math::order_key((v + 0.0).to_bits() as i64);
+    let mut keys: Vec<i64> = x.iter().map(key).collect();
     keys.sort_unstable();
     keys
 }

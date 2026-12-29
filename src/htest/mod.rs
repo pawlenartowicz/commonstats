@@ -51,6 +51,8 @@
 //! | R `wilcox.test(a, b, paired = TRUE)` | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] | Zero differences are treated the same. R uses the normal approximation from 50 pairs. It ranks the rounded differences, so equal differences of decimal data, such as 0.3 − 0.1 and 0.2, can miss their tie. |
 //! | SciPy `wilcoxon(a, b)` | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] | SciPy drops zero differences by default, and for a two-sided test it reports the smaller of W⁺ and W⁻. Here zeros keep their place in the ranking, and the statistic is W⁺. |
 //! | SciPy `ttest_ind(a, b)` | [`TwoSampleH::Mean`] | SciPy's default is Student's t. Here [`VarAssumption::default`] is Welch, as in R's `t.test`. |
+//! | R `fisher.test(m)`, SciPy `fisher_exact(m)` | [`TableH::Independence`] with [`TableMethod::Exact`] | 2×2 tables only. The two-sided p is twice the smaller tail, so it always agrees with the interval. R and SciPy sum the outcomes no more likely than the observed one, which differs unless two row or column totals are equal. |
+//! | R `chisq.test(m)`, SciPy `chi2_contingency(m)` | [`TableH::Independence`] with [`TableMethod::ChiSqCorr`] for a 2×2 table, [`TableMethod::ChiSq`] for a larger one | They apply Yates' correction to a 2×2 table by default. Here [`TableMethod::default`] is Fisher's exact test for one. |
 //!
 //! ## What the accuracy table covers
 //!
@@ -120,14 +122,14 @@ mod two_sample;
 
 pub use crate::Sidedness;
 pub use anova::{Groups, GroupsH};
-pub use chi2::{Counts, CountsH, Table, TableH};
+pub use chi2::{Counts, CountsH, Table, TableH, TableMethod};
 pub use cor::{Bivariate, BivariateH, CorMethod};
 pub use gof::{Gof, GofH, KsExact};
 pub use logistic::{Logistic, LogisticH};
 pub use ols::{Ols, OlsH};
 pub use one_sample::{OneSample, OneSampleH};
 pub use padjust::p_adjust_bh;
-pub use proportion::{Proportion, ProportionH};
+pub use proportion::{Proportion, ProportionH, ProportionMethod};
 pub use result::{Ci, EffectKind, EffectSize, Group, Method, PermInfo, TestResult};
 pub use two_sample::{RankMethod, TwoSample, TwoSampleH, VarAssumption};
 

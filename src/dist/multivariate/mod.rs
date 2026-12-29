@@ -317,9 +317,11 @@ impl MultivariateNormal {
     /// - [`StatError::EmptyInput`] if `mean` is empty.
     /// - [`StatError::MismatchedLengths`] if `cov.len() != p²` (`a = p²`, or
     ///   `usize::MAX` where `p²` overflows).
-    /// - [`StatError::DomainError`] if an entry of `mean` or of the lower
-    ///   triangle of `cov` is not finite, or a diagonal entry of `cov` is
-    ///   subnormal (above 0, below `f64::MIN_POSITIVE`).
+    /// - [`StatError::DomainError`] if an entry of `mean` is not finite, or a
+    ///   diagonal entry of `cov` is subnormal (above 0, below
+    ///   `f64::MIN_POSITIVE`).
+    /// - [`StatError::NonFinite`] if an entry of the lower triangle of `cov` is
+    ///   not finite.
     /// - [`StatError::NotPositiveDefinite`] from [`linalg::cholesky`] if `cov`
     ///   is not positive definite in floating point, or, where the
     ///   double-double factor is built, if it finds a pivot at or below 0.
@@ -347,7 +349,7 @@ impl MultivariateNormal {
     pub fn new_with(mean: &[f64], cov: &[f64], precision: MvnPrecision) -> Result<Self, StatError> {
         let (p, pp) = check_shape(mean, cov)?;
         if (0..p).any(|j| cov[j * p + j..(j + 1) * p].iter().any(|v| !v.is_finite())) {
-            return Err(StatError::DomainError(
+            return Err(StatError::NonFinite(
                 "MultivariateNormal: cov must be finite in its lower triangle",
             ));
         }
@@ -429,8 +431,9 @@ impl MultivariateNormal {
     ///   `usize::MAX` where `p²` overflows).
     /// - [`StatError::NotPositiveDefinite`] `{ column: j }` if `L_jj` is not a
     ///   finite number above 0.
-    /// - [`StatError::DomainError`] if an entry of `mean` is not finite, an
-    ///   `L_jj` is subnormal, or an entry below the diagonal is not finite.
+    /// - [`StatError::DomainError`] if an entry of `mean` is not finite or an
+    ///   `L_jj` is subnormal.
+    /// - [`StatError::NonFinite`] if an entry below the diagonal is not finite.
     pub fn from_cholesky(mean: &[f64], l: &[f64]) -> Result<Self, StatError> {
         Self::from_cholesky_with(mean, l, MvnPrecision::Auto)
     }
@@ -459,7 +462,7 @@ impl MultivariateNormal {
                 ));
             }
             if l[j * p + j + 1..(j + 1) * p].iter().any(|v| !v.is_finite()) {
-                return Err(StatError::DomainError(
+                return Err(StatError::NonFinite(
                     "MultivariateNormal: L must be finite below the diagonal",
                 ));
             }

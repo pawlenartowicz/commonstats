@@ -117,12 +117,13 @@ pub(super) fn linalg_fam(c: &mut Ctx) {
             ql.clone(),
             || qr(x, n, p).map(|f| (f.n(), f.p(), f.xtx_inv())),
             |r| match r {
-                Err(StatError::DomainError(_)) => (n >= p && x.iter().all(|v| v.is_finite()))
-                    .then(|| "DomainError for finite n >= p".into()),
+                Err(StatError::DomainError(_)) => (n >= p).then(|| "DomainError for n >= p".into()),
+                Err(StatError::NonFinite(_)) => (n < p || x.iter().all(|v| v.is_finite()))
+                    .then(|| "NonFinite for finite x or n < p".into()),
                 Err(StatError::RankDeficient { .. }) => None,
                 Err(e) => Some(format!("{e:?}")),
                 Ok(_) if n < p || x.iter().any(|v| !v.is_finite()) => {
-                    Some("Ok, documented DomainError".into())
+                    Some("Ok, documented error".into())
                 }
                 Ok((fnn, fp, _)) if (*fnn, *fp) != (n, p) => Some("n()/p() not echoed".into()),
                 Ok((_, _, inv)) => {
@@ -268,8 +269,8 @@ pub(super) fn linalg_fam(c: &mut Ctx) {
                 format!("{lab}.refactor(&[NaN, ..])"),
                 || f.refactor(&bad),
                 |r| {
-                    (!matches!(r, Err(e) if is_domain(e)))
-                        .then(|| format!("{r:?}, documented DomainError"))
+                    (!matches!(r, Err(e) if is_nonfinite(e)))
+                        .then(|| format!("{r:?}, documented NonFinite"))
                 },
             );
         }

@@ -223,7 +223,7 @@ pub trait DiscreteCdf: Distribution {
     /// of the support.
     ///
     /// # Errors
-    /// `ProbabilityOutOfRange(p)` when `p ∉ [0, 1]`; `DomainError` when the
+    /// `ProbabilityOutOfRange(p)` when `p ∉ [0, 1]`; `TooLarge` when the
     /// quantile exceeds `i64::MAX`: at `p = 1` on an unbounded support
     /// (`Poisson`, `NegBinomial`, `Geometric` with success probability < 1),
     /// where it is +∞, or at `p < 1` for parameters that put it that far out.

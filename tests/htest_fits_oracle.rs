@@ -6,8 +6,8 @@
 use commonstats::error::StatError;
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Counts, CountsH, EffectKind, Group, Groups, GroupsH, Method,
-    OneSample, OneSampleH, Proportion, ProportionH, Sidedness, Table, TableH, TwoSample,
-    TwoSampleH, VarAssumption,
+    OneSample, OneSampleH, Proportion, ProportionH, ProportionMethod, Sidedness, Table, TableH,
+    TableMethod, TwoSample, TwoSampleH, VarAssumption,
 };
 use serde::Deserialize;
 
@@ -30,6 +30,10 @@ struct SideCase {
     side: String,
     expected: f64,
 }
+
+const AUTO: TableH = TableH::Independence {
+    method: TableMethod::Auto,
+};
 
 #[test]
 fn one_sided_p_matches_r() {
@@ -88,10 +92,12 @@ struct BinomCase {
     p0: f64,
     side: String,
     expected: f64,
+    wilson: f64,
+    wilson_corr: f64,
 }
 
 #[test]
-fn binomial_test_matches_r() {
+fn proportion_test_matches_r() {
     // Relative only (an exact 0 or 1 must come out exact). n = 1e6 tails down
     // to 1e-86 come from the incomplete beta at shapes ≈ 1e6.
     let tol = || Tol {
@@ -101,13 +107,21 @@ fn binomial_test_matches_r() {
     let f: Cases<BinomCase> = load("htest_binom");
     for c in &f.cases {
         let s = side(&c.side);
-        let r = Proportion::fit(c.x, c.n)
-            .unwrap()
-            .test(ProportionH::Rate { p0: c.p0 }, s, AN)
-            .unwrap();
-        assert_eq!((r.statistic, r.df), (c.x as f64, Some(c.n as f64)));
-        let label = format!("binom({}, {}, {}) {}", c.x, c.n, c.p0, c.side);
-        assert_close(&label, r.p_value, c.expected, tol());
+        for (method, want) in [
+            (ProportionMethod::Exact, c.expected),
+            (ProportionMethod::Wilson, c.wilson),
+            (ProportionMethod::WilsonCorr, c.wilson_corr),
+        ] {
+            let r = Proportion::fit(c.x, c.n)
+                .unwrap()
+                .test(ProportionH::Rate { p0: c.p0, method }, s, AN)
+                .unwrap();
+            if method == ProportionMethod::Exact {
+                assert_eq!((r.statistic, r.df), (c.x as f64, Some(c.n as f64)));
+            }
+            let label = format!("{method:?}({}, {}, {}) {}", c.x, c.n, c.p0, c.side);
+            assert_close(&label, r.p_value, want, tol());
+        }
     }
     assert_eq!(f.cases.len(), 60);
 }
@@ -119,35 +133,52 @@ struct PropCiCase {
     level: f64,
     lower: f64,
     upper: f64,
+    wilson_lower: f64,
+    wilson_upper: f64,
+    corrected_lower: f64,
+    corrected_upper: f64,
 }
 
 #[test]
-fn proportion_ci_matches_statsmodels() {
+fn proportion_ci_matches_r() {
     let f: Cases<PropCiCase> = load("htest_prop_ci");
     for c in &f.cases {
-        let ci = Proportion::fit(c.x, c.n)
-            .unwrap()
-            .ci(ProportionH::Rate { p0: 0.5 }, c.level)
-            .unwrap();
-        for (end, got, want) in [("lower", ci.lower, c.lower), ("upper", ci.upper, c.upper)] {
-            let label = format!("wald({}, {}, {}) {end}", c.x, c.n, c.level);
-            let tol = Tol {
-                rel: 1e-14,
-                abs: 0.0,
-            };
-            assert_close(&label, got, want, tol);
+        for (method, lower, upper) in [
+            (ProportionMethod::Exact, c.lower, c.upper),
+            (ProportionMethod::Wilson, c.wilson_lower, c.wilson_upper),
+            (
+                ProportionMethod::WilsonCorr,
+                c.corrected_lower,
+                c.corrected_upper,
+            ),
+        ] {
+            let ci = Proportion::fit(c.x, c.n)
+                .unwrap()
+                .ci(ProportionH::Rate { p0: 0.5, method }, c.level)
+                .unwrap();
+            for (end, got, want) in [("lower", ci.lower, lower), ("upper", ci.upper, upper)] {
+                let label = format!("prop_ci({}, {}, {}) {method:?} {end}", c.x, c.n, c.level);
+                let tol = Tol {
+                    rel: 1e-14,
+                    abs: 0.0,
+                };
+                assert_close(&label, got, want, tol);
+            }
         }
     }
-    assert_eq!(f.cases.len(), 24);
+    assert_eq!(f.cases.len(), 60);
 }
 
 /// Up to n = 2⁵³ every count is an f64. Above it the exact test refuses, and the
-/// interval and the effect size, which need only p̂ and n to f64 precision, go on.
+/// interval and the effect size, which need the counts only to f64 precision, go on.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn proportion_counts_above_2_pow_53() {
     let p0 = 1.0 - f64::EPSILON / 2.0;
-    let h = ProportionH::Rate { p0 };
+    let h = ProportionH::Rate {
+        p0,
+        method: ProportionMethod::Exact,
+    };
     // P(X ≥ n) = (1 − 2⁻⁵³)^(2⁵³) = e^(−1 − 2⁻⁵⁴ − …).
     let n = 1usize << 53;
     let r = Proportion::fit(n, n)
@@ -159,14 +190,14 @@ fn proportion_counts_above_2_pow_53() {
         let f = Proportion::fit(n, n).unwrap();
         for s in [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided] {
             assert!(
-                matches!(f.test(h, s, AN), Err(StatError::DomainError(_))),
+                matches!(f.test(h, s, AN), Err(StatError::TooLarge(_))),
                 "{n} {s:?}"
             );
         }
         let e = f.effect_size(h, EffectKind::Default).unwrap();
         assert_eq!(e.value, f64::EPSILON / 2.0);
     }
-    // 1.959964·√(¼/2⁶⁰) = 1.959964·2⁻³¹
+    // The normal limit 1.959964·√(¼/2⁶⁰) = 1.959964·2⁻³¹, off by O(2⁻⁶⁰).
     let f = Proportion::fit(1 << 59, 1 << 60).unwrap();
     let ci = f.ci(h, 0.95).unwrap();
     let half = 1.959_963_984_540_054 / f64::from(1u32 << 31);
@@ -251,7 +282,7 @@ fn effect_sizes_match_r_effectsize() {
 
 #[test]
 fn errors_follow_the_hypothesis() {
-    let dom = |r: Result<(), StatError>| matches!(r, Err(StatError::DomainError(_)));
+    let unsupported = |r: Result<(), StatError>| matches!(r, Err(StatError::Unsupported(_)));
     let g: [&[f64]; 2] = [&[1., 2., 3.], &[2., 4., 5.]];
     let groups = Groups::fit(&g).unwrap();
     let table = Table::fit(&g).unwrap();
@@ -262,26 +293,35 @@ fn errors_follow_the_hypothesis() {
     let two = TwoSample::fit(&[1., 2., 3.], &[2., 4., 5.]).unwrap();
     let one = OneSample::fit(&[1., 2., 3.]).unwrap();
     let mu = OneSampleH::Mean { mu0: 0.0 };
-    for s in [Sidedness::Less, Sidedness::TwoSided] {
-        assert!(dom(groups.test(GroupsH::Omnibus, s, AN).map(drop)), "{s:?}");
-        assert!(dom(table.test(TableH::Independence, s, AN).map(drop)));
-        assert!(dom(counts.test(gof, s, AN).map(drop)));
+    for s in [Sidedness::Less, Sidedness::Greater] {
+        assert!(
+            unsupported(groups.test(GroupsH::Omnibus, s, AN).map(drop)),
+            "{s:?}"
+        );
+        assert!(unsupported(table.test(AUTO, s, AN).map(drop)));
+        assert!(unsupported(counts.test(gof, s, AN).map(drop)));
     }
-    assert!(dom(table.ci(TableH::Independence, 0.95).map(drop)));
-    assert!(dom(two.ci(TwoSampleH::Var, 0.95).map(drop)));
-    assert!(dom(one.effect_size(mu, EffectKind::EtaSquared).map(drop)));
-    assert!(dom(one
-        .effect_size(mu, EffectKind::GlassDelta { control: Group::A })
-        .map(drop)));
-    assert!(dom(two
-        .effect_size(TwoSampleH::Var, EffectKind::CohenD)
-        .map(drop)));
-    assert!(dom(groups
-        .effect_size(GroupsH::Omnibus, EffectKind::CramersV)
-        .map(drop)));
-    assert!(dom(table
-        .effect_size(TableH::Independence, EffectKind::CohenW)
-        .map(drop)));
+    assert!(unsupported(table.ci(AUTO, 0.95).map(drop)));
+    assert!(unsupported(two.ci(TwoSampleH::Var, 0.95).map(drop)));
+    assert!(unsupported(
+        one.effect_size(mu, EffectKind::EtaSquared).map(drop)
+    ));
+    assert!(unsupported(
+        one.effect_size(mu, EffectKind::GlassDelta { control: Group::A })
+            .map(drop)
+    ));
+    assert!(unsupported(
+        two.effect_size(TwoSampleH::Var, EffectKind::CohenD)
+            .map(drop)
+    ));
+    assert!(unsupported(
+        groups
+            .effect_size(GroupsH::Omnibus, EffectKind::CramersV)
+            .map(drop)
+    ));
+    assert!(unsupported(
+        table.effect_size(AUTO, EffectKind::CohenW).map(drop)
+    ));
 
     assert_eq!(
         OneSample::fit_paired(&[1., 2.], &[1., 2., 3.]).map(drop),
@@ -293,7 +333,7 @@ fn errors_follow_the_hypothesis() {
                 CountsH::Gof {
                     expected: &[1., 2.]
                 },
-                Sidedness::Greater,
+                Sidedness::TwoSided,
                 AN
             )
             .map(drop),
@@ -311,8 +351,15 @@ fn errors_follow_the_hypothesis() {
     );
     let prop = Proportion::fit(3, 10).unwrap();
     assert_eq!(
-        prop.test(ProportionH::Rate { p0: 1.5 }, Sidedness::Less, AN)
-            .map(drop),
+        prop.test(
+            ProportionH::Rate {
+                p0: 1.5,
+                method: ProportionMethod::Exact
+            },
+            Sidedness::Less,
+            AN
+        )
+        .map(drop),
         Err(StatError::ProbabilityOutOfRange(1.5))
     );
 }
@@ -325,7 +372,7 @@ fn gof_rescales_expected_proportions() -> Result<(), StatError> {
     let h = CountsH::Gof {
         expected: &[0.25; 4],
     };
-    let r = f.test(h, Sidedness::Greater, Method::Analytic)?;
+    let r = f.test(h, Sidedness::TwoSided, Method::Analytic)?;
     assert!((r.statistic - 20.0).abs() < 1e-12, "χ² {}", r.statistic);
     let w = f.effect_size(h, EffectKind::CohenW)?;
     assert!((w.value - 0.2f64.sqrt()).abs() < 1e-15);
@@ -408,7 +455,7 @@ fn scaled_run(k: i32, up: impl Fn(f64) -> f64) -> Vec<u64> {
         push_r(
             &mut out,
             &groups
-                .test(GroupsH::Omnibus, Sidedness::Greater, m)
+                .test(GroupsH::Omnibus, Sidedness::TwoSided, m)
                 .unwrap(),
         );
     }
@@ -613,7 +660,7 @@ fn htest_nan_inf_zero_spread() -> Result<(), StatError> {
     all_nan(&OneSample::fit(&xs)?)?;
     let r = OneSample::fit(&nan::complete(&xs)?)?.test(mu(0.0), Sidedness::TwoSided, AN)?;
     assert_eq!((r.statistic, r.df), (2.0, Some(1.0)));
-    assert_eq!(r.p_value, 0.2951672353008665);
+    assert!((r.p_value / 0.2951672353008665 - 1.0).abs() <= 1e-14);
     let (a, b) = ([1.0, 2.0, 4.0, nan_], [0.5, 1.0, 2.5, 1.0]);
     all_nan(&OneSample::fit_paired(&a, &b)?)?;
     let (ca, cb) = nan::complete_pairs(&a, &b)?;
@@ -669,7 +716,7 @@ fn htest_nan_inf_zero_spread() -> Result<(), StatError> {
             }
         }
         let g = Groups::fit(&[&y, &x])?;
-        let r = g.test(GroupsH::Omnibus, Sidedness::Greater, AN)?;
+        let r = g.test(GroupsH::Omnibus, Sidedness::TwoSided, AN)?;
         assert!(r.statistic.is_nan() && r.p_value.is_nan());
         assert!(
             g.effect_size(GroupsH::Omnibus, EffectKind::Default)?
@@ -709,7 +756,7 @@ fn htest_nan_inf_zero_spread() -> Result<(), StatError> {
         assert!(two.effect_size(h, EffectKind::Default)?.value.is_nan());
     }
     let g = Groups::fit(&[&two_two, &two_two])?;
-    let r = g.test(GroupsH::Omnibus, Sidedness::Greater, AN)?;
+    let r = g.test(GroupsH::Omnibus, Sidedness::TwoSided, AN)?;
     assert!(r.statistic.is_nan() && r.p_value.is_nan());
     assert!(
         g.effect_size(GroupsH::Omnibus, EffectKind::Default)?
@@ -751,7 +798,10 @@ fn htest_nan_inf_zero_spread() -> Result<(), StatError> {
     assert!(dom(f.ci(mu(nan_), 0.95).map(drop)));
     assert!(dom(f.effect_size(mu(nan_), EffectKind::CohenD).map(drop)));
     let prop = Proportion::fit(3, 10)?;
-    let rate = ProportionH::Rate { p0: nan_ };
+    let rate = ProportionH::Rate {
+        p0: nan_,
+        method: ProportionMethod::Exact,
+    };
     assert!(dom(prop.test(rate, Sidedness::TwoSided, AN).map(drop)));
     assert!(dom(prop.ci(rate, 0.95).map(drop)));
     assert!(dom(prop.effect_size(rate, EffectKind::Default).map(drop)));

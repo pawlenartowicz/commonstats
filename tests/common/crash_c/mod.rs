@@ -158,8 +158,31 @@ enum Exp {
 fn is_domain(e: &StatError) -> bool {
     matches!(e, StatError::DomainError(_))
 }
+fn is_unsupported(e: &StatError) -> bool {
+    matches!(e, StatError::Unsupported(_))
+}
+fn is_nonfinite(e: &StatError) -> bool {
+    matches!(e, StatError::NonFinite(_))
+}
+fn is_too_large(e: &StatError) -> bool {
+    matches!(e, StatError::TooLarge(_))
+}
 fn is_prob(e: &StatError) -> bool {
     matches!(e, StatError::ProbabilityOutOfRange(_))
+}
+fn is_few(e: &StatError) -> bool {
+    matches!(e, StatError::TooFewObservations { .. })
+}
+/// Where `few`, the call must give `TooFewObservations`; elsewhere `check` decides.
+fn few_or<T: std::fmt::Debug>(
+    few: bool,
+    r: &Result<T, StatError>,
+    check: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !few {
+        return check();
+    }
+    (!matches!(r, Err(e) if is_few(e))).then(|| format!("{r:?}, documented TooFewObservations"))
 }
 fn is_mismatch(e: &StatError) -> bool {
     matches!(e, StatError::MismatchedLengths { .. })
@@ -300,7 +323,7 @@ fn constant(x: &[f64]) -> bool {
     x.windows(2).all(|w| w[0] == w[1])
 }
 
-/// Effect-size check: an allowed kind must be Ok and not NaN, any other kind DomainError.
+/// Effect-size check: an allowed kind must be Ok and not NaN, any other kind Unsupported.
 /// `data_err` lists data-dependent errors an allowed kind may still give.
 fn es_chk(
     allowed: bool,
@@ -315,7 +338,7 @@ fn es_chk(
         Ok(e) if e.kind == EffectKind::Default => Some("kind left as Default".into()),
         Ok(e) if e.value.is_nan() => Some("Ok(NaN)".into()),
         Ok(_) => None,
-        Err(e) if !allowed => (!is_domain(e)).then(|| format!("wrong error {e:?}")),
+        Err(e) if !allowed => (!is_unsupported(e)).then(|| format!("wrong error {e:?}")),
         Err(e) => match data_err {
             Some(f) if f(e) => None,
             _ => Some(format!("Err({e:?}) for a documented kind")),

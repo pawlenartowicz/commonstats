@@ -15,10 +15,10 @@ use alloc::vec::Vec;
 /// Raise: `Ok` when `xs` holds no NaN (an empty slice included).
 ///
 /// # Errors
-/// [`StatError::DomainError`]`("NaN in data")` when any value is NaN.
+/// [`StatError::NonFinite`]`("NaN in data")` when any value is NaN.
 pub fn check(xs: &[f64]) -> Result<(), StatError> {
     if xs.iter().any(|x| x.is_nan()) {
-        Err(StatError::DomainError("NaN in data"))
+        Err(StatError::NonFinite("NaN in data"))
     } else {
         Ok(())
     }
@@ -73,7 +73,7 @@ pub fn complete_pairs(a: &[f64], b: &[f64]) -> Result<(Vec<f64>, Vec<f64>), Stat
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] when `x.len() != n·p` or `y.len() != n`;
-/// [`StatError::DomainError`] when `n·p` overflows `usize`;
+/// [`StatError::TooLarge`] when `n·p` overflows `usize`;
 /// [`StatError::EmptyInput`] when `n` is 0; [`StatError::AllNaN`] when no row
 /// survives.
 pub fn complete_rows(
@@ -123,10 +123,7 @@ mod tests {
     }
     #[test]
     fn nan_helpers() {
-        assert_eq!(
-            check(&[1.0, NAN]),
-            Err(StatError::DomainError("NaN in data"))
-        );
+        assert_eq!(check(&[1.0, NAN]), Err(StatError::NonFinite("NaN in data")));
         assert_eq!(check(&[1.0, INF]), Ok(()));
         assert_eq!(check(&[]), Ok(()));
         assert_eq!(

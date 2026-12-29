@@ -4,7 +4,7 @@ version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"  # edition 2024 floor; CI checks the library (--all-features --lib) on 1.85
 license = "MIT OR Apache-2.0"
-description = "WASM-first Rust statistics: descriptives, hypothesis tests, distributions, density estimation, transforms, and resampling — validated against SciPy/R."
+description = "Everyday statistics, accurate over the whole f64 range: descriptives, classical tests, distributions, density, transforms and resampling"
 repository = "https://github.com/pawlenartowicz/commonstats"
 documentation = "https://docs.rs/commonstats"
 readme = "README.md"
@@ -13,11 +13,16 @@ keywords = ["statistics", "stats", "wasm", "distributions", "hypothesis-testing"
 categories = ["mathematics", "science", "wasm"]
 # Repo-only files: user docs, citation metadata, the test suites with their
 # fixtures, and the bench and scripts that need `tests/` live on GitHub, not in
-# the crate.
+# the crate. The two fixtures kept are read by the unit tests of
+# `src/htest/ols/fit.rs`.
 exclude = [
     "Documentation/",
     "CITATION.cff",
-    "tests/",
+    "tests/*",
+    "!tests/fixtures/",
+    "tests/fixtures/*",
+    "!tests/fixtures/htest_ols.json",
+    "!tests/fixtures/htest_ols_weird.json",
     "benches/speed.rs",
     "scripts/gen_accuracy_extra.py",
     "scripts/gen_spearman_fit.py",

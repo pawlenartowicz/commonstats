@@ -11,7 +11,9 @@ use commonstats::density::{self, Bandwidth, Bins, Kde, Kernel, Rule};
 use commonstats::dist::*;
 use commonstats::special as sp;
 use commonstats::special::incomplete::{ln_beta_reg, ln_gamma_p, ln_gamma_q};
-use commonstats::{Ddof, Method, Ols, Proportion, ProportionH, Sidedness, linalg, resample};
+use commonstats::{
+    Ddof, Method, Ols, Proportion, ProportionH, ProportionMethod, Sidedness, linalg, resample,
+};
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -1339,13 +1341,16 @@ fn ctor_nan(c: &mut Ctx) {
     call(
         c,
         || {
-            "Proportion::fit(3, 10)?.test(ProportionH::Rate { p0: f64::NAN }, Sidedness::TwoSided, Method::Analytic)".into()
+            "Proportion::fit(3, 10)?.test(ProportionH::Rate { p0: f64::NAN, method: ProportionMethod::Exact }, Sidedness::TwoSided, Method::Analytic)".into()
         },
         || {
             Proportion::fit(3, 10)
                 .unwrap()
                 .test(
-                    ProportionH::Rate { p0: n },
+                    ProportionH::Rate {
+                        p0: n,
+                        method: ProportionMethod::Exact,
+                    },
                     Sidedness::TwoSided,
                     Method::Analytic,
                 )
@@ -1355,11 +1360,19 @@ fn ctor_nan(c: &mut Ctx) {
     );
     call(
         c,
-        || "Proportion::fit(3, 10)?.ci(ProportionH::Rate { p0: 0.5 }, f64::NAN)".into(),
+        || {
+            "Proportion::fit(3, 10)?.ci(ProportionH::Rate { p0: 0.5, method: ProportionMethod::Exact }, f64::NAN)".into()
+        },
         || {
             Proportion::fit(3, 10)
                 .unwrap()
-                .ci(ProportionH::Rate { p0: 0.5 }, n)
+                .ci(
+                    ProportionH::Rate {
+                        p0: 0.5,
+                        method: ProportionMethod::Exact,
+                    },
+                    n,
+                )
                 .map(|_| ())
         },
         want_err,
@@ -1672,19 +1685,26 @@ fn prop_run(c: &mut Ctx, big: bool) {
                         c,
                         || {
                             format!(
-                                "Proportion::fit({s}, {n})?.test(ProportionH::Rate {{ p0: {} }}, Sidedness::{side:?}, Method::Analytic)",
+                                "Proportion::fit({s}, {n})?.test(ProportionH::Rate {{ p0: {}, method: ProportionMethod::Exact }}, Sidedness::{side:?}, Method::Analytic)",
                                 lit(p0)
                             )
                         },
                         || {
                             Proportion::fit(s, n).and_then(|f| {
-                                f.test(ProportionH::Rate { p0 }, side, Method::Analytic)
+                                f.test(
+                                    ProportionH::Rate {
+                                        p0,
+                                        method: ProportionMethod::Exact,
+                                    },
+                                    side,
+                                    Method::Analytic,
+                                )
                             })
                         },
                         |r| match r {
                             Ok(t) => prob(&t.p_value),
                             // The exact test takes n up to 2⁵³.
-                            Err(StatError::DomainError(_)) if n as u64 > 1 << 53 => None,
+                            Err(StatError::TooLarge(_)) if n as u64 > 1 << 53 => None,
                             Err(e) => Some(format!("Err({e:?})")),
                         },
                     );
@@ -1693,11 +1713,21 @@ fn prop_run(c: &mut Ctx, big: bool) {
                     c,
                     || {
                         format!(
-                            "Proportion::fit({s}, {n})?.ci(ProportionH::Rate {{ p0: {} }}, 0.95)",
+                            "Proportion::fit({s}, {n})?.ci(ProportionH::Rate {{ p0: {}, method: ProportionMethod::Exact }}, 0.95)",
                             lit(p0)
                         )
                     },
-                    || Proportion::fit(s, n).and_then(|f| f.ci(ProportionH::Rate { p0 }, 0.95)),
+                    || {
+                        Proportion::fit(s, n).and_then(|f| {
+                            f.ci(
+                                ProportionH::Rate {
+                                    p0,
+                                    method: ProportionMethod::Exact,
+                                },
+                                0.95,
+                            )
+                        })
+                    },
                     |r| match r {
                         Ok(ci) => (!(ci.lower.is_finite()
                             && ci.lower <= ci.upper
@@ -1982,26 +2012,47 @@ fn b5_prop(c: &mut Ctx) {
                     c,
                     || {
                         format!(
-                            "Proportion::fit({s}, {n})?.test(ProportionH::Rate {{ p0: 0.5 }}, Sidedness::{side:?}, Method::Analytic)"
+                            "Proportion::fit({s}, {n})?.test(ProportionH::Rate {{ p0: 0.5, method: ProportionMethod::Exact }}, Sidedness::{side:?}, Method::Analytic)"
                         )
                     },
                     || {
                         Proportion::fit(s, n).and_then(|f| {
-                            f.test(ProportionH::Rate { p0: 0.5 }, side, Method::Analytic)
+                            f.test(
+                                ProportionH::Rate {
+                                    p0: 0.5,
+                                    method: ProportionMethod::Exact,
+                                },
+                                side,
+                                Method::Analytic,
+                            )
                         })
                     },
                     |r| match r {
                         Ok(t) => prob(&t.p_value),
                         // The exact test takes n up to 2⁵³.
-                        Err(StatError::DomainError(_)) if n as u64 > 1 << 53 => None,
+                        Err(StatError::TooLarge(_)) if n as u64 > 1 << 53 => None,
                         Err(e) => Some(format!("Err({e:?})")),
                     },
                 );
             }
             call(
                 c,
-                || format!("Proportion::fit({s}, {n})?.ci(ProportionH::Rate {{ p0: 0.5 }}, 0.95)"),
-                || Proportion::fit(s, n).and_then(|f| f.ci(ProportionH::Rate { p0: 0.5 }, 0.95)),
+                || {
+                    format!(
+                        "Proportion::fit({s}, {n})?.ci(ProportionH::Rate {{ p0: 0.5, method: ProportionMethod::Exact }}, 0.95)"
+                    )
+                },
+                || {
+                    Proportion::fit(s, n).and_then(|f| {
+                        f.ci(
+                            ProportionH::Rate {
+                                p0: 0.5,
+                                method: ProportionMethod::Exact,
+                            },
+                            0.95,
+                        )
+                    })
+                },
                 |r| match r {
                     Ok(ci) => {
                         (!(ci.lower.is_finite() && ci.lower <= ci.upper && ci.upper.is_finite()))
@@ -2159,6 +2210,8 @@ fn b6(c: &mut Ctx) {
         let mut sorted = xs.clone();
         sorted.sort_by(f64::total_cmp);
         let grid = [sorted[n / 2], sorted[n - 1], sorted[0]];
+        // Scott's h for the Epanechnikov kernel, the one rule bandwidth that can pass f64::MAX.
+        let epan_scott = sd * (n as f64).powf(-0.2) * 2.2138043588613394;
         for (k, bw) in [
             (Kernel::Gaussian, Bandwidth::Silverman),
             (Kernel::Epanechnikov, Bandwidth::Scott),
@@ -2173,6 +2226,14 @@ fn b6(c: &mut Ctx) {
                 |r| match r {
                     None if normal_finite(sd) && !matches!(bw, Bandwidth::Fixed(_)) => {
                         Some(format!("Err, but the data sd is {}", lit(sd)))
+                    }
+                    Some(kd)
+                        if k == Kernel::Epanechnikov
+                            && normal_finite(sd)
+                            && epan_scott == f64::INFINITY
+                            && kd.bandwidth() == f64::INFINITY =>
+                    {
+                        None
                     }
                     // A rule bandwidth whose sd is 0 in f64 or not finite is NaN.
                     Some(kd)

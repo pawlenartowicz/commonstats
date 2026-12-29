@@ -41,8 +41,8 @@ impl Hypergeometric {
     /// Construct with `K ≤ N`, `n ≤ N`, all `≥ 0`.
     ///
     /// # Errors
-    /// `DomainError` if any value is negative, `K > N`, or `n > N`, if `N` is
-    /// above 2⁵³, or if the standard deviation is above 1e7.
+    /// `DomainError` if any value is negative, `K > N`, or `n > N`; `TooLarge` if
+    /// `N` is above 2⁵³ or the standard deviation is above 1e7.
     ///
     /// ```
     /// use commonstats::dist::discrete::Hypergeometric;
@@ -61,7 +61,7 @@ impl Hypergeometric {
         }
         // From here every count, and every difference of two, is an exact f64.
         if big_n > MAX_EXACT_INT {
-            return Err(StatError::DomainError("Hypergeometric: N above 2^53"));
+            return Err(StatError::TooLarge("Hypergeometric: N above 2^53"));
         }
         let mut h = Hypergeometric {
             big_n,
@@ -70,7 +70,7 @@ impl Hypergeometric {
             base: (0.0, false, (0.0, 0.0), 0.0),
         };
         if h.variance().is_some_and(|v| v > 1e14) {
-            return Err(StatError::DomainError("Hypergeometric: sd above 1e7"));
+            return Err(StatError::TooLarge("Hypergeometric: sd above 1e7"));
         }
         if h.k_lo() < h.k_hi() {
             h.base = hyper_saddle_base(big_n, n);

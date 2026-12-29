@@ -3,11 +3,13 @@ use super::normal::norm_ppf;
 use super::solve::{bisect_bits, bisect_bits_near, bracketed_newton};
 use crate::dd::{ln_split, two_sum};
 use crate::math;
-use crate::special::elementary::ln_beta;
+use crate::special::elementary::{erfcx, ln_beta};
 use crate::special::incomplete::{
-    BetaConst, NO_CONST, beta_const, beta_mass_and_slope, beta_reg, beta_reg_parts, beta_step,
+    BetaConst, NO_CONST, beta_mass_and_slope, beta_reg, beta_reg_parts, beta_step, const_or_new,
     int_shape, ln_beta_reg, pq_from_parts,
 };
+use crate::special::masses::binom_tail_sum;
+use crate::special::saddle::{beta_lambda, beta_saddle_dev};
 
 /// Inverse regularized incomplete beta I⁻¹_p(a,b): the x with I_x(a,b) = p, for
 /// t/F/beta quantiles. For p > ½ it solves 1 − I_x(a,b) = I_{1−x}(b,a) = 1 − p,
@@ -43,12 +45,12 @@ pub fn inv_beta_reg(a: f64, b: f64, p: f64) -> f64 {
 /// [`inv_beta_reg`] given the stored `beta_const` of the shapes or `NO_CONST`.
 ///
 /// For p > ½, `inv_beta_reg_upper` at 1 − p. Else `beta_root`, which stops where
-/// its error bound is below 1e-16 and does not search the neighbouring floats.
-/// Where that gives none (a shape below 1e-3 or above 1e8, a p below 1e-280, a
-/// root below 1e-290, steps that do not settle), `bracketed_newton` on ln I from
-/// `as109_seed`, then `bisect_bits_near` on I from that guess; the bracket keeps
-/// Newton safe where I_x is near-flat and plain Newton crawls. For subnormal p,
-/// `bisect_bits` on ln I, which reaches every root down to the smallest
+/// its error bound is below 1e-15 and does not search the neighbouring floats.
+/// Where that gives none (a shape below 1e-3 or above 1e100, one above 1e8 beside
+/// one below 1, a p below 1e-280, a root below 1e-290, steps that do not settle),
+/// `bracketed_newton` on ln I from `as109_seed`, then `bisect_bits_near` on I from
+/// that guess; the bracket keeps Newton safe where I_x is near-flat and plain
+/// Newton crawls. For subnormal p, `bisect_bits` on ln I, which reaches every root down to the smallest
 /// subnormal, then a Newton step by `tail_newton` for a root well below the mean,
 /// by `subnormal_target_polish`, or by both.
 pub(crate) fn inv_beta_reg_with(k: BetaConst, a: f64, b: f64, p: f64) -> f64 {
@@ -159,8 +161,10 @@ pub(crate) fn inv_beta_reg_upper(k: BetaConst, a: f64, b: f64, q: f64) -> f64 {
 /// `l = d ln D/dz = a·y − b·x` and `d²ln D/dz² = −(a + b)·x·y`, so half the Schwarzian derivative of
 /// `I − p` is `Ω = −½·((a + b)·x·y + ½·l²) < 0` for all shapes. With `h = f/(D − ½·f·l)`,
 /// `f = I − p`, the step is `−artanh(√|Ω|·h)/√|Ω|`. `I` is exponential in `z` in both tails, where
-/// `Ω` is constant and the step exact. The error after a step `δ` is `Ω′·δ⁴/12`, with
-/// `Ω′ = ½·(a + b)·x·y·(l − (y − x))`, so the loop stops on that bound without a call to confirm it.
+/// `Ω` is constant and the step exact. Its error is `Ω′·δ⁴/12 + Ω″·δ⁵/60 + …`, with
+/// `Ω′ = ½·(a + b)·x·y·(l − (y − x))`. Those two terms are subtracted. The rest, measured over shapes
+/// from 3e-3 to 200, is at most `0.01·δ·((|Ω| + 1)·δ²)^{5/2}`, so the loop stops where that is below
+/// 1e-15 without a call to confirm it.
 ///
 /// `None` where the mass nears the end of the f64 range or the steps do not settle: the caller
 /// then takes its bracketed solver.
@@ -171,7 +175,9 @@ pub(crate) fn beta_root(
     target: f64,
     upper: bool,
 ) -> Option<(f64, f64)> {
-    if target < 1e-280 || a.min(b) < 1e-3 || a.max(b) > 1e8 {
+    // Beside a shape below 1 the bracketed solver is the closer one past 1e8.
+    let max_shape = if a.min(b) < 1.0 { 1e8 } else { 1e100 };
+    if target < 1e-280 || a.min(b) < 1e-3 || a.max(b) > max_shape {
         return None;
     }
     if a == 1.0 || b == 1.0 {
@@ -188,17 +194,13 @@ pub(crate) fn beta_root(
             return Some(if a == 1.0 { (u, t) } else { (t, u) });
         }
     }
-    let k = if k.0 < 0.0 && !(int_shape(a) && int_shape(b)) {
-        beta_const(a, b)
-    } else {
-        k
-    };
+    let mut k = k;
     let (mut x, mut y) = beta_seed(a, b, target, upper);
     for _ in 0..8 {
         if !(x > 1e-290 && y > 1e-290) {
             return None;
         }
-        let (v, complement, d) = beta_mass_and_slope(k, a, b, x, y);
+        let (v, complement, d) = tail_and_slope(&mut k, a, b, x, y);
         // I − p from whichever tail the kernel gave.
         let f = if complement == upper {
             v - target
@@ -207,12 +209,13 @@ pub(crate) fn beta_root(
         };
         let f = if upper { -f } else { f };
         let l = a * y - b * x;
-        let sxy = (a + b) * (x * y);
         let h = f / (d - 0.5 * f * l);
+        let xy = x * y;
+        let (skew, sxy) = (y - x, (a + b) * xy);
         let w = 0.5 * (sxy + 0.5 * l * l);
         let t2 = w * h * h;
-        let delta = if t2 < 0.01 {
-            -h * (1.0 + t2 * (1.0 / 3.0 + t2 * (0.2 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0)))))
+        let delta = if t2 < 0.05 {
+            -h * ((1.0 + t2 * (1.0 / 3.0)) + t2 * t2 * (0.2 + t2 * (1.0 / 7.0)))
         } else if t2 < 0.98 {
             let t = math::sqrt(t2);
             -h * math::atanh(t) / t
@@ -224,28 +227,123 @@ pub(crate) fn beta_root(
             if upper { step } else { -step }
         };
         // `e^δ − 1`, its series where the steps end.
-        let g = if math::fabs(delta) < 0.02 {
-            delta
-                * (1.0
-                    + delta / 2.0
-                        * (1.0
-                            + delta / 3.0
-                                * (1.0 + delta / 4.0 * (1.0 + delta / 5.0 * (1.0 + delta / 6.0)))))
+        let (g, last) = if math::fabs(delta) < 0.1 {
+            let d2 = delta * delta;
+            let w1 = 0.5 * sxy * (l - skew);
+            let w2 = 0.5 * sxy * (skew * (l - skew) - (a + b - 2.0) * xy);
+            let delta = delta - d2 * d2 * (w1 * (1.0 / 12.0) + w2 * delta * (1.0 / 60.0));
+            let q = (w + 1.0) * d2;
+            let q2 = q * q;
+            let d2 = delta * delta;
+            let g = delta
+                + d2 * ((0.5 + delta * (1.0 / 6.0)) + d2 * (1.0 / 24.0 + delta * (1.0 / 120.0)));
+            (g, q2 * q2 * q * d2 < 1e-26)
         } else {
-            math::expm1(delta)
+            (math::expm1(delta), false)
         };
         let s = 1.0 + x * g;
         if x <= y {
-            x += x * y * g / s;
+            x += xy * g / s;
             y = 1.0 - x;
         } else {
-            y -= x * y * g / s;
+            y -= xy * g / s;
             x = 1.0 - y;
         }
-        let d2 = delta * delta;
-        if d2 < 0.25 && sxy * math::fabs(l - (y - x)) * d2 * d2 <= 24.0 * 1e-16 {
+        if last {
             return Some((x, y));
         }
+    }
+    None
+}
+
+/// Smaller shape from which [`tail_and_slope`] tries [`tail_over_slope`]: about where its terms,
+/// up to 40 at the median, cost less than those of the continued fraction.
+const TAIL_SERIES_FROM: f64 = 1000.0;
+
+/// What `beta_mass_and_slope` gives, by a cheaper route where the shapes allow one. An error `e` in
+/// the ratio of the tail to the slope moves the root and its complement by at most `e` relative, and
+/// that ratio is near `√(1/a + 1/b)`, so at large shapes the tail needs fewer digits here than as a
+/// value. `k` is filled where a route needs it.
+fn tail_and_slope(k: &mut BetaConst, a: f64, b: f64, x: f64, y: f64) -> (f64, bool, f64) {
+    let int = |s: f64| s == f64::from(s as i32);
+    if a + b <= 256.0 && int(a) && int(b) {
+        // `I_p(s, t) = P(X ≥ s)` for `X ~ Binomial(s + t − 1, p)`.
+        let swap = y < x;
+        let (s, t, p) = if swap { (b, a, y) } else { (a, b, x) };
+        let (m, sum, above) = binom_tail_sum(s - 1.0, t, p);
+        let v = m * sum;
+        if v >= 1e-290 {
+            let d = m * if above { s * (1.0 - p) } else { t * p };
+            return (v, above == swap, d);
+        }
+    }
+    if a.min(b) > TAIL_SERIES_FROM {
+        let lambda = beta_lambda(a, b, x, y);
+        let complement = lambda < 0.0;
+        let r = if complement {
+            tail_over_slope(b, a, y, x)
+        } else {
+            tail_over_slope(a, b, x, y)
+        };
+        if let Some(r) = r {
+            *k = const_or_new(*k, a, b);
+            let d = k.0 * math::exp(beta_saddle_dev(a, b, x, y, lambda) - k.1);
+            return (d * r, complement, d);
+        }
+    }
+    if !(int_shape(a) && int_shape(b)) {
+        *k = const_or_new(*k, a, b);
+    }
+    beta_mass_and_slope(*k, a, b, x, y)
+}
+
+/// `I_x(a, b)` over `x^a·y^b/B(a, b)` for large shapes and `x` below the mean, to 2e-16 absolute.
+///
+/// With the variable of integration as `x·(1 − t/s)` it is `1/(y·s)·∫ e^{−m·t − t²/2}·W(t) dt` over
+/// `t ≥ 0`, where `s² = (a − 1) + (b − 1)·ρ²`, `ρ = x/y`, `m = ((a − 1) − (b − 1)·ρ)/s`, and
+/// `W = 1 + O(t³)`. `W` solves a linear differential equation with polynomial coefficients, so its
+/// Taylor coefficients `e_j` follow a four-term recurrence, and the moments `M_j` of `t^j` follow
+/// `M_{j+1} = j·M_{j−1} − m·M_j` from `M_0`, the Mills ratio at `m`. The terms `e_j·M_j` fall like powers of
+/// `1/√min(a, b)`. `None` where they have not settled within `TERMS`.
+fn tail_over_slope(a: f64, b: f64, x: f64, y: f64) -> Option<f64> {
+    const TERMS: usize = 40;
+    const INV: [f64; TERMS + 1] = {
+        let mut t = [0.0; TERMS + 1];
+        let mut i = 1;
+        while i <= TERMS {
+            t[i] = 1.0 / i as f64;
+            i += 1;
+        }
+        t
+    };
+    let rho = x / y;
+    let (a1, b1) = (a - 1.0, (b - 1.0) * rho);
+    let s2 = a1 + b1 * rho;
+    let s = math::sqrt(s2);
+    let m = (a1 - b1) / s;
+    let c1 = (rho - 1.0) / s;
+    let c2 = rho / s2;
+    let c3 = c1 - m * c2;
+    let m0 = math::sqrt(core::f64::consts::FRAC_PI_2) * erfcx(m * core::f64::consts::FRAC_1_SQRT_2);
+    // `M_{j−1}`, `M_j` and `e_{j−3}` to `e_j` at `j = 2`.
+    let m1 = 1.0 - m * m0;
+    let (mut m_prev, mut m_j) = (m1, m0 - m * m1);
+    let (mut e3, mut e2, mut e1, mut e0) = (0.0, 1.0, 0.0, 0.0);
+    let mut sum = m0;
+    let mut before = f64::INFINITY;
+    let scale = y * s;
+    for (i, inv) in INV.iter().enumerate().skip(3) {
+        let j = i as f64 - 1.0;
+        let e = (c2 * ((j - 1.0) * e1 - e3) + c3 * e2 - c1 * j * e0) * inv;
+        (e3, e2, e1, e0) = (e2, e1, e0, e);
+        (m_prev, m_j) = (m_j, j * m_prev - m * m_j);
+        let term = e * m_j;
+        sum += term;
+        // Two in a row, as a single one can be near 0 by a change of sign.
+        if math::fabs(term) + before <= 2e-16 * scale {
+            return Some(sum / scale);
+        }
+        before = math::fabs(term);
     }
     None
 }
@@ -500,6 +598,24 @@ mod tests {
         // Past its range it leaves the root to the bracketed solver.
         assert!(beta_root(1e-3, 5.0, NO_CONST, 0.5, false).is_none());
         assert!(beta_root(2.0, 5.0, NO_CONST, 1e-300, false).is_none());
+    }
+
+    /// The routes of `tail_and_slope`, against mpmath: the binomial sum, the tail series on either
+    /// side, and the kernel at a shape above 1e8. `(a, b, p, upper, x)`.
+    #[test]
+    fn beta_root_of_counts_matches_mpmath() {
+        for (a, b, p, upper, want) in [
+            (30.0, 71.0, 0.025, false, 0.21240642048953662),
+            (3001.0, 7000.0, 0.025, true, 0.3090889969760002),
+            (30000.0, 70001.0, 0.4, false, 0.2996286199991708),
+            (3.0, 999_999_998.0, 0.025, false, 6.186721233228958e-10),
+        ] {
+            let got = beta_root(a, b, NO_CONST, p, upper).unwrap().0;
+            assert!(
+                math::fabs(got / want - 1.0) < 1e-14,
+                "{a} {b} {p} {upper}: {got:e} vs {want:e}"
+            );
+        }
     }
 
     /// One point per branch of the seed, against scipy `betaincinv`.

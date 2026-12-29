@@ -53,9 +53,9 @@ pub enum Scheme {
 }
 
 /// `n` as the `u32` the indices and the bounded draws use, or
-/// [`StatError::DomainError`] when it does not fit.
+/// [`StatError::TooLarge`] when it does not fit.
 fn index_bound(n: usize) -> Result<u32, StatError> {
-    u32::try_from(n).map_err(|_| StatError::DomainError("resample: n must be <= u32::MAX"))
+    u32::try_from(n).map_err(|_| StatError::TooLarge("resample: n must be <= u32::MAX"))
 }
 
 /// Fill `out` with the row indices for one resample draw, draw-addressable and
@@ -71,7 +71,7 @@ fn index_bound(n: usize) -> Result<u32, StatError> {
 /// index in `0..B`. `seed`: the run seed. `out`: caller-owned buffer that
 /// receives the indices; **its length must equal `n`**.
 ///
-/// Returns [`StatError::DomainError`] when `n > u32::MAX` (the indices are
+/// Returns [`StatError::TooLarge`] when `n > u32::MAX` (the indices are
 /// `u32`, and so is the bound the generator draws from), checked first;
 /// [`StatError::MismatchedLengths`] when `out.len() != n`.
 ///
@@ -97,16 +97,7 @@ pub fn gen_resample_indices(
     }
     let mut rng = CommonStatsRng::new(seed, draw_id);
     match scheme {
-        Scheme::Permutation => {
-            for (i, slot) in (0..n32).zip(out.iter_mut()) {
-                *slot = i;
-            }
-            // Fisher–Yates.
-            for i in (1..n32).rev() {
-                let j = rng.bounded(NonZeroU32::MIN.saturating_add(i)) as usize;
-                out.swap(i as usize, j);
-            }
-        }
+        Scheme::Permutation => shuffle(n32, 1, &mut rng, out),
         Scheme::Bootstrap => {
             let bound = NonZeroU32::new(n32).expect("n >= 1 after the early return");
             for slot in out.iter_mut() {
@@ -154,7 +145,8 @@ pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Res
         rng.fill_u32(words);
         for (chunk, &word) in block.chunks_mut(32).zip(&*words) {
             for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = if (word >> i) & 1 == 1 { -1.0 } else { 1.0 };
+                // Without a branch: a random one is mispredicted half the time.
+                *slot = f64::from_bits(1f64.to_bits() | u64::from((word >> i) & 1) << 63);
             }
         }
     }
@@ -175,7 +167,7 @@ pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Res
 /// `n`: number of rows. `draw`: the draw index. `seed`: the run seed. `out`:
 /// caller-owned buffer, **its length must equal `n`**.
 ///
-/// Returns [`StatError::DomainError`] when `n > u32::MAX`, checked first;
+/// Returns [`StatError::TooLarge`] when `n > u32::MAX`, checked first;
 /// [`StatError::MismatchedLengths`] when `out.len() != n`.
 ///
 /// ```
@@ -185,15 +177,40 @@ pub fn gen_sign_flips(n: usize, draw_id: u64, seed: u64, out: &mut [f64]) -> Res
 /// assert_eq!(idx, [0, 1, 2, 3]); // draw 0: the observed order
 /// ```
 pub fn draw_permutation(n: usize, draw: u64, seed: u64, out: &mut [u32]) -> Result<(), StatError> {
-    if draw != 0 {
-        return gen_resample_indices(Scheme::Permutation, n, draw, seed, out);
-    }
+    draw_split(n, 1, draw, seed, out)
+}
+
+/// [`draw_permutation`] for a caller that reads only which rows are among the first `first` of `out`:
+/// the shuffle settles the places from the end on, so it can stop there. `out[first..]` is that of the
+/// full shuffle.
+pub(crate) fn draw_split(
+    n: usize,
+    first: usize,
+    draw: u64,
+    seed: u64,
+    out: &mut [u32],
+) -> Result<(), StatError> {
     let n32 = index_bound(n)?;
     check_len(n, 1, out.len())?;
+    if draw != 0 {
+        shuffle(n32, first as u32, &mut CommonStatsRng::new(seed, draw), out);
+        return Ok(());
+    }
     for (i, slot) in (0..n32).zip(out.iter_mut()) {
         *slot = i;
     }
     Ok(())
+}
+
+/// `0..n` into `out`, then a Fisher–Yates shuffle from the last place down to place `first`.
+fn shuffle(n: u32, first: u32, rng: &mut CommonStatsRng, out: &mut [u32]) {
+    for (i, slot) in (0..n).zip(out.iter_mut()) {
+        *slot = i;
+    }
+    for i in (first..n).rev() {
+        let j = rng.bounded(NonZeroU32::MIN.saturating_add(i)) as usize;
+        out.swap(i as usize, j);
+    }
 }
 
 /// Draw count `B` and enumeration flag of a sign-flip run of `n` subjects
@@ -253,7 +270,7 @@ pub fn draw_sign_flips(
             ));
         }
         for (i, s) in out.iter_mut().enumerate() {
-            *s = if (draw >> i) & 1 == 1 { -1.0 } else { 1.0 };
+            *s = f64::from_bits(1f64.to_bits() | ((draw >> i) & 1) << 63);
         }
     } else if draw == 0 {
         out.fill(1.0);
@@ -284,8 +301,9 @@ pub fn draw_sign_flips(
 /// `dist` is constructed and owned by the caller (e.g. `NullDist::new(observed,
 /// side)` or `BootDist::new(level)`).
 ///
-/// Returns [`StatError::DomainError`] when `b == 0`, `n > u32::MAX` or the
-/// `4·n` bytes of indices cannot be allocated.
+/// Returns [`StatError::DomainError`] when `b == 0`, and
+/// [`StatError::TooLarge`] when `n > u32::MAX` or the `4·n` bytes of indices
+/// cannot be allocated.
 ///
 /// ```
 /// use commonstats::Sidedness;
@@ -324,7 +342,7 @@ where
     index_bound(n)?;
     let mut idx = Vec::new();
     idx.try_reserve_exact(n)
-        .map_err(|_| StatError::DomainError("run_serial: n indices do not fit in memory"))?;
+        .map_err(|_| StatError::TooLarge("run_serial: n indices do not fit in memory"))?;
     idx.resize(n, 0u32);
     for draw_id in 1..=b {
         gen_resample_indices(scheme, n, draw_id, seed, &mut idx)?;
@@ -352,6 +370,22 @@ mod tests {
                 (0..n as u32).collect::<Vec<_>>(),
                 "draw {draw_id} not a permutation"
             );
+        }
+    }
+
+    #[test]
+    fn split_holds_the_rows_of_the_permutation() {
+        for n in [1, 2, 7, 300] {
+            for first in [1, n / 2, n] {
+                for draw in [0, 1, 50] {
+                    let (mut all, mut part) = (vec![0u32; n], vec![0u32; n]);
+                    draw_permutation(n, draw, 9, &mut all).unwrap();
+                    draw_split(n, first, draw, 9, &mut part).unwrap();
+                    all[..first].sort_unstable();
+                    part[..first].sort_unstable();
+                    assert_eq!(all, part, "{n} {first} {draw}");
+                }
+            }
         }
     }
 
@@ -389,7 +423,7 @@ mod tests {
         // Indices are u32: n = 2³² cannot be indexed, and its u32 cast would be 0.
         assert!(matches!(
             gen_resample_indices(Scheme::Bootstrap, u32::MAX as usize + 1, 0, 1, &mut []),
-            Err(StatError::DomainError(_))
+            Err(StatError::TooLarge(_))
         ));
     }
 

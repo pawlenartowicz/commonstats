@@ -193,7 +193,7 @@ pub(super) fn descriptive_fam(c: &mut Ctx) {
             format!("describe(&{l})"),
             || describe(x),
             |r| match r {
-                Err(_) => (x.len() >= 2).then(|| format!("{r:?}")),
+                Err(_) => (!x.is_empty()).then(|| format!("{r:?}")),
                 Ok(d) => {
                     if d.n != x.len() {
                         return Some(format!("n {} vs {}", d.n, x.len()));
@@ -219,6 +219,11 @@ pub(super) fn descriptive_fam(c: &mut Ctx) {
                     }
                     if nn.iter().all(|v| v.is_finite()) && !(d.mean >= d.min && d.mean <= d.max) {
                         return Some(format!("mean {} outside [min, max]", lit(d.mean)));
+                    }
+                    if x.len() == 1 {
+                        let none = [d.sd_sample, d.skewness, d.kurtosis_excess];
+                        return (!none.iter().all(|v| v.is_nan()))
+                            .then(|| format!("{d:?} for one value"));
                     }
                     if !(d.sd_sample >= 0.0) && nn.iter().all(|v| v.is_finite()) {
                         return Some(format!("sd {}", lit(d.sd_sample)));

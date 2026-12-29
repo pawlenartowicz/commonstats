@@ -16,7 +16,7 @@ pub trait Mergeable {
     /// rounding ([`TDigest`]: up to its rank error).
     ///
     /// # Errors
-    /// [`StatError::DomainError`] if the two states are configured differently
+    /// [`StatError::MergeMismatch`] if the two states are configured differently
     /// (accumulators with no configuration never fail). On `Err`, `self` is
     /// unchanged.
     fn merge(&mut self, other: &Self) -> Result<(), StatError>;

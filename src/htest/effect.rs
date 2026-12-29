@@ -1,4 +1,4 @@
-//! Small-sample factor of Hedges' g.
+//! Hedges' g and its small-sample factor.
 use crate::math;
 use crate::special::ln_beta;
 
@@ -8,9 +8,20 @@ use crate::special::ln_beta;
 /// `ln_beta` forms that ratio without subtracting two large log-gammas, which
 /// would lose ≈ ε·ln Γ(m) (1e-9 relative at df = 1e6). J(1) = 0 (Γ(0) = ∞), as
 /// R `effectsize`.
-pub(crate) fn hedges_j(df: f64) -> f64 {
+fn hedges_j(df: f64) -> f64 {
     let m = df / 2.0;
     math::sqrt(core::f64::consts::PI / m) * math::exp(-ln_beta(m - 0.5, 0.5))
+}
+
+/// Hedges' g = d·J(df). J(1) = 0 makes g = ±0 for every finite d, so also in the
+/// limit d = ±inf.
+pub(crate) fn hedges_g(d: f64, df: f64) -> f64 {
+    let j = hedges_j(df);
+    if j == 0.0 && d.is_infinite() {
+        math::copysign(0.0, d)
+    } else {
+        d * j
+    }
 }
 
 #[cfg(test)]

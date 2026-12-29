@@ -6,8 +6,8 @@
 use commonstats::error::StatError;
 use commonstats::resample::draw_permutation;
 use commonstats::{
-    EffectKind, Gof, GofH, Method, RankMethod, Sidedness, Table, TableH, TwoSample, TwoSampleH,
-    VarAssumption,
+    EffectKind, Gof, GofH, Method, RankMethod, Sidedness, Table, TableH, TableMethod, TwoSample,
+    TwoSampleH, VarAssumption,
 };
 use serde::Deserialize;
 
@@ -106,6 +106,84 @@ fn rank_sum_separated_exact_tail() {
     );
 }
 
+// R wilcox.test(x, b, exact = TRUE) and ks.test(x, b, exact = TRUE): p for `less`,
+// `greater` and two-sided, D for the side that R calls so. 7 is tied in the last row.
+#[test]
+fn one_value_against_a_sample() {
+    let b = [1.5, 2.5, 4.0, 7.0, 7.5];
+    let tied = [1.5, 2.5, 7.0, 7.0, 7.5];
+    let (s, t) = (1.0 / 6.0, 1.0 / 3.0);
+    let rows = [
+        (
+            3.25,
+            &b[..],
+            2.0,
+            [0.5, 4.0 * s, 1.0],
+            [0.4, 0.6, 0.6],
+            [4.0 * s, 0.5, 1.0],
+        ),
+        (9.0, &b[..], 5.0, [1.0, s, t], [1.0, 0.0, 1.0], [s, 1.0, t]),
+        (
+            3.0,
+            &[4.0][..],
+            0.0,
+            [0.5, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 0.5, 1.0],
+        ),
+        (
+            7.0,
+            &tied[..],
+            3.0,
+            [5.0 * s, 4.0 * s, 1.0],
+            [0.4, 0.2, 0.4],
+            [4.0 * s, 5.0 * s, 1.0],
+        ),
+    ];
+    let tol = || Tol {
+        rel: 1e-14,
+        abs: 0.0,
+    };
+    let two = Sidedness::TwoSided;
+    let perm = Method::Permutation {
+        n_perm: 20_000,
+        seed: 5,
+    };
+    for (x, b, u, mw, d, ks) in rows {
+        let f = TwoSample::fit(&[x], b).unwrap();
+        for (i, side) in [Sidedness::Less, Sidedness::Greater, two]
+            .into_iter()
+            .enumerate()
+        {
+            for (h, stat, p) in [(MW, u, mw[i]), (TwoSampleH::Ks, d[i], ks[i])] {
+                let label = format!("{x} {h:?} {side:?}");
+                let r = f.test(h, side, AN).unwrap();
+                assert_eq!(r.statistic, stat, "{label}");
+                assert_close(&label, r.p_value, p, tol());
+                // 5 standard deviations of a share of 20,000 draws.
+                let drawn = f.test(h, side, perm).unwrap().p_value;
+                assert!((drawn - p).abs() < 0.018, "{label}: {drawn} vs {p}");
+            }
+            // Brunner–Munzel has no variance here, so `Auto` never takes it.
+            for m in [AN, perm] {
+                assert_eq!(f.test(AUTO, side, m), f.test(MW, side, m));
+            }
+        }
+        let few = StatError::TooFewObservations { needed: 2, got: 1 };
+        for m in [AN, perm] {
+            assert_eq!(f.test(BM, two, m).err(), Some(few.clone()));
+        }
+        assert_eq!(f.ci(BM, 0.95).err(), Some(few));
+        assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::Unsupported(_))));
+        let ps = f.effect_size(AUTO, EffectKind::ProbSuperiority).unwrap();
+        assert_eq!(ps.value, u / b.len() as f64);
+    }
+    assert_eq!(
+        TwoSample::fit(&[], &[1.0]).err(),
+        Some(StatError::EmptyInput)
+    );
+}
+
 #[test]
 fn rank_sum_all_tied() {
     let x = [1.0; 8];
@@ -127,10 +205,10 @@ fn rank_sum_nan_in_data() {
 #[test]
 fn rank_sum_errors() {
     let f = TwoSample::fit(&[1.0, 2.0, 3.0], &[2.5, 4.0]).unwrap();
-    assert!(matches!(f.ci(MW, 0.95), Err(StatError::DomainError(_))));
+    assert!(matches!(f.ci(MW, 0.95), Err(StatError::Unsupported(_))));
     assert!(matches!(
         f.effect_size(MW, EffectKind::CohenD),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
 }
 
@@ -297,7 +375,7 @@ fn rank_auto_is_the_test_it_names() {
         let r = f.test(AUTO, Sidedness::TwoSided, AN).unwrap();
         assert_eq!(r.p_value, 2.0 / 2_704_156.0);
         assert!(is_mw(&f, AN) && !is_mw(&f, perm));
-        assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::DomainError(_))));
+        assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::Unsupported(_))));
     }
     // One shared value is not separation, and neither is a NaN.
     let f = TwoSample::fit(&up(12, 0.0), &up(12, 11.0)).unwrap();
@@ -456,12 +534,12 @@ fn ks2_errors() {
     let f = TwoSample::fit(&[1.0, 2.0, 3.0], &[2.5, 4.0]).unwrap();
     assert!(matches!(
         f.ci(TwoSampleH::Ks, 0.95),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
     for kind in [EffectKind::Default, EffectKind::ProbSuperiority] {
         assert!(matches!(
             f.effect_size(TwoSampleH::Ks, kind),
-            Err(StatError::DomainError(_))
+            Err(StatError::Unsupported(_))
         ));
     }
 }
@@ -546,7 +624,7 @@ fn gof_errors() {
     };
     assert!(matches!(
         f.test(h, Sidedness::TwoSided, perm),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
 }
 
@@ -649,15 +727,10 @@ fn ks1_region(
     if exact == KsExact::Auto && n >= 12 && w < 3.7 && truth {
         return ("table", 1e-12);
     }
-    let durbin = match exact {
-        KsExact::Always => true,
-        KsExact::Never => false,
-        _ => (nf * d).ceil() <= 100.0,
-    };
-    match (durbin, truth) {
-        (true, _) => ("durbin", 1e-14),
-        (false, true) => ("approx", 0.2 / (nf * nf)),
-        (false, false) => ("approx", 5e-7),
+    match (exact, truth) {
+        (_, false) => ("scipy", 5e-7),
+        (KsExact::Never, _) => ("approx", 0.2 / (nf * nf)),
+        _ => ("exact", 1e-14),
     }
 }
 
@@ -786,7 +859,7 @@ fn ks1_always_caps_durbin_size() {
         Sidedness::TwoSided,
         AN,
     );
-    assert!(matches!(r, Err(StatError::DomainError(_))), "{r:?}");
+    assert!(matches!(r, Err(StatError::TooLarge(_))), "{r:?}");
     assert!(t0.elapsed().as_secs_f64() < 1.0);
     for exact in [KsExact::Auto, KsExact::Never] {
         let p = f
@@ -826,7 +899,7 @@ fn ks1_nan_and_errors() {
     };
     assert!(matches!(
         f.test(h, Sidedness::TwoSided, perm),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
 }
 
@@ -846,7 +919,15 @@ struct FisherFixture {
     rows: Vec<FisherRow>,
 }
 
-const FE: TableH = TableH::FisherExact;
+const FE: TableH = TableH::Independence {
+    method: TableMethod::Exact,
+};
+const CHISQ: TableH = TableH::Independence {
+    method: TableMethod::ChiSq,
+};
+const CORR: TableH = TableH::Independence {
+    method: TableMethod::ChiSqCorr,
+};
 
 /// `got` against `want` at relative `rel`; 0 and +∞ exactly.
 fn close_or_exact(label: &str, got: f64, want: f64, rel: f64) {
@@ -909,7 +990,7 @@ fn fisher_degenerate_margin() {
     assert_eq!((ci.lower, ci.upper), (0.0, f64::INFINITY));
     // The χ² test still needs two non-empty rows.
     assert!(matches!(
-        f.test(TableH::Independence, Sidedness::Greater, AN),
+        f.test(CHISQ, Sidedness::TwoSided, AN),
         Err(StatError::DomainError(_))
     ));
 }
@@ -919,41 +1000,31 @@ fn fisher_counts_of_a_million() {
     fisher_rows(false);
 }
 
-/// The two-sided p takes masses equal on paper as equal and close ones as
-/// different. The support of the first table is {0, 1}, with masses that differ
-/// by 5e-8. In the others `(n + 1)(K + 1)/(N + 2)` is a whole number m, so m and
-/// m − 1 are both modes, and either one observed gives 1.
+/// The two-sided p is below 1 − level exactly where the interval leaves out 1,
+/// for each method.
 #[test]
-fn fisher_ties_are_exact() {
-    let p = |[a, b, c, d]: [f64; 4]| {
-        let f = Table::fit(&[&[a, b], &[c, d]]).unwrap();
-        let r = f.test(TableH::FisherExact, Sidedness::TwoSided, Method::Analytic);
-        r.unwrap().p_value
-    };
-    let close = p([1.0, 0.0, 19_999_998.0, 20_000_000.0]);
-    let exact = 19_999_999.0 / 39_999_999.0;
-    assert!((close - exact).abs() < 1e-14, "{close}, exact {exact}");
-    for (n, k, total) in [
-        (4.0, 5.0, 13.0),
-        (63.0, 15.0, 254.0),
-        (333.0, 299.0, 1_000.0),
-        (255.0, 127.0, 1_022.0),
-        (99_999.0, 29_999.0, 299_998.0),
-        (999_999_999.0, 299_999_999.0, 2_999_999_998.0),
-    ] {
-        let m = (n + 1.0) * (k + 1.0) / (total + 2.0);
-        for a in [m, m - 1.0] {
-            assert_eq!(
-                p([a, n - a, k - a, total - n - k + a]),
-                1.0,
-                "{n} {k} {total}, a = {a}"
-            );
+fn table_test_and_ci_agree() {
+    for (rows, cols) in [([6, 6], 5), ([10, 20], 9), ([33, 400], 30), ([7, 90], 60)] {
+        for a in 0..=rows[0].min(cols) {
+            let t = [a, rows[0] - a, cols - a, rows[1] - (cols - a)].map(f64::from);
+            let f = Table::fit(&[&t[..2], &t[2..]]).unwrap();
+            for h in [FE, CHISQ, CORR] {
+                let p = f.test(h, Sidedness::TwoSided, AN).unwrap().p_value;
+                for level in [0.5, 0.9, 0.95, 0.99] {
+                    let ci = f.ci(h, level).unwrap();
+                    assert_eq!(
+                        (ci.lower..=ci.upper).contains(&1.0),
+                        p >= 1.0 - level,
+                        "{t:?} {h:?} at {level}: p = {p}, {ci:?}"
+                    );
+                }
+            }
         }
     }
 }
 
 /// Every table with the totals below against the sum of the products of binomials in `u128`, which holds them
-/// exactly to a total of 120: each side's p, the two-sided one over the masses no larger than the observed one.
+/// exactly to a total of 120: each side's p, the two-sided one twice the smaller of the others, at most 1.
 #[test]
 fn fisher_p_is_the_exact_sum() {
     let mut c = vec![vec![0u128; 121]; 121];
@@ -971,12 +1042,14 @@ fn fisher_p_is_the_exact_sum() {
                 for x in lo..=hi {
                     let cells = [x, n - x, kk - x, total + x - n - kk].map(|v| v as f64);
                     let f = Table::fit(&[&cells[..2], &cells[2..]]).unwrap();
+                    let less: u128 = (lo..=x).map(w).sum();
+                    let greater: u128 = (x..=hi).map(w).sum();
                     for (s, sum) in [
-                        (Sidedness::Less, (lo..=x).map(w).sum::<u128>()),
-                        (Sidedness::Greater, (x..=hi).map(w).sum()),
+                        (Sidedness::Less, less),
+                        (Sidedness::Greater, greater),
                         (
                             Sidedness::TwoSided,
-                            (lo..=hi).map(w).filter(|&m| m <= w(x)).sum(),
+                            (2 * less.min(greater)).min(c[total][n]),
                         ),
                     ] {
                         let want = sum as f64 / c[total][n] as f64;
@@ -992,30 +1065,6 @@ fn fisher_p_is_the_exact_sum() {
     }
     for total in [60, 119, 120] {
         check(total, 11);
-    }
-}
-
-/// With K = N/2 the null is symmetric, so the two-sided p is twice the smaller tail: every mass has an equal one
-/// on the other side, which the tie rule must take as equal.
-#[test]
-fn fisher_symmetric_null_doubles_the_tail() {
-    for (total, n, x) in [
-        (254.0, 60.0, 20.0),
-        (256.0, 60.0, 20.0),
-        (1_000.0, 200.0, 80.0),
-        (1_022.0, 300.0, 170.0),
-        (1_024.0, 200.0, 80.0),
-    ] {
-        let kk = total / 2.0;
-        let f = Table::fit(&[&[x, n - x], &[kk - x, kk - n + x]]).unwrap();
-        let p = |s| f.test(FE, s, AN).unwrap().p_value;
-        let tail = p(Sidedness::Less).min(p(Sidedness::Greater));
-        close_or_exact(
-            &format!("{total} {n} {x}"),
-            p(Sidedness::TwoSided),
-            2.0 * tail,
-            1e-15,
-        );
     }
 }
 
@@ -1057,13 +1106,153 @@ fn fisher_p_near_smallest_normal() {
     close_or_exact("p", p, 1.000_464_036_632_400_4e-307, 1e-14);
 }
 
+#[derive(Deserialize)]
+struct Table2Fixture {
+    rows: Vec<Table2Row>,
+}
+
+#[derive(Deserialize)]
+struct Table2Row {
+    table: Vec<Vec<f64>>,
+    corrected: bool,
+    chi2: f64,
+    two_sided: f64,
+    less: f64,
+    greater: f64,
+    cis: Vec<[Option<f64>; 3]>,
+}
+
+/// The χ² methods of a 2×2 table: statistic, p of each side, sample odds ratio
+/// and Cornfield's interval, against mpmath.
+#[test]
+fn chi2_methods_of_a_2x2_table_match_mpmath() {
+    let rows = load::<Table2Fixture>("htest_table2").rows;
+    assert_eq!(rows.len(), 20);
+    for r in rows {
+        let f = Table::fit(&[&r.table[0], &r.table[1]]).unwrap();
+        let h = if r.corrected { CORR } else { CHISQ };
+        let label = format!("{:?} {h:?}", r.table);
+        for (s, want) in [
+            (Sidedness::TwoSided, r.two_sided),
+            (Sidedness::Less, r.less),
+            (Sidedness::Greater, r.greater),
+        ] {
+            let got = f.test(h, s, AN).unwrap();
+            close_or_exact(&format!("χ² {label}"), got.statistic, r.chi2, 1e-14);
+            assert_eq!((got.df, got.side), (Some(1.0), s), "{label}");
+            // An error of 1e-14 in χ² moves p by up to about χ²/2 times that.
+            let rel = 1e-14 * r.chi2.max(1.0);
+            close_or_exact(&format!("p {label} {s:?}"), got.p_value, want, rel);
+        }
+        let [a, b, c, d] = [r.table[0][0], r.table[0][1], r.table[1][0], r.table[1][1]];
+        let or = f.effect_size(h, EffectKind::Default).unwrap();
+        assert_eq!(or.kind, EffectKind::OddsRatio);
+        close_or_exact(&format!("or {label}"), or.value, a / b * (d / c), 1e-15);
+        for ci in r.cis {
+            let level = ci[0].unwrap();
+            let got = f.ci(h, level).unwrap();
+            let label = format!("{label} at {level}");
+            let want = |v: Option<f64>| v.unwrap_or(f64::INFINITY);
+            close_or_exact(&format!("lower {label}"), got.lower, want(ci[1]), 1e-14);
+            close_or_exact(&format!("upper {label}"), got.upper, want(ci[2]), 1e-14);
+        }
+    }
+}
+
+/// `Auto` is `Exact` for a 2×2 table and `ChiSq` for a larger one, also one
+/// that has only two non-empty rows; under a permutation it is `ChiSq`.
+#[test]
+fn table_auto_goes_by_the_shape() {
+    let auto = TableH::Independence {
+        method: TableMethod::default(),
+    };
+    let small = Table::fit(&[&[8.0, 2.0], &[1.0, 5.0]]).unwrap();
+    let large = Table::fit(&[&[8.0, 2.0], &[1.0, 5.0], &[0.0, 0.0]]).unwrap();
+    let two = Sidedness::TwoSided;
+    let perm = Method::Permutation {
+        n_perm: 99,
+        seed: 1,
+    };
+    assert_eq!(small.test(auto, two, AN), small.test(FE, two, AN));
+    assert_eq!(small.ci(auto, 0.95), small.ci(FE, 0.95));
+    assert_eq!(large.test(auto, two, AN), large.test(CHISQ, two, AN));
+    for f in [&small, &large] {
+        assert_eq!(f.test(auto, two, perm), f.test(CHISQ, two, perm));
+    }
+    let v = |f: &Table, h| f.effect_size(h, EffectKind::CramersV).unwrap().value;
+    let want = v(&small, CHISQ);
+    assert!([v(&small, FE), v(&small, CORR), v(&large, auto)] == [want; 3]);
+    // Beyond 2×2 there is no odds ratio.
+    let side = large.test(auto, Sidedness::Less, AN).map(drop);
+    let ci = large.ci(auto, 0.95).map(drop);
+    let or = large.effect_size(auto, EffectKind::OddsRatio).map(drop);
+    for r in [side, ci, or] {
+        assert!(matches!(r, Err(StatError::Unsupported(_))), "{r:?}");
+    }
+}
+
+/// `a − E[a]` is −0.109 and rounds to 0 in f64.
+#[test]
+fn table_direction_at_large_counts() {
+    let t = [
+        [2560211010417019.0, 108611526424.0],
+        [1063722021068251.0, 45126152465.0],
+    ];
+    let f = Table::fit(&[&t[0], &t[1]]).unwrap();
+    let p = f.test(CHISQ, Sidedness::Greater, AN).unwrap().p_value;
+    assert!((p - 0.500000243486).abs() < 1e-12, "{p}");
+}
+
+/// Ends at levels where t = z² leaves the normal range, or both ends round to
+/// the sample odds ratio.
+#[test]
+fn table_interval_at_tiny_levels() {
+    let ci = |t: [f64; 4], level| {
+        let ci = Table::fit(&[&t[..2], &t[2..]]).unwrap().ci(CHISQ, level);
+        let ci = ci.unwrap();
+        assert!(ci.lower <= ci.upper, "{t:?} at {level}: {ci:?}");
+        ci
+    };
+    // z = √(π/2)·level; the end is a·d/((b + c)·z²).
+    let two_50 = f64::from(1u32 << 25).powi(2);
+    let got = ci([1.0, 0.0, two_50, 1.0], 1e-155).lower;
+    let want = 1.0 / two_50 / core::f64::consts::FRAC_PI_2 / 1e-155 / 1e-155;
+    assert_close(
+        "tiny",
+        got,
+        want,
+        Tol {
+            rel: 1e-14,
+            abs: 0.0,
+        },
+    );
+    for a in 1..=8 {
+        for b in 1..=8 {
+            for c in 1..=8 {
+                for d in 1..=8 {
+                    ci([a, b, c, d].map(f64::from), 1e-300);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn fisher_errors() {
     let wide = Table::fit(&[&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]]).unwrap();
     let frac = Table::fit(&[&[2.5, 1.0], &[3.0, 4.0]]).unwrap();
     // Null sd 1.6e7, above the cap of 1e7.
     let wide_sd = Table::fit(&[&[1e15, 1e15], &[1e15, 1e15]]).unwrap();
-    for f in [&wide, &frac, &wide_sd] {
+    assert!(matches!(
+        wide_sd.test(FE, Sidedness::TwoSided, AN),
+        Err(StatError::TooLarge(_))
+    ));
+    assert!(matches!(wide_sd.ci(FE, 0.95), Err(StatError::TooLarge(_))));
+    assert!(matches!(
+        wide_sd.effect_size(FE, EffectKind::Default),
+        Err(StatError::TooLarge(_))
+    ));
+    for f in [&wide, &frac] {
         assert!(matches!(
             f.test(FE, Sidedness::TwoSided, AN),
             Err(StatError::DomainError(_))
@@ -1081,11 +1270,11 @@ fn fisher_errors() {
     };
     assert!(matches!(
         f.test(FE, Sidedness::TwoSided, perm),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
     assert!(matches!(
-        f.effect_size(FE, EffectKind::CramersV),
-        Err(StatError::DomainError(_))
+        f.effect_size(FE, EffectKind::CohenW),
+        Err(StatError::Unsupported(_))
     ));
     assert!(matches!(
         f.ci(FE, 1.0),
@@ -1190,7 +1379,7 @@ fn rank_tests_propagate_nan() {
             }
             assert!(matches!(
                 f.effect_size(h, EffectKind::CohenD),
-                Err(StatError::DomainError(_))
+                Err(StatError::Unsupported(_))
             ));
         }
         let c = f.ci(BM, 0.95).unwrap();

@@ -169,7 +169,7 @@ fn inverse_gaussian_log_tail_below_subnormal_and_lognormal_huge_sigma() {
 }
 
 /// `FisherF` at large dfs, `StudentT` at both ends of the df range, and the
-/// `NegBinomial` quantile at the exact tie `cdf(0) = q`. Truth: mpmath, 50
+/// `NegBinomial` quantile at the exact tie `cdf(0) = 1 − q`. Truth: mpmath, 50
 /// digits, on the same f64 inputs.
 #[test]
 fn extreme_parameters_keep_their_digits() {
@@ -185,7 +185,7 @@ fn extreme_parameters_keep_their_digits() {
     ] {
         close(StudentT::new(df).unwrap().density(x), want);
     }
-    let p = 9.992_007_221_626_409e-16;
-    let d = NegBinomial::new(1.0, p).unwrap();
-    assert_eq!((d.sf(0), d.quantile(1.0 - p).unwrap()), (p, 0));
+    let q = 9.992_007_221_626_409e-16;
+    let d = NegBinomial::new(1.0, 1.0 - q).unwrap();
+    assert_eq!((d.sf(0), d.quantile(1.0 - q).unwrap()), (q, 0));
 }

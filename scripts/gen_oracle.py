@@ -470,6 +470,8 @@ def gen_density():
         if bw_method in ('silverman', 'scott'):
             k = st_stats.gaussian_kde(data_arr, bw_method=bw_method)
             resolved_h = float(k.factor * data_arr.std(ddof=1))
+            if kernel == "epanechnikov":  # ratio of the canonical bandwidths (Marron & Nolan 1988)
+                resolved_h *= float((30 * mp.sqrt(mp.pi)) ** mp.mpf("0.2"))
         else:
             # scipy: bw_method=scalar sets factor=scalar, h=factor*std(ddof=1); for
             # Fixed(h) pass fixed_h/std so factor*std == fixed_h exactly.
@@ -1169,7 +1171,7 @@ def gen_descriptives():
 
 # ===========================================================================
 # Area: htest fits — one-sided p-values, the exact binomial test, the new
-# effect sizes of the fit types and the Wald interval. Writes only
+# effect sizes of the fit types and the Clopper–Pearson interval. Writes only
 # htest_sides.json, htest_binom.json, htest_effects.json and htest_prop_ci.json.
 # ===========================================================================
 SIDES = ["less", "greater", "two_sided"]   # list index = the R `ALT` code in gen_oracle.R
@@ -1192,9 +1194,8 @@ def _h_f_side(f, d1, d2, side):
 
 
 def _binom_truth(x, n, p0, side):
-    """R `binom.test(x, n, p0, alternative)$p.value` with the exact pmf: tails by
-    summing pmf terms from their small end (pmf recurrence in mpmath), the
-    two-sided outcome set by R's rule pmf(i) ≤ pmf(x)·(1 + 1e-7)."""
+    """Exact binomial p: tails by summing pmf terms from their small end (pmf
+    recurrence in mpmath); two-sided, twice the smaller tail, at most 1."""
     p = mp.mpf(p0); q = 1 - p
     def deg_tails(k):                               # (P(X ≤ k), P(X > k)) for p0 ∈ {0, 1}
         at = 0 if p0 == 0 else n
@@ -1226,34 +1227,18 @@ def _binom_truth(x, n, p0, side):
         if k < n * p0:
             lo = sum_from(k, -1); return lo, 1 - lo
         hi = sum_from(k + 1, 1); return 1 - hi, hi
-    if side == "less":
-        return tails(x)[0]
-    if side == "greater":
-        return tails(x - 1)[1]
-    if p0 == 0.0:
-        return mp.mpf(1 if x == 0 else 0)
-    if p0 == 1.0:
-        return mp.mpf(1 if x == n else 0)
-    m = float(n) * p0                               # in f64, as R forms it
-    if x == m:
-        return mp.mpf(1)
-    bound = pmf(x) * (1 + mp.mpf("1e-7"))
-    def first_true(lo, hi, pred):                   # pred false then true on lo..hi
-        found = hi + 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if pred(mid):
-                found, hi = mid, mid - 1
-            else:
-                lo = mid + 1
-        return found
-    if x < m:
-        first = first_true(math.ceil(m), n, lambda i: pmf(i) <= bound)
-        tot = tails(x)[0] + tails(first - 1)[1]
-    else:
-        y = first_true(0, math.floor(m), lambda i: pmf(i) > bound)
-        tot = tails(y - 1)[0] + tails(x - 1)[1]
-    return min(mp.mpf(1), tot)
+    less, greater = tails(x)[0], tails(x - 1)[1]
+    return {"less": less, "greater": greater, "two_sided": min(mp.mpf(1), 2 * min(less, greater))}[side]
+
+
+def _score_truth(x, n, p0, side, shift):
+    """Score test of a proportion, as R `prop.test`: |x − n·p0| less `shift`, at
+    least 0, over √(n·p0·(1 − p0)), with the sign of x − n·p0."""
+    p = mp.mpf(p0); d = x - n * p; size = max(abs(d) - shift, mp.mpf(0))
+    sd = mp.sqrt(n * p * (1 - p))
+    z = mp.mpf(0) if size == 0 else mp.sign(d) * (size / sd if sd else mp.inf)
+    sf = lambda u: mp.erfc(u / mp.sqrt(2)) / 2
+    return {"less": sf(-z), "greater": sf(z), "two_sided": 2 * sf(abs(z))}[side]
 
 
 def gen_htest_fits():
@@ -1342,12 +1327,17 @@ def gen_htest_fits():
     brows = []
     for (x, n, p0) in BINOM:
         for alt, side in enumerate(SIDES):
-            try:
-                spv = fsp(st.binomtest(x, n, p0, alternative=SP[side]).pvalue)
-            except Exception:
-                spv = None
-            brows.append({"x": x, "n": n, "p0": p0, "side": side,
-                          "truth": _binom_truth(x, n, p0, side), "scipy": spv})
+            tails = [st.binom.cdf(x, n, p0), st.binom.sf(x - 1, n, p0)]
+            row = {"x": x, "n": n, "p0": p0, "side": side, "truth": _binom_truth(x, n, p0, side),
+                   "scipy": float((tails + [min(1.0, 2 * min(tails))])[alt])}
+            scores = _run_r([{"func": "prop_alt", "args": [float(alt), float(x), float(n), float(p0), float(c)]}
+                             for c in (0, 1)]) if 0 < p0 < 1 else (None, None)
+            for key, shift, r in zip(("wilson", "wilson_corr"), (mp.mpf(0), mp.mpf(1) / 2), scores):
+                t = _score_truth(x, n, p0, side, shift)
+                if r is not None and abs(mp.mpf(r) - t) > max(CONV_ABS, CONV_REL * abs(t)):
+                    sys.exit(f"HTEST_BINOM GATE FAILED — no fixture written: {key} {x}/{n} {p0} {side} {r} {t}")
+                row[key], row[key + "_r"] = float(t), r
+            brows.append(row)
             rj.append({"func": "binom_alt", "args": [float(alt), float(x), float(n), float(p0)]})
 
     # ---- effect sizes: R effectsize where it has the kind, closed forms otherwise ----
@@ -1441,21 +1431,61 @@ def gen_htest_fits():
 
 
 def gen_htest_prop_ci():
-    """Wald interval p̂ ∓ z·√(p̂(1 − p̂)/n), clipped to [0, 1]: the definition in
-    mpmath, statsmodels as the cross-check."""
-    from statsmodels.stats.proportion import proportion_confint
+    """Clopper–Pearson interval: the p with P(X ≥ x) = α/2 and the p with
+    P(X ≤ x) = α/2, by bisection on the binomial sum in mpmath. R as the
+    cross-check: SciPy's Beta quantile is off by 5e-9 relative at n = 1e9.
+    Wilson interval: the p with (x/n − p)² = z²·p(1 − p)/n, by bisection on each
+    side of x/n; with continuity correction, the lower end at x − ½ and the upper
+    at x + ½. R `prop.test` subtracts to get the ends, so it is compared with an
+    absolute allowance of 1e-15."""
+    def wilson(x, n, level, shift):
+        z2 = 2 * mp.erfinv(mp.mpf(level))**2
+        def end(x, out):                            # out = 0 or 1, the far side
+            ph = near = mp.mpf(x) / n
+            far = mp.mpf(out)
+            for _ in range(250):
+                mid = (near + far) / 2
+                near, far = (mid, far) if (ph - mid)**2 <= z2 * mid * (1 - mid) / n else (near, mid)
+            return far
+        return (mp.mpf(0) if x == 0 else end(x - shift, 0)), (mp.mpf(1) if x == n else end(x + shift, 1))
+    def at_most(k, n, p):                           # P(X ≤ k), summed over the shorter side
+        if 2 * k > n:
+            return 1 - at_most(n - k - 1, n, 1 - p)
+        total = term = (1 - p)**n
+        for i in range(k):
+            term *= (n - i) * p / ((i + 1) * (1 - p))
+            total += term
+        return total
+    def upper(x, n, tail):
+        if x == n:
+            return mp.mpf(1)
+        lo, hi = mp.mpf(0), mp.mpf(1)
+        for _ in range(150):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if at_most(x, n, mid) > tail else (lo, mid)
+        return (lo + hi) / 2
+    grid = [(x, n, level)
+            for x, n in [(0, 1), (1, 1), (0, 10), (10, 10), (1, 20), (19, 20), (7, 20), (40, 100),
+                         (0, 10**6), (3, 10**6), (3, 10**9), (10**9 - 3, 10**9)]
+            for level in (1e-6, 0.5, 0.95, 0.99, 0.999999)]
+    rv = _run_r([{"func": "binom_ci", "args": [end, x, n, level]} for x, n, level in grid for end in (1, 2)])
+    rw = [_run_r([{"func": "wilson_ci", "args": [end, x, n, level, correct]} for x, n, level in grid for end in (1, 2)])
+          for correct in (0, 1)]
     cases = []
-    for x, n in [(0, 20), (1, 20), (19, 20), (20, 20), (7, 20), (40, 100), (1, 1), (3, 10**6)]:
-        for level in (0.5, 0.95, 0.99):
-            p, z = mp.mpf(x) / n, mp.sqrt(2) * mp.erfinv(mp.mpf(level))
-            half = z * mp.sqrt(p * (1 - p) / n)
-            lo, hi = max(mp.mpf(0), p - half), min(mp.mpf(1), p + half)
-            sm = proportion_confint(x, n, alpha=1 - level, method="normal")
-            for t, v in zip((lo, hi), sm):
-                if abs(mp.mpf(float(v)) - t) > CONV_REL * abs(t):
-                    sys.exit(f"HTEST_PROP_CI GATE FAILED — no fixture written: {x}/{n} {level} {sm} {lo} {hi}")
-            cases.append({"x": x, "n": n, "level": level, "lower": float(lo), "upper": float(hi),
-                          "statsmodels": [float(v) for v in sm]})
+    for i, (x, n, level) in enumerate(grid):
+        w, wr = zip(*((wilson(x, n, level, mp.mpf(c) / 2), rw[c][2 * i:2 * i + 2]) for c in (0, 1)))
+        for t, v in zip(w[0] + w[1], wr[0] + wr[1]):
+            if v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t) + 1e-15:
+                sys.exit(f"HTEST_PROP_CI GATE FAILED — no fixture written: wilson {x}/{n} {level} {wr} {w}")
+        tail = (1 - mp.mpf(level)) / 2
+        lo, hi = 1 - upper(n - x, n, tail), upper(x, n, tail)
+        r = rv[2 * i:2 * i + 2]
+        for t, v in zip((lo, hi), r):
+            if v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t):
+                sys.exit(f"HTEST_PROP_CI GATE FAILED — no fixture written: {x}/{n} {level} {r} {lo} {hi}")
+        cases.append({"x": x, "n": n, "level": level, "lower": float(lo), "upper": float(hi), "r": r,
+                      "wilson_lower": float(w[0][0]), "wilson_upper": float(w[0][1]), "wilson_r": wr[0],
+                      "corrected_lower": float(w[1][0]), "corrected_upper": float(w[1][1]), "corrected_r": wr[1]})
     with open(os.path.join(OUT, "htest_prop_ci.json"), "w") as f:
         json.dump({"cases": cases}, f, indent=0)
     print(f"wrote htest_prop_ci.json ({len(cases)} rows)")
@@ -1715,7 +1745,7 @@ def gen_htest_perm():
     def shuffle_case(test, pooled_units, n_perm, seed, stat, data, extra=None):
         B = n_perm
         stats = [stat(_draw_permutation(pooled_units, d, seed)) for d in range(B)]
-        sides = ["greater"] if test in ("groups", "table") else SIDES
+        sides = ["two_sided"] if test == "groups" else SIDES
         for side in sides:
             p, null_max = _perm_p(stats, side)
             cases.append({"test": test, **data, "side": side, "n_perm": n_perm, "seed": seed,
@@ -1777,8 +1807,8 @@ def gen_htest_perm():
     def table_case(table, n_perm, seed):
         cols = len(table[0]); cells = [c for r in table for c in r]
         stats = [_p_chi2(cells, cols)] + [_p_chi2(_random_table(table, d, seed), cols) for d in range(1, n_perm)]
-        p, null_max = _perm_p(stats, "greater")
-        cases.append({"test": "table", "table": table, "side": "greater", "n_perm": n_perm, "seed": seed,
+        p, null_max = _perm_p(stats, "two_sided")
+        cases.append({"test": "table", "table": table, "side": "two_sided", "n_perm": n_perm, "seed": seed,
                       "n_draws": n_perm, "exact": False, "expected": p, "null_max": null_max,
                       "failed": 0, "scipy": None})
     table_case([[3, 1, 4], [1, 5, 2]], 2000, 9)
@@ -2455,8 +2485,7 @@ def gen_htest_ks1():
                          "truth": t is not None, "_t": t})
 
     ws = (0.1, 0.3, 0.5, 0.754, 2, 2.6, 2.7, 4, 5.9, 10, 18)
-    # n = 3000 and 1e4: one point each side of ⌈n·d⌉ = 100, the end of
-    # Durbin's matrix under `KsExact::Auto`.
+    # n = 3000 and 1e4: one point each side of ⌈n·d⌉ = 100.
     plan = [(n, ws, True) for n in (1, 2, 5, 50, 140, 141, 1000, 100000)]
     plan += [(3000, (2, 4), False), (10000, (0.3, 1.5), False)]
     for n, ws_n, edges in plan:
@@ -2534,7 +2563,7 @@ def _fisher_weights(a, b, c, d):
 
 def _fisher_truth(a, b, c, d, level, guess):
     """p for each side, the conditional MLE and the CI of the odds ratio from
-    the definition: the two-sided rule (masses at most d_obs·(1 + 1e-14)), the
+    the definition: two-sided, twice the smaller tail, at most 1; the
     MLE where the noncentral mean is x, the CI ends where the upper / lower
     noncentral tail is α = (1 − level)/2; roots by `mp.findroot` on ln ψ from
     `guess` (SciPy's values). +∞ is returned as None."""
@@ -2543,15 +2572,13 @@ def _fisher_truth(a, b, c, d, level, guess):
     i = x - lo
     if exact:
         tot = sum(w)
-        two = sum(v for v in w if v <= w[i] * (1 + Fraction(1, 10 ** 14)))
-        ps = {"less": Fraction(sum(w[:i + 1]), tot), "greater": Fraction(sum(w[i:]), tot),
-              "two_sided": Fraction(two, tot)}
+        ps = {"less": Fraction(sum(w[:i + 1]), tot), "greater": Fraction(sum(w[i:]), tot)}
         ps = {s: mp.mpf(v.numerator) / v.denominator for s, v in ps.items()}
         w = [mp.mpf(v) for v in w]
     else:
         tot = mp.fsum(w)
-        ps = {"less": mp.fsum(w[:i + 1]) / tot, "greater": mp.fsum(w[i:]) / tot,
-              "two_sided": mp.fsum(v for v in w if v <= w[i] * (1 + mp.mpf("1e-14"))) / tot}
+        ps = {"less": mp.fsum(w[:i + 1]) / tot, "greater": mp.fsum(w[i:]) / tot}
+    ps["two_sided"] = min(mp.mpf(1), 2 * min(ps.values()))
     def nc(t):
         e = [v * mp.exp(t * (j - i)) for j, v in enumerate(w)]
         z = mp.fsum(e)
@@ -2580,8 +2607,11 @@ def _fisher_truth(a, b, c, d, level, guess):
 def gen_htest_fisher():
     mp.mp.dps = 60
     tables = [(3, 1, 1, 3), (10, 2, 3, 15), (0, 5, 6, 2), (5, 0, 0, 4), (0, 0, 3, 4),
-              (500, 0, 0, 500), (1000000, 999000, 998000, 1001000)]
-    alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}
+              (500, 0, 0, 500), (2, 31, 136, 15532), (1000000, 999000, 998000, 1001000)]
+    def scipy_p(tab, side):
+        if side != "two_sided":
+            return float(st.fisher_exact(tab, alternative=side).pvalue)
+        return min(1.0, 2 * min(scipy_p(tab, "less"), scipy_p(tab, "greater")))
     jobs, rows = [], []
     for a, b, c, d in tables:
         tab = [[a, b], [c, d]]
@@ -2602,7 +2632,7 @@ def gen_htest_fisher():
             rows.append({"table": tab, "side": side, "p": float(ps[side]),
                          "or": None if est is None else float(est),
                          "ci_lo": float(ci_lo), "ci_hi": None if ci_hi is None else float(ci_hi),
-                         "scipy_p": float(st.fisher_exact(tab, alternative=alts[side]).pvalue),
+                         "scipy_p": scipy_p(tab, side),
                          "scipy_or": guess[0], "scipy_ci_lo": sci[0], "scipy_ci_hi": sci[1],
                          "_t": (ps[side], est, ci_lo, ci_hi)})
     est_jobs = [{"func": f, "args": [a, b, c, d]} for a, b, c, d in tables
@@ -2653,6 +2683,82 @@ def gen_htest_fisher():
     with open(os.path.join(OUT, "htest_fisher.json"), "w") as f:
         json.dump({"rows": rows}, f, indent=0)
     print(f"wrote htest_fisher.json ({len(rows)} rows)")
+
+
+def _cornfield_truth(a, b, c, d, level, half):
+    """Ends of the interval from the definition: the ψ, by bisection on ln ψ, at
+    which (|a − A| − half)·√S is the normal quantile, A the root in the support of
+    A(n2 − m + A) = ψ(m − A)(n1 − A). 0 and None (+∞) at the support's ends.
+    Needs about 130 digits: near the support's ends A cancels."""
+    n1, n2, m = a + b, c + d, a + c
+    z = mp.sqrt(2) * mp.erfinv(mp.mpf(level))
+    def excess(lnpsi):
+        psi = mp.exp(lnpsi)
+        # The root of (1 − ψ)A² + (n2 − m + ψ(m + n1))A − ψ·m·n1 = 0.
+        q, r = n2 - m + psi * (m + n1), psi * m * n1
+        A = 2 * r / (q + mp.sqrt(q * q + 4 * (1 - psi) * r))
+        S = 1 / A + 1 / (n1 - A) + 1 / (m - A) + 1 / (n2 - m + A)
+        return a - A, (abs(a - A) - half) * mp.sqrt(S) - z
+    def end(sign):
+        # `sign` = 1: the lower end, where a − A falls as ψ rises.
+        lo, hi = mp.mpf(-90), mp.mpf(90)
+        for _ in range(140):
+            mid = (lo + hi) / 2
+            diff, ex = excess(mid)
+            outside = sign * diff > 0 and ex > 0
+            if outside == (sign > 0): lo = mid
+            else: hi = mid
+        return mp.exp((lo + hi) / 2)
+    return (mp.mpf(0) if a == 0 or d == 0 else end(1),
+            None if b == 0 or c == 0 else end(-1))
+
+
+def gen_htest_table2():
+    """The χ² methods of a 2×2 table, without and with Yates' correction. χ² and p
+    against R `chisq.test` and `prop.test`; the uncorrected interval against
+    statsmodels where no cell is 0 (it divides by the counts)."""
+    from statsmodels.stats.proportion import confint_proportions_2indep
+    mp.mp.dps = 130
+    tables = [(3, 1, 1, 3), (10, 2, 3, 15), (0, 5, 6, 2), (5, 0, 0, 4), (500, 0, 0, 500),
+              (2, 31, 136, 15532), (1000000, 999000, 998000, 1001000), (8, 2, 1, 5),
+              (30, 70, 20, 180), (10 ** 12, 2 * 10 ** 12, 2 * 10 ** 12, 4 * 10 ** 12 + 3 * 10 ** 6)]
+    levels = [1e-6, 0.5, 0.95, 0.99, 0.999999]
+    rows, jobs, failures = [], [], []
+    for a, b, c, d in tables:
+        n1, n2, m1, m2 = a + b, c + d, a + c, b + d
+        n, det = n1 + n2, a * d - b * c
+        for corrected in (False, True):
+            twice = max(2 * abs(det) - (n if corrected else 0), 0)
+            chi2 = mp.mpf(n * twice ** 2) / (4 * n1 * n2 * m1 * m2)
+            z = mp.sqrt(chi2) * (1 if det > 0 else -1)
+            sf = lambda v: mp.erfc(v / mp.sqrt(2)) / 2
+            row = {"table": [[a, b], [c, d]], "corrected": corrected, "chi2": float(chi2),
+                   "two_sided": float(2 * sf(abs(z))), "less": float(sf(-z)), "greater": float(sf(z)), "cis": []}
+            for level in levels:
+                lo, hi = _cornfield_truth(a, b, c, d, level, mp.mpf(corrected) / 2)
+                row["cis"].append([level, float(lo), None if hi is None else float(hi)])
+                if not corrected and min(a, b, c, d) > 0 and 0.5 <= level <= 0.99 and n < 1e5:
+                    sm = confint_proportions_2indep(a, n1, c, n2, method="score", compare="odds-ratio",
+                                                    correction=False, alpha=1 - level)
+                    failures += [(row["table"], level, float(u), float(t)) for u, t in zip(sm, (lo, hi))
+                                 if abs(mp.mpf(float(u)) - t) > 1e-6 * t]
+            rows.append(row)
+            head = [int(corrected)]
+            jobs += [{"func": "table2_chi2", "args": head + [0, a, b, c, d]}]
+            jobs += [{"func": "table2_p", "args": head + [SIDES.index(s), a, b, c, d]} for s in SIDES]
+    rv = _run_r(jobs)
+    for i, row in enumerate(rows):
+        for k, v in zip(["chi2"] + list(SIDES), rv[4 * i:4 * i + 4]):
+            if v is None or abs(v - row[k]) > CONV_REL * max(1, row["chi2"]) * abs(row[k]) + 1e-300:
+                failures.append((row["table"], row["corrected"], k, v, row[k]))
+    if failures:
+        print("\n*** HTEST_TABLE2 GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "htest_table2.json"), "w") as f:
+        json.dump({"rows": rows}, f, indent=0)
+    print(f"wrote htest_table2.json ({len(rows)} rows)")
 
 
 def gen_multi():
@@ -2961,7 +3067,7 @@ def gen_htest_ols():
             entry["cohen_f2"] = float(pr2 / (1 - pr2))
             n_perm, seed = 500, 7 + len(s)
             stats = _smith_stats(xk, yk, s, n_perm, seed)
-            sides = ["greater", "less", "two_sided"] if len(s) == 1 else ["greater"]
+            sides = ["greater", "less", "two_sided"] if len(s) == 1 else ["two_sided"]
             entry["perm"] = {"n_perm": n_perm, "seed": seed,
                              "p": {sd: _perm_p(stats, sd)[0] for sd in sides}}
             tests.append(entry)
@@ -3717,8 +3823,8 @@ def _moment(name, a, m):
         ("InverseGaussian", "skewness"): lambda: 3 * mp.sqrt(a[0] / a[1]),
         ("InverseGaussian", "kurtosis"): lambda: 15 * a[0] / a[1],
         ("Geometric", "variance"): lambda: (1 - a[0]) / a[0]**2,
-        ("NegBinomial", "mean"): lambda: a[0] * a[1] / (1 - a[1]),
-        ("NegBinomial", "variance"): lambda: a[0] * a[1] / (1 - a[1])**2,
+        ("NegBinomial", "mean"): lambda: a[0] * (1 - a[1]) / a[1],
+        ("NegBinomial", "variance"): lambda: a[0] * (1 - a[1]) / a[1]**2,
     }[name, m]()
 
 
@@ -3747,8 +3853,10 @@ def gen_dist_moments_extreme():
         ("InverseGaussian", [1e200, 1e300], "sd"), ("InverseGaussian", [1e-160, 1e200], "skewness"),
         ("InverseGaussian", [1e308, 1e10], "kurtosis"),
         ("Geometric", [8e-155], "variance"), ("Geometric", [1e-200], "sd"),
-        ("NegBinomial", [1e-320, 0.9999999999999999], "mean"), ("NegBinomial", [1e-320, 0.9999999999999999], "variance"),
-        ("NegBinomial", [1e-200, 1e-200], "sd"), ("NegBinomial", [1e300, 0.9999999999], "sd"),
+        ("NegBinomial", [1e-320, 1.1102230246251565e-16], "mean"),
+        ("NegBinomial", [1e-320, 1.1102230246251565e-16], "variance"),
+        ("NegBinomial", [1e-300, 0.9999999999999999], "sd"), ("NegBinomial", [1e300, 1e-10], "sd"),
+        ("NegBinomial", [1e-200, 1e-200], "variance"), ("NegBinomial", [1e-300, 2.2250738585072014e-308], "mean"),
     ]
     rows = []
     for name, a, m in points:
@@ -3784,7 +3892,7 @@ def gen_dist_moments():
         ("Binomial", st.binom, m2, [[12, 0.3], [400, 0.85]]),
         ("Poisson", st.poisson, m4, [[0.4], [30.0]]),
         ("Geometric", st.geom, m2, [[0.2], [0.75]]),
-        ("NegBinomial", lambda r, p: st.nbinom(r, 1 - p), m2, [[2.5, 0.4], [20.0, 0.75]]),
+        ("NegBinomial", st.nbinom, m2, [[2.5, 0.4], [20.0, 0.75]]),
         ("Hypergeometric", st.hypergeom, m2, [[50, 12, 9], [1000, 400, 30]]),
     ]
     rows = []
@@ -3951,7 +4059,7 @@ AREAS = {
     "dist_extreme": gen_dist_moments_extreme,
     "htest_fits":   lambda: (gen_htest_fits(), gen_htest_prop_ci()),
     "htest_perm":   gen_htest_perm,
-    "htest_rank":   lambda: (gen_htest_rank(), gen_htest_bm(), gen_htest_ks2(), gen_htest_skew(), gen_htest_ks1(), gen_htest_fisher()),
+    "htest_rank":   lambda: (gen_htest_rank(), gen_htest_bm(), gen_htest_ks2(), gen_htest_skew(), gen_htest_ks1(), gen_htest_fisher(), gen_htest_table2()),
     "multi":        gen_multi,
     "linalg":       gen_linalg,
     "linalg_scales": gen_linalg_scales,

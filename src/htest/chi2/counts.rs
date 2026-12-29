@@ -4,7 +4,7 @@ use super::{EXACT_BELOW, chi2_sf, scale_down, term_inexact, total_out_of_range};
 use crate::Sidedness;
 use crate::error::StatError;
 use crate::htest::result::{
-    EffectKind, EffectSize, Method, TestResult, analytic, effect, no_scheme, upper_only,
+    EffectKind, EffectSize, Method, TestResult, analytic, effect, no_scheme, two_sided_only,
 };
 use crate::htest::scale::scale_exp;
 use alloc::vec::Vec;
@@ -80,7 +80,7 @@ pub enum CountsH<'a> {
 /// use commonstats::{Counts, CountsH, EffectKind, Method, Sidedness};
 /// let f = Counts::fit(&[16., 18., 16., 14., 12., 12.]).unwrap();
 /// let h = CountsH::Gof { expected: &[16., 16., 16., 16., 12., 12.] };
-/// let r = f.test(h, Sidedness::Greater, Method::Analytic).unwrap();
+/// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
 /// assert!(r.p_value > 0.05);
 /// let w = f.effect_size(h, EffectKind::Default).unwrap();
 /// assert_eq!(w.kind, EffectKind::CohenW);
@@ -163,7 +163,8 @@ impl Counts {
     }
 
     /// Pearson χ² goodness-of-fit test: `statistic` = Σ (o − e)²/e, `df` =
-    /// k − 1, `df2` = `None`, p the upper χ² tail. A category with observed 0
+    /// k − 1, `df2` = `None`, p the upper χ² tail. `TwoSided` is the only side: any
+    /// departure from `expected`. A category with observed 0
     /// and expected 0 is dropped: it adds 0 to the statistic and k counts only
     /// the other categories.
     ///
@@ -180,8 +181,8 @@ impl Counts {
     /// [`StatError::MismatchedLengths`] when `expected` and the observed
     /// counts differ in length; [`StatError::DomainError`] for a negative or
     /// non-finite `expected` entry, for fewer than 2 categories left after the
-    /// drop or all-zero observed counts, for a `side` other
-    /// than `Greater` and for `Method::Permutation`: a
+    /// drop or all-zero observed counts; [`StatError::Unsupported`] for a
+    /// `side` other than `TwoSided` and for `Method::Permutation`: a
     /// goodness-of-fit test has nothing to shuffle.
     pub fn test(
         &self,
@@ -194,7 +195,7 @@ impl Counts {
         }
         let CountsH::Gof { expected } = h;
         let g = self.chi2(expected)?;
-        upper_only(side)?;
+        two_sided_only(side)?;
         let df = (g.kept - 1) as f64;
         let chi2 = g.chi2.value();
         Ok(analytic(chi2, Some(df), None, chi2_sf(chi2, df), side))
@@ -209,7 +210,7 @@ impl Counts {
     /// # Errors
     /// [`StatError::MismatchedLengths`] and [`StatError::DomainError`] for
     /// `expected` and the category counts, as [`Counts::test`];
-    /// [`StatError::DomainError`] for any other kind.
+    /// [`StatError::Unsupported`] for any other kind.
     pub fn effect_size(&self, h: CountsH<'_>, kind: EffectKind) -> Result<EffectSize, StatError> {
         let CountsH::Gof { expected } = h;
         let g = self.chi2(expected)?;

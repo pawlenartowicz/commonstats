@@ -210,7 +210,7 @@ impl Ols {
         // `v·0` is NaN exactly for a NaN or ±∞ entry, so one sum finds both.
         if xc.iter().chain(&yc).fold(0.0, |s, v| s + v * 0.0).is_nan() {
             if xc.iter().chain(&yc).any(|v| v.is_infinite()) {
-                return Err(StatError::DomainError("ols: x or y has ±∞"));
+                return Err(StatError::NonFinite("ols: x or y has ±∞"));
             }
             // The QR would read NaN as rank deficiency, so a NaN fit skips it.
             let nans = alloc::vec![f64::NAN; p];

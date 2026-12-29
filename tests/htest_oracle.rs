@@ -1,7 +1,7 @@
 use commonstats::{
-    Bivariate, BivariateH, CorMethod, Counts, CountsH, EffectKind, Groups, GroupsH, Method,
-    OneSample, OneSampleH, Sidedness, Table, TableH, TestResult, TwoSample, TwoSampleH,
-    VarAssumption,
+    Bivariate, BivariateH, CorMethod, Counts, CountsH, EffectKind, Group, Groups, GroupsH, Method,
+    OneSample, OneSampleH, Sidedness, StatError, Table, TableH, TableMethod, TestResult, TwoSample,
+    TwoSampleH, VarAssumption,
 };
 
 const TWO: Sidedness = Sidedness::TwoSided;
@@ -54,6 +54,10 @@ struct Row {
     // 95% CI [lower, upper], mpmath; cross-checked with R t.test()$conf.int.
     ci: Vec<f64>,
 }
+
+const CHISQ: TableH = TableH::Independence {
+    method: TableMethod::ChiSq,
+};
 
 #[test]
 fn ttests_match_scipy() {
@@ -132,7 +136,7 @@ fn anova_matches_scipy() {
     let fx: AnovaFix = load("anova");
     let groups: Vec<&[f64]> = fx.groups.iter().map(|g| g.as_slice()).collect();
     let fit = Groups::fit(&groups).unwrap();
-    let r = fit.test(GroupsH::Omnibus, Sidedness::Greater, AN).unwrap();
+    let r = fit.test(GroupsH::Omnibus, Sidedness::TwoSided, AN).unwrap();
     assert_close("F", r.statistic, fx.f, STAT);
     assert_close("p", r.p_value, fx.p, PVAL);
     assert_eq!(r.df, Some(fx.df1));
@@ -143,6 +147,90 @@ fn anova_matches_scipy() {
     assert_eq!(e.kind, EffectKind::EtaSquared);
     assert_close("eta2", e.value, fx.eta2, STAT);
 }
+
+// scipy.stats.f_oneway([1.5, 2.5, 4], [9.25], [5, 7.5]), with the sums of squares
+// of R `aov`. The powers of two reach the rescaled fits.
+#[test]
+fn anova_with_a_group_of_one() {
+    for scale in [1.0, pow2(900), pow2(-900)] {
+        let g = [vec![1.5, 2.5, 4.0], vec![9.25], vec![5.0, 7.5]]
+            .map(|g| g.iter().map(|x| x * scale).collect::<Vec<f64>>());
+        let fit = Groups::fit(&g.each_ref().map(|g| &g[..])).unwrap();
+        let r = fit.test(GroupsH::Omnibus, Sidedness::TwoSided, AN).unwrap();
+        assert_close("F", r.statistic, 8.94288079470199, STAT);
+        assert_close("p", r.p_value, 0.05443853228964916, PVAL);
+        assert_eq!((r.df, r.df2), (Some(2.0), Some(3.0)));
+        let e = fit.effect_size(GroupsH::Omnibus, EffectKind::EtaSquared);
+        let (ssb, ssw) = (37.51041666666666, 6.291666666666668);
+        assert_close("eta2", e.unwrap().value, ssb / (ssb + ssw), STAT);
+    }
+    let few = |needed, got| Some(StatError::TooFewObservations { needed, got });
+    assert_eq!(Groups::fit(&[&[1.0], &[2.0], &[3.0]]).err(), few(4, 3));
+    assert_eq!(Groups::fit(&[&[1.0, 2.0]]).err(), few(2, 1));
+    assert_eq!(
+        Groups::fit(&[&[1.0, 2.0], &[]]).err(),
+        Some(StatError::EmptyInput)
+    );
+}
+
+// R t.test(9, b, var.equal = TRUE), and d and Glass's Δ from the sd of b.
+#[test]
+fn pooled_t_with_a_group_of_one() {
+    let equal = TwoSampleH::Mean {
+        var: VarAssumption::Equal,
+    };
+    let few = |needed, got| Some(StatError::TooFewObservations { needed, got });
+    for scale in [1.0, pow2(900), pow2(-900)] {
+        let b = [1.5, 2.5, 4.0, 7.0, 7.5].map(|x| x * scale);
+        let f = TwoSample::fit(&[9.0 * scale], &b).unwrap();
+        let r = f.test(equal, Sidedness::TwoSided, AN).unwrap();
+        assert_close("t", r.statistic, 1.538967528127731, STAT);
+        assert_close("p", r.p_value, 0.1986443085894817, PVAL);
+        assert_eq!(r.df, Some(4.0));
+        let ci = f.ci(equal, 0.95).unwrap();
+        assert_close("lower", ci.lower / scale, -3.618431835004315, STAT);
+        assert_close("upper", ci.upper / scale, 12.618431835004314, STAT);
+        let es = |kind| f.effect_size(equal, kind).map(|e| e.value);
+        // The variance of b is 7.125.
+        let d = 4.5 / 7.125_f64.sqrt();
+        let glass = |control| es(EffectKind::GlassDelta { control });
+        assert_close("d", es(EffectKind::CohenD).unwrap(), d, STAT);
+        assert_close("glass", glass(Group::B).unwrap(), d, STAT);
+        assert_eq!(glass(Group::A).err(), few(2, 1));
+
+        // What needs a variance of its own in each group.
+        let welch = TwoSampleH::Mean {
+            var: VarAssumption::Welch,
+        };
+        for h in [welch, TwoSampleH::Var] {
+            assert_eq!(f.test(h, Sidedness::Less, AN).err(), few(2, 1));
+        }
+        assert_eq!(f.ci(welch, 0.95).err(), few(2, 1));
+        let ratio = f.effect_size(TwoSampleH::Var, EffectKind::Default);
+        assert_eq!(ratio.err(), few(2, 1));
+    }
+    // Of the 6 splits, 9 and 1.5 alone tie for the largest |t|: p is 1/3.
+    let f = TwoSample::fit(&[9.0], &[1.5, 2.5, 4.0, 7.0, 7.5]).unwrap();
+    let perm = Method::Permutation {
+        n_perm: 2000,
+        seed: 2,
+    };
+    let p = f.test(equal, Sidedness::TwoSided, perm).unwrap().p_value;
+    assert!((p - 1.0 / 3.0).abs() < 0.053, "{p}");
+    // One value each: only the difference is left.
+    let f = TwoSample::fit(&[3.0], &[4.0]).unwrap();
+    assert_eq!(f.test(equal, Sidedness::Less, AN).err(), few(3, 2));
+    assert_eq!(f.ci(equal, 0.95).err(), few(3, 2));
+    assert_eq!(f.effect_size(equal, EffectKind::Default).err(), few(3, 2));
+    let diff = f.effect_size(equal, EffectKind::Unstandardised).unwrap();
+    assert_eq!(diff.value, -1.0);
+    // J(1) = 0, also against an infinite d.
+    let f = TwoSample::fit(&[1.0], &[2.0, 2.0]).unwrap();
+    assert_eq!(
+        f.effect_size(equal, EffectKind::HedgesG).unwrap().value,
+        0.0
+    );
+}
 #[test]
 fn chi2_matches_scipy() {
     let fx: Chi2Fix = load("chi2");
@@ -152,7 +240,7 @@ fn chi2_matches_scipy() {
             CountsH::Gof {
                 expected: &fx.gof_exp,
             },
-            Sidedness::Greater,
+            Sidedness::TwoSided,
             AN,
         )
         .unwrap();
@@ -160,15 +248,11 @@ fn chi2_matches_scipy() {
     assert_close("gof p", g.p_value, fx.gof_p, PVAL);
     let table: Vec<&[f64]> = fx.table.iter().map(|r| r.as_slice()).collect();
     let fit = Table::fit(&table).unwrap();
-    let i = fit
-        .test(TableH::Independence, Sidedness::Greater, AN)
-        .unwrap();
+    let i = fit.test(CHISQ, Sidedness::TwoSided, AN).unwrap();
     assert_close("ind χ²", i.statistic, fx.ind_chi2, STAT);
     assert_close("ind p", i.p_value, fx.ind_p, PVAL);
     assert_close("ind df", i.df.unwrap(), fx.ind_df, DF);
-    let v = fit
-        .effect_size(TableH::Independence, EffectKind::Default)
-        .unwrap();
+    let v = fit.effect_size(CHISQ, EffectKind::Default).unwrap();
     assert_eq!(v.kind, EffectKind::CramersV);
     assert!(
         (v.value - 0.05433137570422292).abs() < 1e-9,
@@ -403,7 +487,7 @@ fn counts_validated() {
             expected: &[bad, 1.0],
         };
         assert!(matches!(
-            c.test(h, Sidedness::Greater, AN),
+            c.test(h, Sidedness::TwoSided, AN),
             Err(StatError::DomainError(_))
         ));
         assert!(matches!(
@@ -421,7 +505,7 @@ fn counts_zero_expected_is_infinite() {
             CountsH::Gof {
                 expected: &[0.0, 1.0],
             },
-            Sidedness::Greater,
+            Sidedness::TwoSided,
             AN,
         )
         .unwrap();
@@ -438,7 +522,7 @@ fn counts_zero_zero_category_is_dropped() {
             CountsH::Gof {
                 expected: &[1.0, 0.0, 1.0],
             },
-            Sidedness::Greater,
+            Sidedness::TwoSided,
             AN,
         )
         .unwrap();
@@ -447,7 +531,7 @@ fn counts_zero_zero_category_is_dropped() {
             CountsH::Gof {
                 expected: &[1.0, 1.0],
             },
-            Sidedness::Greater,
+            Sidedness::TwoSided,
             AN,
         )
         .unwrap();
@@ -477,7 +561,7 @@ fn counts_zero_zero_category_is_dropped() {
     let h = CountsH::Gof {
         expected: &[1.0, 0.0],
     };
-    assert!(one.test(h, Sidedness::Greater, AN).is_err());
+    assert!(one.test(h, Sidedness::TwoSided, AN).is_err());
     assert!(one.effect_size(h, EffectKind::Default).is_err());
 }
 
@@ -485,21 +569,21 @@ fn counts_zero_zero_category_is_dropped() {
 fn table_empty_rows_and_columns_are_dropped() {
     let full = Table::fit(&[&[10.0, 20.0, 30.0], &[0.0, 0.0, 0.0], &[6.0, 9.0, 17.0]]).unwrap();
     let red = Table::fit(&[&[10.0, 20.0, 30.0], &[6.0, 9.0, 17.0]]).unwrap();
-    let t = TableH::Independence;
+    let t = CHISQ;
     let perm = Method::Permutation {
         n_perm: 50,
         seed: 1,
     };
     for m in [AN, perm] {
-        let a = full.test(t, Sidedness::Greater, m).unwrap();
-        let b = red.test(t, Sidedness::Greater, m).unwrap();
+        let a = full.test(t, Sidedness::TwoSided, m).unwrap();
+        let b = red.test(t, Sidedness::TwoSided, m).unwrap();
         assert_eq!(a.df, Some(2.0));
         assert_eq!(a.statistic, b.statistic);
         assert_eq!(a.p_value, b.p_value);
     }
     let col = Table::fit(&[&[10.0, 0.0, 20.0], &[6.0, 0.0, 9.0], &[3.0, 0.0, 4.0]]).unwrap();
     let col_red = Table::fit(&[&[10.0, 20.0], &[6.0, 9.0], &[3.0, 4.0]]).unwrap();
-    assert_eq!(col.test(t, Sidedness::Greater, AN).unwrap().df, Some(2.0));
+    assert_eq!(col.test(t, Sidedness::TwoSided, AN).unwrap().df, Some(2.0));
     for (x, y) in [(&full, &red), (&col, &col_red)] {
         let a = x.effect_size(t, EffectKind::Default).unwrap().value;
         let b = y.effect_size(t, EffectKind::Default).unwrap().value;
@@ -508,7 +592,7 @@ fn table_empty_rows_and_columns_are_dropped() {
     let empty: [[&[f64]; 2]; 2] = [[&[1.0, 2.0], &[0.0, 0.0]], [&[1.0, 0.0], &[2.0, 0.0]]];
     for rows in empty {
         let f = Table::fit(&rows).unwrap();
-        assert!(f.test(t, Sidedness::Greater, AN).is_err());
+        assert!(f.test(t, Sidedness::TwoSided, AN).is_err());
         assert!(f.effect_size(t, EffectKind::Default).is_err());
     }
 }
@@ -521,19 +605,15 @@ fn pow2(k: i32) -> f64 {
 fn table_out(t: &[Vec<f64>]) -> (f64, f64, f64) {
     let rows: Vec<&[f64]> = t.iter().map(|r| r.as_slice()).collect();
     let f = Table::fit(&rows).unwrap();
-    let r = f
-        .test(TableH::Independence, Sidedness::Greater, AN)
-        .unwrap();
-    let v = f
-        .effect_size(TableH::Independence, EffectKind::Default)
-        .unwrap();
+    let r = f.test(CHISQ, Sidedness::TwoSided, AN).unwrap();
+    let v = f.effect_size(CHISQ, EffectKind::CramersV).unwrap();
     (r.statistic, r.p_value, v.value)
 }
 
 fn counts_out(o: &[f64], e: &[f64]) -> (f64, f64, f64) {
     let f = Counts::fit(o).unwrap();
     let h = CountsH::Gof { expected: e };
-    let r = f.test(h, Sidedness::Greater, AN).unwrap();
+    let r = f.test(h, Sidedness::TwoSided, AN).unwrap();
     let w = f.effect_size(h, EffectKind::Default).unwrap();
     (r.statistic, r.p_value, w.value)
 }
@@ -586,7 +666,7 @@ fn chi2_count_scale() {
             CountsH::Gof {
                 expected: &[1., 1.],
             },
-            Sidedness::Greater,
+            Sidedness::TwoSided,
             AN,
         )
         .unwrap();
@@ -680,7 +760,7 @@ fn mean_tests_ignore_a_common_shift() {
         let mut out = vec![];
         for r in [
             one.test(h1, TWO, AN).unwrap(),
-            k.test(GroupsH::Omnibus, Sidedness::Greater, AN).unwrap(),
+            k.test(GroupsH::Omnibus, Sidedness::TwoSided, AN).unwrap(),
         ] {
             out.extend([r.statistic, r.p_value]);
         }

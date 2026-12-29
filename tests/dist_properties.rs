@@ -577,7 +577,7 @@ macro_rules! discrete_dist_suite {
                         // `|ln sf| = 29`), and in the bulk a relative change
                         // of the location moves `sf(k)` by ≈ `(k+1)·mass(k+1)`
                         // (the discrete `x·pdf(x)` of `backward_error`,
-                        // `NegBinomial(12531, 0.44)` at `k = 9812`: 52ε·sf).
+                        // `NegBinomial(12531, 0.56)` at `k = 9812`: 52ε·sf).
                         let ln_cond = if sfk > 0.0 { libm::log(sfk).abs().max(1.0) } else { 1.0 };
                         let loc = (k as f64 + 1.0).abs() * mk1;
                         let slack = UPPER_TAIL_SLACK * EPS * (sfk * ln_cond + loc);
@@ -742,6 +742,17 @@ discrete_dist_suite!(
     log_mass: cfg(all()),
     mass_sum: (log_uniform(-6, 8), bulk_prob()), cfg(all()),
 );
+// `1 − p` down to 1e-300, which no f64 `p` gives.
+discrete_dist_suite!(
+    negbinomial_mean_size, NegBinomial, (pos_param(), tail_prob()), (r, odds),
+    NegBinomial::from_mean_size(r * odds, r).unwrap(),
+    backward: cfg(all()),
+    upper_tail: cfg(all()),
+    bounds: cfg(all()),
+    monotone: cfg(all()),
+    log_mass: cfg(all()),
+    mass_sum: (log_uniform(-6, 8), bulk_prob()), cfg(all()),
+);
 discrete_dist_suite!(
     hypergeometric, Hypergeometric, hypergeometric_params(), (big_n, k, n),
     Hypergeometric::new(big_n, k, n).unwrap(),
@@ -827,10 +838,8 @@ fn negbinomial_log_mass_ratio() {
             let (lm_k, lm_k1) = (nb.log_mass(k), nb.log_mass(k + 1));
             prop_assume!(lm_k.is_finite() && lm_k1.is_finite());
             let kf = k as f64;
-            // Convention here: `k` = successes before the `r`-th failure,
-            // `p` = success prob, `mass(k) = C(k+r-1,k) (1-p)^r p^k`, so
-            // mass(k+1)/mass(k) = (k+r)/(k+1) * p.
-            let ln_ratio = libm::log((kf + r) / (kf + 1.0)) + libm::log(pp);
+            // mass(k+1)/mass(k) = (k+r)/(k+1) * (1-p).
+            let ln_ratio = libm::log((kf + r) / (kf + 1.0)) + libm::log1p(-pp);
             assert_log_mass_ratio(lm_k, lm_k1, ln_ratio, "NegBinomial")
         })
         .unwrap();

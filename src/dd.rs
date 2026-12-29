@@ -144,6 +144,27 @@ pub(crate) fn ln_dd(q: Dd) -> Dd {
     dd_add((k * LN2_HI, k * LN2_LO), ln_f)
 }
 
+/// `ln x − c` for a finite `x > 0`, to ≈ 1e-32 absolute, where `ln_dd` leaves 1e-22: the series of
+/// `ln_dd` with every term in double-double, and `c` subtracted from the exact `k·LN2_HI`, so the
+/// digits stay where `ln x` and `c` cancel. Several times the cost of `ln_dd`.
+pub(crate) fn ln_minus_dd(x: f64, c: f64) -> Dd {
+    // ln 2 − LN2_HI − LN2_LO (mpmath).
+    const LN2_LO2: f64 = 1.161_222_722_936_253_2e-26;
+    let (f, k) = frexp_near_1(x);
+    let w = dd_div((f - 1.0, 0.0), two_sum(f, 1.0));
+    let w2 = dd_mul(w, w);
+    // w2^21 < 1e-32.
+    let mut t = (0.0, 0.0);
+    for j in (0..=20).rev() {
+        let coef = dd_div((1.0, 0.0), ((2 * j + 1) as f64, 0.0));
+        t = dd_add(coef, dd_mul(w2, t));
+    }
+    let ln_f = dd_mul((2.0 * w.0, 2.0 * w.1), t);
+    let k = k as f64;
+    let rest = dd_add(dd_mul((k, 0.0), (LN2_LO, LN2_LO2)), ln_f);
+    dd_add(two_sum(k * LN2_HI, -c), rest)
+}
+
 /// Double-double `l·c` for `|l.0| ≤ 745` and finite `c > 0`. From `c = 1e290`
 /// (a `NegBinomial` size) `two_prod`'s split of `c` would overflow, from ≈
 /// 1.34e300, into NaN: there the factors are `c·2⁻⁶⁰⁰` and `l·2⁶⁰⁰`, both

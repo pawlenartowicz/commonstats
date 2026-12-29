@@ -575,8 +575,11 @@ pub(super) fn accum_fam(c: &mut Ctx) {
             move |r| {
                 let valid = lo < hi && nb >= 1 && (hi - lo).is_finite();
                 match r {
-                    Err(e) => (valid && is_domain(e) && lo.is_finite() && hi.is_finite())
-                        .then(|| format!("Err({e:?}) for a valid range")),
+                    Err(e) => (valid
+                        && (is_domain(e) || is_too_large(e))
+                        && lo.is_finite()
+                        && hi.is_finite())
+                    .then(|| format!("Err({e:?}) for a valid range")),
                     Ok(_) if !valid => Some("Ok for an invalid range".into()),
                     Ok(e) if e.len() != nb + 1 || e[0] != lo || e[nb] != hi => {
                         Some(format!("edges {e:?}"))

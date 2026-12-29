@@ -76,7 +76,7 @@ Plain `&[f64]` slices go in and results come out. There are no system libraries 
 ## Goals
 
 - **Safe.** No panic or wrong number for valid input, and no hang or runaway cost on hard inputs. NaN appears only where it is the correct answer, such as 0/0 or NaN in the data. Invalid input returns an error, or NaN from functions that return a plain `f64`. Where full accuracy isn't reached, the docs say where and by how much.
-- **Fast and Predictable.** Every function documents its domain, and the module docs give the measured accuracy of the special functions and distributions. Hard input does not blow up the computational cost, and no function is slower than its accuracy goal requires. The feature `bit-parity` makes results the same on every target (x86_64, aarch64, WASM).
+- **Fast and Predictable.** Every function documents its domain, and the module docs give the measured accuracy of the special functions and distributions. Hard input does not blow up the computational cost, and no function is slower than its accuracy goal requires. With `bit-parity`, results do not depend on the host's math library: the same commonstats and `libm` versions give the same bits. CI pins this on x86_64 and wasm32.
 
 ## Install
 

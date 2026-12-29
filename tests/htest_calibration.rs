@@ -8,8 +8,8 @@
 //! valid test is conservative).
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Counts, CountsH, Groups, GroupsH, Method, Ols, OlsH,
-    OneSample, OneSampleH, Proportion, ProportionH, RankMethod, Sidedness, Table, TableH,
-    TwoSample, TwoSampleH, VarAssumption,
+    OneSample, OneSampleH, Proportion, ProportionH, ProportionMethod, RankMethod, Sidedness, Table,
+    TableH, TableMethod, TwoSample, TwoSampleH, VarAssumption,
 };
 
 const K: usize = 4000;
@@ -105,6 +105,10 @@ fn batch<D>(
     }
     ps
 }
+
+const CHISQ: TableH = TableH::Independence {
+    method: TableMethod::ChiSq,
+};
 
 #[test]
 fn p_values_are_uniform_under_h0() {
@@ -202,13 +206,13 @@ fn p_values_are_uniform_under_h0() {
         false,
     );
 
-    let up = [Sidedness::Greater];
+    let omnibus = [Sidedness::TwoSided];
     run(
         "anova",
-        &up,
+        &omnibus,
         batch(
             6,
-            &up,
+            &omnibus,
             |r| {
                 [
                     r.normals(5, 2.0, 1.0),
@@ -232,18 +236,14 @@ fn p_values_are_uniform_under_h0() {
     let cells = [0.08, 0.12, 0.2, 0.12, 0.18, 0.3];
     run(
         "independence",
-        &up,
+        &omnibus,
         batch(
             7,
-            &up,
+            &omnibus,
             |r| r.multinomial(400, &cells),
             |c, s| {
                 let t: [&[f64]; 2] = [&c[..3], &c[3..]];
-                Table::fit(&t)
-                    .unwrap()
-                    .test(TableH::Independence, s, AN)
-                    .unwrap()
-                    .p_value
+                Table::fit(&t).unwrap().test(CHISQ, s, AN).unwrap().p_value
             },
         ),
         false,
@@ -252,10 +252,10 @@ fn p_values_are_uniform_under_h0() {
     let expected: Vec<f64> = probs.iter().map(|p| p * 300.0).collect();
     run(
         "goodness of fit",
-        &up,
+        &omnibus,
         batch(
             8,
-            &up,
+            &omnibus,
             |r| r.multinomial(300, &probs),
             |o, s| {
                 let h = CountsH::Gof {
@@ -274,7 +274,10 @@ fn p_values_are_uniform_under_h0() {
             &SIDES,
             |r| (0..200).filter(|_| r.unif() < 0.3).count(),
             |&x, s| {
-                let h = ProportionH::Rate { p0: 0.3 };
+                let h = ProportionH::Rate {
+                    p0: 0.3,
+                    method: ProportionMethod::Exact,
+                };
                 Proportion::fit(x, 200)
                     .unwrap()
                     .test(h, s, AN)
@@ -301,10 +304,10 @@ fn p_values_are_uniform_under_h0() {
     );
     run(
         "ols partial F",
-        &up,
+        &omnibus,
         batch(
             9,
-            &up,
+            &omnibus,
             |r| ols_null(r, 14),
             |(x, y), s| {
                 let f = Ols::fit(x, 14, 4, y).unwrap();
@@ -414,13 +417,13 @@ fn permutation_p_values_are_uniform_under_h0() {
         ),
         false,
     );
-    let up = [Sidedness::Greater];
+    let omnibus = [Sidedness::TwoSided];
     run(
         "anova",
-        &up,
+        &omnibus,
         batch(
             15,
-            &up,
+            &omnibus,
             |r| {
                 let g = [
                     r.normals(5, 2.0, 1.0),
@@ -440,17 +443,15 @@ fn permutation_p_values_are_uniform_under_h0() {
     let cells = [0.08, 0.12, 0.2, 0.12, 0.18, 0.3];
     run(
         "independence",
-        &up,
+        &omnibus,
         batch(
             16,
-            &up,
+            &omnibus,
             |r| (r.multinomial(60, &cells), r.u64()),
             |(c, seed), s| {
                 let t: [&[f64]; 2] = [&c[..3], &c[3..]];
                 let f = Table::fit(&t).unwrap();
-                f.test(TableH::Independence, s, perm(*seed))
-                    .unwrap()
-                    .p_value
+                f.test(CHISQ, s, perm(*seed)).unwrap().p_value
             },
         ),
         true,
@@ -474,10 +475,10 @@ fn permutation_p_values_are_uniform_under_h0() {
     );
     run(
         "ols partial F",
-        &up,
+        &omnibus,
         batch(
             18,
-            &up,
+            &omnibus,
             |r| (ols_null(r, 14), r.u64()),
             |((x, y), seed), s| {
                 let f = Ols::fit(x, 14, 4, y).unwrap();
@@ -669,24 +670,32 @@ fn skewtest_null_calibrated() {
     }
 }
 
+/// `ChiSqCorr` holds two-sided only: its one-sided p above ½ is too small.
 #[test]
-fn fisher_null_calibrated() {
-    let ps = batch(
-        29,
-        &SIDES,
-        |r| {
-            let mut succ = || (0..20).filter(|_| r.unif() < 0.4).count() as f64;
-            let (a, b) = (succ(), succ());
-            [a, 20.0 - a, b, 20.0 - b]
-        },
-        |c, s| {
-            let t: [&[f64]; 2] = [&c[..2], &c[2..]];
-            let f = Table::fit(&t).unwrap();
-            f.test(TableH::FisherExact, s, AN).unwrap().p_value
-        },
-    );
-    for (s, p) in SIDES.iter().zip(&ps) {
-        check(&format!("fisher {s:?}"), p, true);
+fn table_2x2_null_calibrated() {
+    for (method, sides) in [
+        (TableMethod::Exact, &SIDES[..]),
+        (TableMethod::ChiSqCorr, &[Sidedness::TwoSided]),
+    ] {
+        let ps = batch(
+            29,
+            sides,
+            |r| {
+                let mut succ = || (0..20).filter(|_| r.unif() < 0.4).count() as f64;
+                let (a, b) = (succ(), succ());
+                [a, 20.0 - a, b, 20.0 - b]
+            },
+            |c, s| {
+                let t: [&[f64]; 2] = [&c[..2], &c[2..]];
+                let f = Table::fit(&t).unwrap();
+                // No event in either group, or only events: nothing to test.
+                f.test(TableH::Independence { method }, s, AN)
+                    .map_or(1.0, |r| r.p_value)
+            },
+        );
+        for (s, p) in sides.iter().zip(&ps) {
+            check(&format!("{method:?} {s:?}"), p, true);
+        }
     }
 }
 

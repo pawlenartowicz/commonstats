@@ -4,19 +4,21 @@
 # dependencies = ["mpmath"]
 # ///
 """Write tests/fixtures/accuracy_extra.json: reference points, in the format of the other accuracy_*.json files,
-for the functions the sampled set has no rows for: `logsumexp`, `logit`, `logistic`, the moments of the distributions and
-`loc_scale`.
-Each truth is the closed form evaluated in mpmath at 400 digits (`loc_scale` at 60), written to 20 significant digits
+for what the sampled set has no rows for: `logsumexp`, `logit`, `logistic`, the moments of the distributions, `loc_scale`
+and the log-normal at `mu` != 0.
+Each truth is the closed form evaluated in mpmath at 400 digits (`loc_scale` and the log-normal at 60), written to 20 significant digits
 (about 1 ulp of f64 or better). `k` = Σ|θ·∂f/∂θ| over the real-valued inputs (integer parameters are exact), the
 condition scale the pass rule uses. Inputs are seeded and fixed.
 
     uv run scripts/gen_accuracy_extra.py
 """
 import json
+import math
 import random
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
+from statistics import NormalDist
 
 import mpmath as mp
 
@@ -116,7 +118,7 @@ TYPES = {   # name: (moments provided, closed form, parameter is real, seeded pa
                 lambda lam, m: _mvsk(lam, lam, 1 / mp.sqrt(lam), 1 / lam)[m], (True,),
                 lambda r: [10 ** r.uniform(-3, 9)]),
     "geometric": (MV, lambda p, m: _mvsk(1 / p, (1 - p) / p**2)[m], (True,), lambda r: [10 ** r.uniform(-9, 0)]),
-    "negbinomial": (MV, lambda rr, p, m: _mvsk(rr * p / (1 - p), rr * p / (1 - p)**2)[m], (True, True),
+    "negbinomial": (MV, lambda rr, p, m: _mvsk(rr * (1 - p) / p, rr * (1 - p) / p**2)[m], (True, True),
                     lambda r: [10 ** r.uniform(-3, 6), r.uniform(0.001, 0.999)]),
     "hypergeometric": (["mean", "variance"],
                        lambda N, K, n, m: _mvsk(mp.mpf(n) * K / N,
@@ -137,8 +139,9 @@ EDGES = [("normal", [0.0, 1e200]), ("normal", [0.0, 1e-170]), ("chisquared", [1.
          ("beta", [1e308, 1.2e308]), ("beta", [1e-200, 1e200]), ("inversegaussian", [1e120, 1e120]),
          ("inversegaussian", [1e-120, 1e-100]), ("inversegaussian", [1e200, 1e300]),
          ("inversegaussian", [1e-160, 1e200]), ("inversegaussian", [1e308, 1e10]), ("geometric", [8e-155]),
-         ("geometric", [1e-200]), ("negbinomial", [1e-320, 0.9999999999999999]), ("negbinomial", [1e-200, 1e-200]),
-         ("negbinomial", [1e300, 0.9999999999])]
+         ("geometric", [1e-200]), ("negbinomial", [1e-320, 1.1102230246251565e-16]), ("negbinomial", [1e-200, 1e-200]),
+         ("negbinomial", [1e300, 1e-10]), ("negbinomial", [1e-300, 0.9999999999999999]),
+         ("negbinomial", [1e-300, 2.2250738585072014e-308])]
 DRAWS = 20
 
 
@@ -204,6 +207,52 @@ def rescaled():
     return out
 
 
+def _norm_quantile(p):
+    if p > 0.5:
+        return -_norm_quantile(1 - p)
+    return mp.findroot(lambda z: mp.log(mp.ncdf(z) / p), NormalDist().inv_cdf(float(p)))
+
+
+def _ln_ncdf(z):
+    return mp.log(mp.ncdf(z)) if z < 0 else mp.log1p(-mp.ncdf(-z))
+
+
+LOGNORMAL = {   # name: closed form in (mu, sigma, x), or (mu, sigma, tail mass) for the last two
+    "cdf": lambda mu, s, x: mp.ncdf((mp.log(x) - mu) / s),
+    "sf": lambda mu, s, x: mp.ncdf((mu - mp.log(x)) / s),
+    "ln_cdf": lambda mu, s, x: _ln_ncdf((mp.log(x) - mu) / s),
+    "ln_sf": lambda mu, s, x: _ln_ncdf((mu - mp.log(x)) / s),
+    "log_density": lambda mu, s, x: -((mp.log(x) - mu) / s)**2 / 2 - mp.log(x * s) - mp.log(2 * mp.pi) / 2,
+    "pdf": lambda mu, s, x: mp.npdf((mp.log(x) - mu) / s) / (x * s),
+    "quantile": lambda mu, s, p: mp.exp(mu + s * _norm_quantile(p)),
+    "isf": lambda mu, s, q: mp.exp(mu - s * _norm_quantile(q)),
+}
+
+
+def lognormal_shifted():
+    """The log-normal at 1 <= |mu| <= 690, where ln x and mu cancel: sigma 1e-5 to 10, every sixth point 1e-16 to 1e-5.
+    Half of the points are within 4 sigma of mu, a quarter in each tail."""
+    r = random.Random(20261228)
+    out = []
+    for i in range(48):
+        mu = (-1) ** i * 10 ** r.uniform(0, 2.839)
+        sigma = 10 ** (r.uniform(-16, -5) if i % 6 == 5 else r.uniform(-5, 1))
+        z = r.uniform(-4, 4) if i % 4 < 2 else (-1) ** (i // 4) * r.uniform(4, 36)
+        while abs(mu + sigma * z) > 700:
+            z /= 2
+        x, p = math.exp(mu + sigma * z), math.erfc(abs(z) / math.sqrt(2)) / 2
+        for m, form in LOGNORMAL.items():
+            a = p if m in ("quantile", "isf") else x
+            xs = [mp.mpf(v) for v in (mu, sigma, a)]
+            with mp.workdps(60):
+                v = form(*xs)
+                k = cond(form, xs, [True] * 3)
+            cap = m.startswith("l") and abs(v) > 1 and v > -708
+            out.append({"fn": f"lognormal.{m}", "params": [arg(mu), arg(sigma)], "x": arg(a), "truth": digits20(v),
+                        "k": repr(float(k)), "cap": bool(cap), "regime": "shifted"})
+    return out
+
+
 def moments():
     r = random.Random(20261222)
     cases = [(ty, draw(r)) for ty, (_, _, _, draw) in TYPES.items() for _ in range(DRAWS)] + EDGES
@@ -265,6 +314,7 @@ def main():
     pts = logsumexp() + moments()
     pts += log_odds()
     pts += rescaled()
+    pts += lognormal_shifted()
     OUT.write_text("[\n" + ",\n".join(json.dumps(p) for p in pts) + "\n]\n")
     print(f"{OUT.name}: {len(pts)} entries")
 

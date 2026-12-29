@@ -131,7 +131,7 @@ fn partial_f_and_effect_sizes() {
             let f2 = o.effect_size(h, EffectKind::CohenF2).unwrap().value;
             assert_close(&format!("{} f2", c.kind), f2, t.cohen_f2, TOL);
             if t.tested.len() > 1 {
-                let r = o.test(h, Sidedness::Greater, Method::Analytic).unwrap();
+                let r = o.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
                 let k = t.tested.len() as f64;
                 assert_eq!((r.df, r.df2), (Some(k), Some(o.df_resid())));
                 // R cannot fit the empty model when every column is tested;
@@ -143,10 +143,10 @@ fn partial_f_and_effect_sizes() {
                     assert_close(&format!("{} F p", c.kind), r.p_value, fp, TOL);
                 }
                 assert!(matches!(
-                    o.test(h, Sidedness::TwoSided, Method::Analytic),
-                    Err(StatError::DomainError(_))
+                    o.test(h, Sidedness::Greater, Method::Analytic),
+                    Err(StatError::Unsupported(_))
                 ));
-                assert!(matches!(o.ci(h, 0.95), Err(StatError::DomainError(_))));
+                assert!(matches!(o.ci(h, 0.95), Err(StatError::Unsupported(_))));
             }
             checked += 1;
         }
@@ -177,12 +177,12 @@ fn errors_and_dummy_trap() {
     let inf = [1.0, 1.0, 1.0, 0.0, f64::INFINITY, 2.0];
     assert!(matches!(
         Ols::fit(&inf, 3, 2, &y),
-        Err(StatError::DomainError(_))
+        Err(StatError::NonFinite(_))
     ));
     let inf_nan = [1.0, f64::NAN, 1.0, 0.0, f64::INFINITY, 2.0];
     assert!(matches!(
         Ols::fit(&inf_nan, 3, 2, &y),
-        Err(StatError::DomainError(_))
+        Err(StatError::NonFinite(_))
     ));
     let o = Ols::fit(&x, 3, 2, &y).unwrap();
     for bad in [&[][..], &[2][..], &[1, 1][..]] {
@@ -194,7 +194,7 @@ fn errors_and_dummy_trap() {
     }
     assert!(matches!(
         o.effect_size(OlsH::Columns(&[1]), EffectKind::CohenD),
-        Err(StatError::DomainError(_))
+        Err(StatError::Unsupported(_))
     ));
     assert_eq!(
         o.ci(OlsH::Columns(&[1]), 1.0).unwrap_err(),
@@ -233,7 +233,7 @@ fn permutation_matches_a_direct_refit() {
         seed: 1,
     };
     assert!(matches!(
-        o.test(OlsH::Columns(&[0, 1]), Sidedness::Greater, perm),
+        o.test(OlsH::Columns(&[0, 1]), Sidedness::TwoSided, perm),
         Err(StatError::DomainError(_))
     ));
 }
@@ -393,7 +393,7 @@ fn partial_f_does_not_depend_on_the_offset() {
             .collect();
         let h = OlsH::Columns(&[2, 3]);
         let fit = Ols::fit(&x, n, 4, &y).unwrap();
-        fit.test(h, Sidedness::Greater, Method::Analytic)
+        fit.test(h, Sidedness::TwoSided, Method::Analytic)
             .unwrap()
             .statistic
     };
@@ -406,7 +406,7 @@ fn partial_f_does_not_depend_on_the_offset() {
 
 /// Centring needs every column norm and `‖y‖` below 2⁹⁹⁵: entries near
 /// 5e306 fit uncentred, without NaN. A column or `y` with a norm of 2¹⁰²¹
-/// (≈ 2.2e307) or more is a `DomainError`. A slope above 2⁹⁹⁵ (a column
+/// (≈ 2.2e307) or more is `TooLarge`. A slope above 2⁹⁹⁵ (a column
 /// scaled by 2⁻¹⁰⁰⁰) still gives the intercept of the unscaled fit.
 #[test]
 fn ols_centring_at_the_range_edges() {
@@ -432,7 +432,7 @@ fn ols_centring_at_the_range_edges() {
     ] {
         assert!(matches!(
             Ols::fit(&x, 6, 2, &y),
-            Err(StatError::DomainError(_))
+            Err(StatError::TooLarge(_))
         ));
     }
     let outputs = || {
@@ -461,7 +461,7 @@ fn ols_centring_at_the_range_edges() {
 fn partials(f: &Ols) -> [f64; 3] {
     let h = OlsH::Columns(&[1, 2]);
     let es = |k| f.effect_size(h, k).unwrap().value;
-    let t = f.test(h, Sidedness::Greater, Method::Analytic).unwrap();
+    let t = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
     [
         es(EffectKind::PartialR2),
         es(EffectKind::CohenF2),
@@ -524,7 +524,7 @@ fn ols_nan_rows() {
         for k in [EffectKind::PartialR2, EffectKind::CohenF2] {
             assert!(o.effect_size(h, k).unwrap().value.is_nan());
         }
-        let r = o.test(h, Sidedness::Greater, Method::Analytic).unwrap();
+        let r = o.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
         assert!(r.statistic.is_nan() && r.p_value.is_nan());
     }
     let perm = Method::Permutation {
@@ -572,7 +572,7 @@ fn permutation_at_extreme_scales() -> Result<(), StatError> {
         xs[n..2 * n].iter_mut().for_each(|v| *v *= s1);
         xs[2 * n..].iter_mut().for_each(|v| *v *= s2);
         let ys: Vec<f64> = y.iter().map(|v| v * sy).collect();
-        Ols::fit(&xs, n, 3, &ys)?.test(OlsH::Columns(tested), Sidedness::Greater, m)
+        Ols::fit(&xs, n, 3, &ys)?.test(OlsH::Columns(tested), Sidedness::TwoSided, m)
     };
     let scales = [
         (1e-200, 1.0, 1.0),
@@ -717,7 +717,7 @@ fn small_effects_keep_their_digits_at_large_n() {
         let (x, y) = columns(c);
         let o = Ols::fit(&x, c.n, 5, &y).unwrap();
         let h = OlsH::Columns(&[3, 4]);
-        let f = o.test(h, Sidedness::Greater, Method::Analytic).unwrap();
+        let f = o.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
         let es = |k| o.effect_size(h, k).unwrap().value;
         for (what, got, want) in [
             ("F", f.statistic, c.f),

@@ -144,7 +144,7 @@ fn counts_above_two_53() {
     );
     let b = Binomial::new(i64::MAX, 0.7).unwrap();
     assert_eq!(b.quantile(0.9), Ok(6_456_360_427_581_914_452));
-    let nb = NegBinomial::new(746085263689.7709, 0.9999978679509388).unwrap();
+    let nb = NegBinomial::new(746085263689.7709, 2.1320490611875798e-6).unwrap();
     assert_eq!(nb.quantile(1e-300), Ok(349_922_376_172_245_185));
     let g = Geometric::new(1e-15).unwrap();
     assert_eq!(g.quantile(0.999999), Ok(13_815_510_557_935_511));
@@ -165,8 +165,13 @@ fn discrete_quantile_subnormal_p() {
     let b = Binomial::new(91, 0.9998768534740049).unwrap();
     assert_eq!(b.quantile(p), Ok(7));
     assert_eq!(Poisson::new(4.5e4).unwrap().quantile(p), Ok(37090));
-    let nb = NegBinomial::new(103645.71384252222, 0.9974220543234187).unwrap();
+    let nb = NegBinomial::new(103645.71384252222, 0.002577945676581317).unwrap();
     assert_eq!(nb.quantile(p), Ok(35492445));
+    // The mass at 0 is 1e-307 itself.
+    assert_eq!(
+        NegBinomial::new(1.0, 1e-307).unwrap().quantile(5e-308),
+        Ok(0)
+    );
     assert_eq!(Binomial::new(5, 0.0).unwrap().quantile(p), Ok(0));
     assert_eq!(Binomial::new(5, 1.0).unwrap().quantile(p), Ok(5));
 }
@@ -194,7 +199,7 @@ fn bsearch_reference<D: DiscreteCdf + ?Sized>(
     };
     while !ok(b) {
         if b == i64::MAX {
-            return Err(StatError::DomainError("quantile exceeds i64::MAX"));
+            return Err(StatError::TooLarge("quantile exceeds i64::MAX"));
         }
         a = b + 1;
         b = b.max(1).saturating_mul(2);
@@ -245,7 +250,7 @@ fn discrete_quantile_matches_bisection() {
         assert_eq!(pois.quantile(pois.cdf(k)).unwrap(), k);
     }
     let bin = Binomial::new(1000, 0.001).unwrap();
-    let nb = NegBinomial::new(0.001, 0.999999).unwrap();
+    let nb = NegBinomial::new(0.001, 1e-6).unwrap();
     for p in [1e-300, 1e-10, 0.5, 1.0 - 1e-10] {
         assert_eq!(
             bin.quantile(p).unwrap(),
@@ -309,7 +314,7 @@ fn discrete_quantile_ties() {
         assert_eq!(Bernoulli::new(p).unwrap().quantile(q).unwrap(), 0);
         assert_eq!(Bernoulli::new(p).unwrap().quantile(q + 1e-12).unwrap(), 1);
         assert_eq!(Binomial::new(1, p).unwrap().quantile(q).unwrap(), 0);
-        assert_eq!(NegBinomial::new(1.0, p).unwrap().quantile(q).unwrap(), 0);
+        assert_eq!(NegBinomial::new(1.0, q).unwrap().quantile(q).unwrap(), 0);
     }
     let g = Geometric::new(0.3).unwrap();
     assert_eq!(g.quantile(0.51).unwrap(), 2);
@@ -365,7 +370,7 @@ fn discrete_quantile_upper_tail() {
     );
     at(&Poisson::new(1e8).unwrap(), 100079425);
     at(
-        &NegBinomial::new(103645.71384252222, 0.9974220543234187).unwrap(),
+        &NegBinomial::new(103645.71384252222, 0.002577945676581317).unwrap(),
         41099623,
     );
     at(

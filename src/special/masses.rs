@@ -165,7 +165,8 @@ pub(crate) fn binom_tail_parts(k: f64, rest: f64, p: f64) -> (f64, f64, bool) {
         return (0.0, 0.0, false);
     }
     if k + rest <= DIRECT_MAX as f64 {
-        let (t, upper) = binom_tail_sum(k, rest, p);
+        let (m, sum, upper) = binom_tail_sum(k, rest, p);
+        let t = m * sum;
         if t >= 1e-290 {
             return (t, 0.0, upper);
         }
@@ -173,11 +174,14 @@ pub(crate) fn binom_tail_parts(k: f64, rest: f64, p: f64) -> (f64, f64, bool) {
     beta_reg_parts(rest, k + 1.0, 1.0 - p, p)
 }
 
-/// `(P(X ≤ k), false)` or `(P(X > k), true)` for X ~ Binomial(k + rest, p), `0 < p < 1`, as the mass
-/// next to the cut times the sum of the mass ratios away from it, all terms positive and falling.
+/// `(m, r, false)` with `P(X ≤ k) = m·r` or `(m, r, true)` with `P(X > k) = m·r`, for
+/// X ~ Binomial(k + rest, p), `0 < p < 1`: `m` the mass next to the cut, `r` the sum of the mass
+/// ratios away from it, all terms positive and falling.
 /// The tail away from the mean `np`, except below `np = ½`, where `P(X > 0) ≈ np` must not be
 /// left as `1 −` the other. The one not summed is then at least ¼.
-fn binom_tail_sum(k: f64, rest: f64, p: f64) -> (f64, bool) {
+/// Not inlined: inside `beta_root` its loop is slower, by 15% of an interval at n = 250.
+#[inline(never)]
+pub(crate) fn binom_tail_sum(k: f64, rest: f64, p: f64) -> (f64, f64, bool) {
     let np = (k + rest) * p;
     let upper = k >= np || np < 0.5;
     let q = 1.0 - p;
@@ -199,7 +203,7 @@ fn binom_tail_sum(k: f64, rest: f64, p: f64) -> (f64, bool) {
         sum += t;
         i -= 1.0;
     }
-    (m * sum, upper)
+    (m, sum, upper)
 }
 
 /// The `k`-free part of [`hyper_saddle`] for the hypergeometric of `n` draws

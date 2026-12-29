@@ -6,10 +6,11 @@ use alloc::{vec, vec::Vec};
 /// Tie-breaking rule for [`rank`].
 ///
 /// Maps directly to the five `method` values of `scipy.stats.rankdata`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Ties {
     /// Mean of the tied 1-based positions (may be fractional).
+    #[default]
     Average,
     /// Lowest position in the tie group.
     Min,

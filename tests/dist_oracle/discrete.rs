@@ -43,13 +43,13 @@ fn discrete_tails_and_quantile_edges() {
     assert_eq!(h.quantile(1.0).unwrap(), 2_298);
     // Quantiles past `i64::MAX` are errors, not a clamped `k`.
     assert!(Geometric::new(1e-18).unwrap().quantile(0.999_999).is_err());
-    let nb = NegBinomial::new(7_565_433.3, 0.999_999_999_999_372_3).unwrap();
+    let nb = NegBinomial::new(7_565_433.3, 6.277_200_981_230_635e-13).unwrap();
     assert!(nb.quantile(0.5).is_err());
     assert!(Poisson::new(1e19).unwrap().quantile(0.5).is_err());
     // A heavy tail past the moment-based starting bracket (418, where
     // P(X > 418) ≈ 3.6e-4): the search must grow it for p above ~0.9996.
-    // scipy: nbinom(0.1, 0.01).ppf(1 − 1e-6) = 941 (scipy's p is 1 − ours).
-    let heavy = NegBinomial::new(0.1, 0.99).unwrap();
+    // scipy: nbinom(0.1, 0.01).ppf(1 − 1e-6) = 941.
+    let heavy = NegBinomial::new(0.1, 0.01).unwrap();
     assert_eq!(heavy.quantile(1.0 - 1e-6).unwrap(), 941);
     // `quantile(1)` on an unbounded support is +∞, so an error.
     assert!(Poisson::new(3.0).unwrap().quantile(1.0).is_err());
@@ -162,11 +162,11 @@ fn log_mass_large_parameters() {
         -15.081022681449044,
     );
     check(
-        "nbinom(0.1, .99, 5000)",
-        nb(0.1, 0.99, 5000),
-        -60.63039181035487,
+        "nbinom(0.1, .01, 5000)",
+        nb(0.1, 0.01, 5000),
+        -60.63039181035483,
     );
-    check("nbinom(4, .3, 2)", nb(4.0, 0.3, 2), -1.532060291412756);
+    check("nbinom(4, .7, 2)", nb(4.0, 0.7, 2), -1.532060291412756);
     let nbm =
         |mu: f64, size: f64, k: i64| NegBinomial::from_mean_size(mu, size).unwrap().log_mass(k);
     check(
@@ -190,7 +190,7 @@ fn log_mass_large_parameters() {
 /// `mass` where `|log_mass|` is large but the mass is well conditioned in the
 /// parameters, so `exp(log_mass)` would carry `|log_mass|·ε` (58–110ε here).
 /// Truth from mpmath (60 digits) at the exact f64 parameters: the pmfs
-/// `C(n,k)·pᵏ(1−p)ⁿ⁻ᵏ`, `Γ(r+k)/(Γ(r)·k!)·(1−p)ʳpᵏ`, `e^{−λ}λᵏ/k!`,
+/// `C(n,k)·pᵏ(1−p)ⁿ⁻ᵏ`, `Γ(r+k)/(Γ(r)·k!)·pʳ(1−p)ᵏ`, `e^{−λ}λᵏ/k!`,
 /// `(1−p)ᵏ⁻¹p`.
 #[test]
 fn mass_large_log_mass() {
@@ -208,8 +208,8 @@ fn mass_large_log_mass() {
             f64_exponent(1.199_916_231_636_255e-56),
         ),
         (
-            "NegBinomial(1, 2.2e-56).mass(1)",
-            NegBinomial::new(1.0, 2.231_283_980_989_190_8e-56)
+            "NegBinomial(mu 2.2e-56, size 1).mass(1)",
+            NegBinomial::from_mean_size(2.231_283_980_989_190_8e-56, 1.0)
                 .unwrap()
                 .mass(1),
             2.231_283_980_989_190_8e-56,
@@ -243,8 +243,8 @@ fn mass_large_log_mass() {
             NegBinomial::new(1e300, 0.5).unwrap().mass(0),
         ),
         (
-            "NegBinomial(3e200, 0.3).mass(0)",
-            NegBinomial::new(3e200, 0.3).unwrap().mass(0),
+            "NegBinomial(3e200, 0.7).mass(0)",
+            NegBinomial::new(3e200, 0.7).unwrap().mass(0),
         ),
         (
             // exact value ≈ 10^-301030, below f64's range
@@ -279,12 +279,13 @@ fn mass_large_log_mass() {
 /// `NegBinomial` at a size far from 1. Below 1 the Stirling error `δ(r) ≈
 /// −½·ln r` (354 at `r = 1e-307`) cancels against the `½·ln r` of the
 /// saddle form's `f`; kept as an f64 its rounding gave 51ε at `r = 1e-100`.
-/// At `k = 0` and `r` beyond ≈ 1.34e300, `r·ln q` overflowed the split of
+/// At `k = 0` and `r` beyond ≈ 1.34e300, `r·ln p` overflowed the split of
 /// the exact product into NaN. Truth from mpmath (80 digits) at the exact
-/// f64 parameters, `Γ(r+k)/(Γ(r)·k!)·(1−p)ʳpᵏ`, `(1−p)ʳ` as `r·log1p(−p)`.
+/// f64 parameters, `Γ(r+k)/(Γ(r)·k!)·pʳ(1−p)ᵏ`.
 #[test]
 fn negbinomial_tiny_and_huge_size() {
     let nb = |r: f64, p: f64| NegBinomial::new(r, p).unwrap();
+    let ms = |mu: f64, size: f64| NegBinomial::from_mean_size(mu, size).unwrap();
     for (name, got, want) in [
         (
             "NegBinomial(1e-300, 0.5).mass(3)",
@@ -292,18 +293,18 @@ fn negbinomial_tiny_and_huge_size() {
             4.166_666_666_666_667e-302,
         ),
         (
-            "NegBinomial(1e-300, 0.9).mass(7)",
-            nb(1e-300, 0.9).mass(7),
-            6.832_812_857_142_858e-302,
+            "NegBinomial(1e-300, 0.1).mass(7)",
+            nb(1e-300, 0.1).mass(7),
+            6.832_812_857_142_857e-302,
         ),
         (
-            "NegBinomial(1e-100, 0.3).mass(1)",
-            nb(1e-100, 0.3).mass(1),
-            2.999_999_999_999_999_7e-101,
+            "NegBinomial(1e-100, 0.7).mass(1)",
+            nb(1e-100, 0.7).mass(1),
+            3e-101,
         ),
         (
-            "NegBinomial(1e305, 1e-306).mass(0)",
-            nb(1e305, 1e-306).mass(0),
+            "NegBinomial(mu 0.1, size 1e305).mass(0)",
+            ms(0.1, 1e305).mass(0),
             0.904_837_418_035_959_6,
         ),
     ] {
@@ -315,9 +316,9 @@ fn negbinomial_tiny_and_huge_size() {
     }
     for (name, got, want) in [
         (
-            "NegBinomial(1e305, 1e-306).log_mass(0)",
-            nb(1e305, 1e-306).log_mass(0),
-            -0.099_999_999_999_999_99,
+            "NegBinomial(mu 0.1, size 1e305).log_mass(0)",
+            ms(0.1, 1e305).log_mass(0),
+            -0.1,
         ),
         (
             "NegBinomial(1e305, 0.5).log_mass(0)",
@@ -336,7 +337,7 @@ fn negbinomial_tiny_and_huge_size() {
             "{name} = {got:e}, want {want:e} (rel {rel:e})"
         );
     }
-    assert_eq!(nb(1.7e308, 0.9).log_mass(0), f64::NEG_INFINITY);
+    assert_eq!(nb(1.7e308, 0.1).log_mass(0), f64::NEG_INFINITY);
     for r in [1e305, 1.7e308] {
         let got = nb(r, 0.5).mass(0);
         assert!(
@@ -383,11 +384,11 @@ fn bernoulli_degenerate_p_and_quantile_domain() {
 
 #[test]
 fn negbinomial_mean_size_extremes() {
-    // μ ≫ θ puts p next to 1; the mean must not go through a rounded 1 − p.
+    // μ ≫ θ puts 1 − p next to 1; the mean must not go through a p rebuilt from it.
     let nb = NegBinomial::from_mean_size(1e9, 0.01).unwrap();
     assert!((nb.mean().unwrap() / 1e9 - 1.0).abs() < 1e-15);
     assert!((nb.variance().unwrap() / (1e9 + 1e20) - 1.0).abs() < 1e-15);
-    // μ + θ overflows while p = μ/(μ + θ) = ½ does not.
+    // μ + θ overflows while p = θ/(μ + θ) = ½ does not.
     let nb = NegBinomial::from_mean_size(1e308, 1e308).unwrap();
     assert!((nb.mean().unwrap() / 1e308 - 1.0).abs() < 1e-15);
 }

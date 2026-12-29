@@ -44,13 +44,15 @@
 //! | Exponential | 1.1e-16 / 2.4e-16 | 3.6e-16 / 4.1e-15 | 3.0e-16 / 4.2e-15 | 1.3e-16 / 5.9e-16 | 2.1e-16 / 2.1e-16 | 2.3e-16 / 2.3e-16 | 3.8e-16 / 4.0e-15 | 1.1e-16 / 1.9e-16 |
 //! | Cauchy | 1.2e-16 / 2.0e-16 | 1.2e-16 / 2.4e-16 | 3.9e-16 / 3.9e-16 | 2.3e-16 / 2.6e-16 | 3.8e-16 / 3.8e-16 | 3.8e-16 / 3.8e-16 | 1.3e-16 / 2.7e-16 | 1.3e-16 / 2.7e-16 |
 //! | Weibull | 1.4e-16 / 5.9e-14 | 1.2e-15 / 1.9e-13 | 4.0e-15 / 2.1e-13 | 5.9e-14 / 1.4e-12 (1 fail) | 1.1e-13 / 1.1e-13 | 1.1e-13 / 1.9e-13 | 1.2e-15 / 1.9e-13 | 1.1e-16 / 5.9e-14 (1 fail) |
-//! | LogNormal | 2.5e-15 / 3.2e-15 | 3.4e-15 / 3.4e-15 | 2.9e-15 / 2.7e-13 | 6.7e-15 / 3.7e-14 | 2.8e-13 / 2.8e-13 | 2.8e-13 / 2.8e-13 | 2.1e-15 / 2.4e-15 | 2.8e-15 / 2.9e-15 |
+//! | LogNormal | 4.4e-15 / 6.5e-15 | 3.5e-15 / 7.2e-15 | 3.9e-15 / 2.7e-13 | 1.2e-13 / 1.2e-13 | 2.8e-13 / 2.8e-13 | 2.8e-13 / 2.8e-13 | 3.8e-15 / 7.3e-15 | 4.4e-15 / 6.4e-15 |
 //! | Gamma | 3.0e-15 / 4.1e-15 | 3.1e-15 / 4.3e-15 | 3.1e-15 / 7.8e-14 | 6.7e-16 / 4.0e-08 (2 fail) | 6.6e-14 / 3.7e-13 | 6.6e-14 / 5.3e-13 | 3.1e-15 / 8.8e-15 | 3.0e-15 / 4.1e-15 |
 //! | Beta | 3.5e-14 / 7.2e-14 | 2.6e-14 / 9.1e-14 | 3.2e-14 / 9.1e-14 | 1.3e-13 / 1.3e-13 | 1.6e-13 / 3.6e-13 | 2.4e-13 / 3.6e-13 | 2.7e-14 / 9.1e-14 | 3.5e-14 / 7.2e-14 |
 //! | InverseGaussian | 2.3e-15 / 4.2e-13 | 4.1e-15 / 4.8e-13 | 4.5e-15 / 2.7e-13 | 2.6e-13 / 2.6e-13 | 1.6e-15 / 1.6e-15 | 1.6e-15 / 1.6e-15 | 4.1e-15 / 4.8e-13 | 2.3e-15 / 4.2e-13 |
 //! | StudentizedRange | 8.3e-15 / 7.4e-14 | 1.1e-14 / 1.8e-13 | 8.3e-15 / 5.4e-14 (143 fail) | – | 1.2e-15 / 1.4e-15 | 2.0e-15 / 2.0e-15 | – | – |
 //!
 //! - Exception for `Gamma.log_density` when `a <= 1e-10 and 0.5 * a < x / scale < 2 * a`: the log density crosses 0 here (-2.3e-9) out of terms of size 23; absolute error 9e-17, and r is not known for these rows (worst relative error 4.0e-08 over 13 rows).
+//! - Exception for `LogNormal.log_density` when `|ln f| < 1.2e-5`: the log density crosses 0 here; absolute error 1.5e-16 (worst relative error 3.3e-07 at ln f = -4e-16).
+//! - Exception for `LogNormal.quantile` and `LogNormal.isf` when `|mu| > 1000`: a finite result needs `sigma * z` to cancel `mu`, and the rounding of `sigma * z` stays in the exponent; relative error up to about 5e-16 * |mu| (measured for |mu| from 1e3 to 2e12), r at most 1.5 (measured for |mu| to 5e4).
 //! - Exception for `Weibull.log_density` when `c < 0.05 and scale <= 1e-290`: (x/scale)^c, about 520, cancels against -ln(scale) in f64; absolute error 5.6e-14 (worst relative error 1.4e-12 over 191 rows).
 //! - Exception for `Weibull.ln_sf` when `x / scale > 1e307`: x/scale near the top of f64: its rounding enters (x/scale)^c; r is not known for these rows (worst relative error 3.6e-14 over 4 rows).
 //! - Exception for `FisherF` when `max(dfn, dfd) >= 8e8 and min(dfn, dfd) < 16`: r is not known for these rows; the incomplete beta's argument is rounded once from x, which moves a far tail by about |ln tail|·ε (worst relative error 2.0e-13 over 10344 rows).

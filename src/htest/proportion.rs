@@ -1,16 +1,17 @@
-//! A single proportion ([`Proportion`]): the exact binomial test and the Wald CI.
+//! A single proportion ([`Proportion`]): the exact binomial test with the
+//! Clopper–Pearson CI, or the score test with the Wilson CI.
 use crate::Sidedness;
+use crate::dd::two_prod;
 use crate::error::{StatError, check_prob};
 use crate::htest::ci::{check_level, z_crit};
 use crate::htest::result::{
     Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect, no_scheme,
 };
+use crate::htest::tails::{normal_p, side_p};
 use crate::math::{self, MAX_EXACT_INT};
+use crate::special::incomplete::NO_CONST;
+use crate::special::inverse::{inv_beta_reg, inv_beta_reg_upper};
 use crate::special::masses;
-
-/// The two-sided p counts a mass as no larger than the observed one up to this
-/// factor, as R and SciPy, so masses equal on paper are not split by rounding.
-const REL_ERR: f64 = 1.0 + 1e-7;
 
 /// `(P(X ≤ k), P(X > k))` for X ~ Binomial(n, p), any integer `k`, the smaller
 /// tail evaluated directly (`special::masses::binom_tails`).
@@ -24,67 +25,95 @@ fn binom_tails(k: f64, n: f64, p: f64) -> (f64, f64) {
     masses::binom_tails(k, n - k, p)
 }
 
-/// Binomial pmf b(k; n, p) for integer `0 ≤ k ≤ n`
-/// (`special::masses::binom_mass`).
-fn binom_mass(k: f64, n: f64, p: f64) -> f64 {
-    masses::binom_mass(k, n - k, p)
-}
-
-/// The first integer `i` in `lo..=hi` with `pred(i)`, for a `pred` that is
-/// false and then true over the range; `None` when it is never true.
-/// Integer bounds, so the search ends for any range up to `u64::MAX`.
-fn first_true(mut lo: u64, mut hi: u64, pred: impl Fn(u64) -> bool) -> Option<u64> {
-    let mut found = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if pred(mid) {
-            found = Some(mid);
-            if mid == 0 {
-                break;
-            }
-            hi = mid - 1;
-        } else if mid == hi {
-            break;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    found
-}
-
-/// Two-sided exact binomial p as R `binom.test`: the probability of every
-/// outcome whose pmf is at most the observed one's times `1 + 1e-7`.
-///
-/// R counts those outcomes on the far side of the mean `m = n·p` one by one.
-/// The pmf is non-increasing on `[⌈m⌉, n]` and non-decreasing on `[0, ⌊m⌋]`
-/// (the mode is ⌊m + p⌋), so the outcomes counted form one end of that range
-/// and a binary search finds its edge in O(log n) pmf evaluations.
-fn binom_two_sided(x: f64, n: f64, p: f64) -> f64 {
-    if p == 0.0 {
-        return if x == 0.0 { 1.0 } else { 0.0 };
-    }
-    if p == 1.0 {
-        return if x == n { 1.0 } else { 0.0 };
-    }
-    let m = n * p;
-    if x == m {
-        return 1.0;
-    }
-    let bound = binom_mass(x, n, p) * REL_ERR;
-    let total = if x < m {
-        // R: y = #{i ≥ ⌈m⌉ : pmf(i) ≤ bound}; p = P(X ≤ x) + P(X > n − y).
-        let first = first_true(math::ceil(m) as u64, n as u64, |i| {
-            binom_mass(i as f64, n, p) <= bound
-        });
-        binom_tails(x, n, p).0 + first.map_or(0.0, |f| binom_tails(f as f64 - 1.0, n, p).1)
+/// The score statistic (x − n·p0)/√(n·p0·(1 − p0)), its numerator moved `shift`
+/// towards 0 but not past it, as R `prop.test`. At p0 = 0 or 1 it is 0 or ±∞.
+fn score(x: f64, n: f64, p0: f64, shift: f64) -> f64 {
+    // The product in two parts: rounded, it costs digits of a small difference.
+    let (mean, low) = two_prod(n, p0);
+    let diff = (x - mean) - low;
+    let size = math::fabs(diff) - shift;
+    if size > 0.0 {
+        size.copysign(diff) / math::sqrt(mean * (1.0 - p0))
     } else {
-        // R: y = #{i ≤ ⌊m⌋ : pmf(i) ≤ bound}; p = P(X ≤ y − 1) + P(X ≥ x).
-        let fm = math::floor(m);
-        let y = first_true(0, fm as u64, |i| binom_mass(i as f64, n, p) > bound)
-            .map_or(fm + 1.0, |y| y as f64);
-        binom_tails(y - 1.0, n, p).0 + binom_tails(x - 1.0, n, p).1
+        0.0
+    }
+}
+
+/// Ends of the Clopper–Pearson interval ([`Proportion::ci`]).
+fn clopper_pearson(x: f64, misses: f64, level: f64) -> (f64, f64) {
+    let tail = 0.5 * (1.0 - level);
+    let lower = if x == 0.0 {
+        0.0
+    } else {
+        inv_beta_reg(x, misses + 1.0, tail)
     };
-    total.min(1.0)
+    let upper = if misses == 0.0 {
+        1.0
+    } else {
+        inv_beta_reg_upper(NO_CONST, x + 1.0, misses, tail)
+    };
+    // At a tiny level and huge counts the two are within an ulp, and rounding can swap them.
+    (lower.min(upper), upper)
+}
+
+/// Ends of the Wilson interval ([`Proportion::ci`]), each from a count of its own:
+/// `x − shift` and `x + shift`. They are the lower root of
+/// (n + z²)·p² − (2x + z²)·p + x²/n for the first and the upper root for the second.
+/// The lower one is taken from the product of the roots, so a small end is not a
+/// difference of near-equal numbers.
+fn wilson(x: f64, misses: f64, level: f64, shift: f64) -> (f64, f64) {
+    let n = x + misses;
+    let z = z_crit(level);
+    let z2 = z * z;
+    // (n + z²)·p for the upper root p.
+    let q = |x: f64, misses: f64| x + 0.5 * z2 + z * math::sqrt(x * (misses / n) + 0.25 * z2);
+    let lower = if x == 0.0 {
+        0.0
+    } else {
+        let x = x - shift;
+        x / n * (x / q(x, misses + shift))
+    };
+    let upper = if misses == 0.0 {
+        1.0
+    } else {
+        q(x + shift, misses - shift) / (n + z2)
+    };
+    (lower, upper)
+}
+
+/// How [`Proportion::test`] and [`Proportion::ci`] are computed.
+///
+/// Given the same method they agree: the two-sided p is below 1 − level exactly
+/// where the interval leaves out `p0`. Coverage below is the exact binomial
+/// coverage of the 95% interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ProportionMethod {
+    /// The exact binomial test, two-sided twice the smaller tail, and the
+    /// Clopper–Pearson interval: coverage at least the level for every n and true
+    /// proportion. The interval and the one-sided p match R `binom.test`, whose
+    /// two-sided p sums the outcomes no more likely than x instead: it differs
+    /// unless p0 = ½, and can disagree with its own interval.
+    #[default]
+    #[doc(alias = "ClopperPearson")]
+    Exact,
+    /// The score test and Wilson's interval, without continuity correction:
+    /// coverage near the level on average, and an interval narrower than that of
+    /// [`Self::Exact`] (by 14% at n = 10, 6% at n = 100). For fewer than about 10
+    /// expected successes or failures the coverage can fall well below the level,
+    /// to 84% at 0.2 expected, whatever n is, and a small p can be far too small.
+    /// Matches R `prop.test(correct = FALSE)`.
+    Wilson,
+    /// The score test and Wilson's interval with continuity correction: `lower` is
+    /// the Wilson end for x − ½ successes and `upper` the one for x + ½ (Newcombe
+    /// 1998, method 4). About as wide as [`Self::Exact`] at a fraction of its cost.
+    /// The lowest coverage measured for n from 1 to 2000 is 94.5%; at level 0.99 it
+    /// is 96.6%, where about 0.03 successes or failures are expected. For few
+    /// expected successes or failures a small p can be far too small: 2e-17 for
+    /// 10 of 1000 at p0 = 0.001, where the exact one is 2e-7. Matches R
+    /// `prop.test`, whose interval however weakens the correction where x is
+    /// within ½ of n·p0.
+    WilsonCorr,
 }
 
 /// The hypothesis of a [`Proportion`] fit.
@@ -96,16 +125,20 @@ pub enum ProportionH {
     Rate {
         /// The success probability under the null hypothesis, in [0, 1].
         p0: f64,
+        /// The method of the test and of the interval. The effect size does not
+        /// use it.
+        method: ProportionMethod,
     },
 }
 
-/// A count of successes in independent trials, fitted once for the exact
-/// binomial test, the Wald CI and the difference `p̂ − p0`.
+/// A count of successes in independent trials, fitted once for the test of a
+/// rate, the CI and the difference `p̂ − p0`.
 ///
 /// ```
-/// use commonstats::{Method, Proportion, ProportionH, Sidedness};
+/// use commonstats::{Method, Proportion, ProportionH, ProportionMethod, Sidedness};
 /// let f = Proportion::fit(7, 20).unwrap();
-/// let r = f.test(ProportionH::Rate { p0: 0.5 }, Sidedness::TwoSided, Method::Analytic).unwrap();
+/// let h = ProportionH::Rate { p0: 0.5, method: ProportionMethod::default() };
+/// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
 /// // R: binom.test(7, 20, 0.5)$p.value
 /// assert!((r.p_value - 0.263_175_964_355_468_75).abs() < 1e-14);
 /// ```
@@ -131,25 +164,25 @@ impl Proportion {
         Ok(Proportion { successes, n })
     }
 
-    /// Exact binomial test of `p = p0`: `statistic` = the success count x,
-    /// `df` = n (the number of trials), `df2` = `None`.
+    /// Test of `p = p0` by the method `h` names ([`ProportionMethod`]).
     ///
-    /// `Greater`: P(X ≥ x); `Less`: P(X ≤ x); a small tail is computed
-    /// directly, never as 1 minus the other. `TwoSided`: as R
-    /// `binom.test`, the sum of P(X = i) over every i with
-    /// P(X = i) ≤ P(X = x)·(1 + 1e-7), capped at 1; 1 when x = n·p0 (the
-    /// product in f64, as R). At p0 = 0 or 1 the p of the degenerate
-    /// distribution, as R. The two-sided search costs O(log n) pmf
-    /// evaluations. `n` is at most 2⁵³: above it neighbouring counts share one
-    /// f64.
+    /// [`ProportionMethod::Exact`]: `statistic` = the success count x, `df` = n (the
+    /// number of trials). `Greater`: P(X ≥ x); `Less`: P(X ≤ x); a small tail is
+    /// computed directly, never as 1 minus the other. `TwoSided`: twice the smaller
+    /// of the two, at most 1. At p0 = 0 or 1 the p of the degenerate distribution.
     ///
-    /// Matches R `binom.test(x, n, p0, alternative = …)$p.value`
-    /// (`tests/fixtures/htest_binom.json`).
+    /// [`ProportionMethod::Wilson`]: `statistic` = z = (x − n·p0)/√(n·p0·(1 − p0)),
+    /// `df` = `None`, p from the normal distribution. R `prop.test` reports z².
+    /// [`ProportionMethod::WilsonCorr`] first moves x by ½ towards n·p0, but not past
+    /// it. At p0 = 0 or 1 z is 0 where x = n·p0 and ±∞ elsewhere.
+    ///
+    /// `n` is at most 2⁵³: above it neighbouring counts share one f64. Checked
+    /// against R `binom.test` and `prop.test` (`tests/fixtures/htest_binom.json`).
     ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `p0`;
     /// [`StatError::ProbabilityOutOfRange`] if `p0` ∉ [0, 1];
-    /// [`StatError::DomainError`] for `n` above 2⁵³ and for
+    /// [`StatError::TooLarge`] for `n` above 2⁵³; [`StatError::Unsupported`] for
     /// `Method::Permutation`: a single proportion has nothing to shuffle.
     pub fn test(
         &self,
@@ -157,48 +190,73 @@ impl Proportion {
         side: Sidedness,
         method: Method,
     ) -> Result<TestResult, StatError> {
-        let ProportionH::Rate { p0 } = h;
+        let ProportionH::Rate { p0, method: by } = h;
         check_h(p0)?;
         if method != Method::Analytic {
             return Err(no_scheme());
         }
         check_prob(p0)?;
         if self.n as u64 > MAX_EXACT_INT as u64 {
-            return Err(StatError::DomainError(
-                "Proportion: the exact binomial test needs n of at most 2^53",
+            return Err(StatError::TooLarge(
+                "Proportion: the test needs n of at most 2^53",
             ));
         }
         let (x, n) = (self.successes as f64, self.n as f64);
-        let p = match side {
-            Sidedness::Less => binom_tails(x, n, p0).0,
-            Sidedness::Greater => binom_tails(x - 1.0, n, p0).1,
-            Sidedness::TwoSided => binom_two_sided(x, n, p0),
+        let shift = match by {
+            ProportionMethod::Exact => {
+                let less = || binom_tails(x, n, p0).0;
+                let greater = || binom_tails(x - 1.0, n, p0).1;
+                let p = side_p(side, x > n * p0, less, greater);
+                return Ok(analytic(x, Some(n), None, p, side));
+            }
+            ProportionMethod::Wilson => 0.0,
+            ProportionMethod::WilsonCorr => 0.5,
         };
-        Ok(analytic(x, Some(n), None, p, side))
+        let z = score(x, n, p0, shift);
+        Ok(analytic(z, None, None, normal_p(z, side), side))
     }
 
-    /// Two-sided Wald (normal-approximation) confidence interval of the
-    /// proportion at coverage `level`: p̂ ∓ z_{1−α/2}·√(p̂(1 − p̂)/n), clipped to
-    /// [0, 1], no continuity correction; `p0` is not used, except that a NaN
-    /// `p0` is refused.
+    /// Two-sided confidence interval of the proportion at coverage `level`,
+    /// α = 1 − level, by the method `h` names ([`ProportionMethod`]). `lower` is 0 for
+    /// no successes and `upper` is 1 when every trial succeeds. `p0` is not used,
+    /// except that a NaN `p0` is refused. Counts above 2⁵³ are rounded to f64.
     ///
-    /// Matches `statsmodels.stats.proportion.proportion_confint(successes, n,
-    /// alpha=1-level, method='normal')` (`tests/fixtures/htest_prop_ci.json`).
+    /// [`ProportionMethod::Wilson`]: the `p` with (p̂ − p)² ≤ z²·p(1 − p)/n, z the
+    /// normal 1 − α/2 quantile. [`ProportionMethod::WilsonCorr`] takes its `lower`
+    /// at x − ½ successes and its `upper` at x + ½. The largest relative error
+    /// measured is 1.3e-15, for `n` from 1 to 2⁶⁴ − 1 and levels from 1e-300 to
+    /// 1 − 2⁻⁵³. Matches R
+    /// `prop.test(x, n, conf.level = level, correct = FALSE)$conf.int`, with
+    /// `correct = TRUE` for the corrected one.
+    ///
+    /// [`ProportionMethod::Exact`]: `lower` is the `p0` at which P(X ≥ x) = α/2,
+    /// `upper` the one at which P(X ≤ x) = α/2, so the interval holds exactly the
+    /// `p0` that neither one-sided [`Self::test`] rejects at α/2.
+    /// The ends are Beta quantiles, `Beta(x, n − x + 1)` at α/2 and
+    /// `Beta(x + 1, n − x)` at 1 − α/2, each a bounded search for any `n`. The
+    /// largest relative error measured is 2.4e-15, over the same `n` and
+    /// levels. Matches R
+    /// `binom.test(x, n, conf.level = level)$conf.int`.
+    ///
+    /// All are checked against `tests/fixtures/htest_prop_ci.json`.
     ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `p0`;
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1).
     pub fn ci(&self, h: ProportionH, level: f64) -> Result<Ci, StatError> {
-        let ProportionH::Rate { p0 } = h;
+        let ProportionH::Rate { p0, method } = h;
         check_h(p0)?;
         check_level(level)?;
-        let n = self.n as f64;
-        let p = self.successes as f64 / n;
-        let se = math::sqrt(p * (1.0 - p) / n);
-        let z = z_crit(level);
+        let x = self.successes as f64;
+        let misses = (self.n - self.successes) as f64;
+        let (lower, upper) = match method {
+            ProportionMethod::WilsonCorr => wilson(x, misses, level, 0.5),
+            ProportionMethod::Wilson => wilson(x, misses, level, 0.0),
+            ProportionMethod::Exact => clopper_pearson(x, misses, level),
+        };
         Ok(Ci {
-            lower: (p - z * se).max(0.0),
-            upper: (p + z * se).min(1.0),
+            lower,
+            upper,
             level,
         })
     }
@@ -206,10 +264,11 @@ impl Proportion {
     /// Effect size: [`EffectKind::Unstandardised`] (the `Default`) = p̂ − p0.
     ///
     /// # Errors
-    /// [`StatError::DomainError`] for a NaN `p0` and for any other kind;
+    /// [`StatError::DomainError`] for a NaN `p0`;
+    /// [`StatError::Unsupported`] for any other kind;
     /// [`StatError::ProbabilityOutOfRange`] if `p0` ∉ [0, 1].
     pub fn effect_size(&self, h: ProportionH, kind: EffectKind) -> Result<EffectSize, StatError> {
-        let ProportionH::Rate { p0 } = h;
+        let ProportionH::Rate { p0, .. } = h;
         check_h(p0)?;
         check_prob(p0)?;
         let diff = self.successes as f64 / self.n as f64 - p0;
@@ -224,25 +283,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_true_bounds() {
-        assert_eq!(first_true(0, u64::MAX, |i| i >= 5), Some(5));
-        assert_eq!(first_true(3, 2, |_| true), None);
-        assert_eq!(first_true(0, 10, |_| false), None);
-        assert_eq!(first_true(0, 10, |_| true), Some(0));
-        assert_eq!(first_true(u64::MAX - 3, u64::MAX, |_| false), None);
+    fn wilson_keeps_a_tiny_level() {
+        // x = 0: upper = z²/(n + z²), z = √(π/2)·level for a tiny level.
+        let (lower, upper) = wilson(0.0, 10.0, 1e-20, 0.0);
+        let want = core::f64::consts::FRAC_PI_2 * 1e-40 / 10.0;
+        assert!(lower == 0.0 && (upper / want - 1.0).abs() < 1e-14);
     }
 
     #[test]
-    fn huge_n_two_sided_returns() {
-        let t = std::time::Instant::now();
-        let n = usize::try_from(MAX_EXACT_INT).unwrap_or(usize::MAX);
-        let f = Proportion::fit(0, n).unwrap();
-        f.test(
-            ProportionH::Rate { p0: 0.5 },
-            Sidedness::TwoSided,
-            Method::Analytic,
-        )
-        .unwrap();
-        assert!(t.elapsed().as_secs() < 1);
+    fn clopper_pearson_ends_stay_in_order() {
+        let (lower, upper) =
+            clopper_pearson(356_272_338_103_850_000.0, 471_084_838_316_939_140.0, 1e-9);
+        assert!(lower <= upper);
+    }
+
+    #[test]
+    fn test_and_ci_agree() {
+        use ProportionMethod::{Exact, Wilson, WilsonCorr};
+        for (n, level) in [(1, 0.95), (7, 0.9), (20, 0.95), (133, 0.99)] {
+            for x in 0..=n {
+                let f = Proportion::fit(x, n).unwrap();
+                for method in [Exact, Wilson, WilsonCorr] {
+                    for i in 0..=211 {
+                        let p0 = f64::from(i) / 211.0;
+                        let h = ProportionH::Rate { p0, method };
+                        let ci = f.ci(h, level).unwrap();
+                        let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
+                        assert_eq!(
+                            (ci.lower..=ci.upper).contains(&p0),
+                            r.p_value >= 1.0 - level,
+                            "{x} of {n}, {method:?}, p0 = {p0}: {ci:?} {}",
+                            r.p_value
+                        );
+                    }
+                }
+            }
+        }
     }
 }

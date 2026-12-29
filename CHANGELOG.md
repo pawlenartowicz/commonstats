@@ -13,7 +13,7 @@ releases (0.1.0–0.2.2) predate it.
 - **NaN in data propagates**, in batch functions, accumulators, transforms and tests. `Table`, `Counts`, `p_adjust_bh` and `quantile_map` return an error for it instead. `nan::complete`, `nan::complete_pairs` and `nan::complete_rows` drop NaN, `nan::check` turns it into an error.
 - **Measured accuracy.** The distributions and special functions are checked against reference values correct to about 1 ulp of f64: 1e-14 relative on ordinary inputs, 1e-12 at worst. The tables in the module docs give the measured error of each function and list every exception.
 - **Reproducible randomness.** Every permutation, sign flip and bootstrap draw is a function of `(seed, draw_id)`, whatever the number of threads.
-- **The same code everywhere.** Pure Rust, `no_std` with `alloc`, native and WebAssembly. With the feature `bit-parity` every target gives the same bits.
+- **The same code everywhere.** Pure Rust, `no_std` with `alloc`, native and WebAssembly. With `bit-parity`, results do not depend on the host's math library: the same commonstats and `libm` versions give the same bits. CI pins this on x86_64 and wasm32.
 
 ### Descriptives and accumulators
 
@@ -26,8 +26,9 @@ releases (0.1.0–0.2.2) predate it.
 - One sample and pairs: the t-test, the Wilcoxon signed-rank test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included. The signed-rank p-value is exact at every sample size, with ties and zeros. SciPy drops zeros by default, and R and SciPy switch to the normal approximation from about 50 values. The one-sample Kolmogorov–Smirnov p-value is within 1e-12 of the exact one at every sample size.
 - Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier. Mann–Whitney and Brunner–Munzel are one hypothesis, `TwoSampleH::Rank`. `RankMethod::Auto`, the default, chooses between them from the group sizes, and `TestResult::rank_method` names the test that ran.
 - Several groups: one-way ANOVA.
+- Samples of one value are accepted wherever the statistic exists: Mann–Whitney, Kolmogorov–Smirnov, the signed-rank test, the pooled t and one-way ANOVA. `describe` accepts one value too.
 - Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 20 pairs for Spearman and 100 pairs for Kendall. Above 20 pairs Spearman's is an approximation within 0.1% for p from 0.0001 up. With ties it comes from the null distribution given the ties, exact wherever that is quick; R and SciPy use the plain t and the normal approximation at every sample size, so their p-values with ties differ.
-- Counts: χ² goodness of fit and independence, Fisher's exact test with the conditional odds ratio, and the exact binomial test.
+- Counts: χ² goodness of fit, independence, and the exact binomial test. `TableH::Independence { method }` tests a table by Fisher's exact test (the default for 2×2), by χ², or by χ² with Yates' correction. For a 2×2 table each method gives a one-sided p, the odds ratio and an interval that always agrees with the two-sided p.
 - Regression: `Ols` with the t-test of a coefficient and the partial F of a set of columns, and `Logistic` with Rao's score test of an added column.
 - Permutation p-values are exact counts: draws that are equal on paper tie however they round, and distinct ones never do, for data typed with decimals. For other data, and for `Ols`, draws within the rounding error of the statistic tie.
 - Many tests at once: Benjamini–Hochberg adjusted p-values, and familywise and min-p p-values from stored permutation nulls.
@@ -65,15 +66,17 @@ releases (0.1.0–0.2.2) predate it.
 - `EffectSize` is `Clone` but no longer `Copy`.
 - `TestResult::df2` is `Some(nB − 1)` for the variance-ratio test; it was `None`.
 - `TwoSampleH::MeanDiff` is now `TwoSampleH::Mean`, and `TwoSampleH::VarRatio` is now `TwoSampleH::Var`.
-- `TestResult` has a new field `rank_method`, `None` except for the rank tests of two groups. `VarAssumption` has a default, `Welch`.
+- `TestResult` has a new field `rank_method`, `None` except for the rank tests of two groups. Every option type has a `Default`, the usual choice: `Sidedness::TwoSided`, `Method::Analytic`, `VarAssumption::Welch`, `CorMethod::Pearson`, `Ddof::Sample`, `Ties::Average`, `Infinities::AsExtremes`, `Kernel::Gaussian`, `Bandwidth::Scott`, `Rule::Sturges`, `Norm::Count`.
 - `accum::quantile_edges` returns each edge once, so tied data can give fewer than `k + 1`.
 - `Variance::mean` and `Moments::mean` give NaN before the first value; they gave 0.
 - `NullDist` gives p = NaN for a NaN observed statistic; it gave 1.
 - `NullDist` keeps every draw, 8 bytes each; it kept two counts.
 - `resample::p_fwe` and `resample::min_p_value` take the rounding errors of their values as a last argument, `None` when they are not known. `PermInfo::null_err` holds those of a permutation test, and `NullDist::with_error` sets one.
-- The two-sided Fisher p counts masses up to `1 + 1e-14` times the observed one, as SciPy; the factor was `1 + 1e-7`, as in R.
+- The tests of any difference (`Groups`, `Counts`, `Table`, and `Ols` with several columns) take `Sidedness::TwoSided`; it was `Greater`, which is now an error. The exception is an analytic test of a 2×2 `Table`, where `Greater` is now the one-sided p of an odds ratio above 1.
+- `TableH::Independence` has a new field `method`; `TableMethod::ChiSq` is the test of 0.4. The default effect size of a 2×2 `Table` is now the odds ratio; it was Cramér's V, which is still there as `EffectKind::CramersV`.
 - `erf_inv` gives NaN outside [−1, 1] and `erfc_inv` outside [0, 2]; they gave ±∞.
 - `transform::pit` and `transform::inv_pit` are gone: call `dist.cdf(x)` and `dist.quantile(u)`. `Groups::ci` and `Counts::ci`, which always returned an error, are gone too.
+- `StatError` has four new variants, which take cases that were `DomainError`: `Unsupported` (no such CI, effect size, permutation scheme or side for this hypothesis), `NonFinite` (NaN or ±∞ where it cannot be taken, `nan::check` included), `TooLarge` (past a size, memory or cost limit, or a quantile above `i64::MAX`) and `MergeMismatch` (`merge` of accumulators with different settings).
 - More invalid input is an error:
   - a subnormal scale, shape, rate or df of a continuous distribution;
   - `NegBinomial::from_mean_size` where `mu/(mu + size)` is subnormal;
@@ -84,9 +87,11 @@ releases (0.1.0–0.2.2) predate it.
   - a zero on the diagonal in `solve_lower` and `solve_lower_t`;
   - `gram` for vectors longer than 10,000;
   - `linalg::tridiag_top_k` with `m·k` above 1e8.
+- `Bandwidth::Silverman` and `Scott` are 2.214 times wider for the Epanechnikov kernel, the same smoothing as for the Gaussian.
 - `Kde::fit` with a rule bandwidth returns a fit with NaN densities, not an error, for constant data.
 - `Counts` drops a category with observed and expected both 0, and `Table` counts only rows and columns with a non-zero total in its df.
-- `Proportion::ci` is clipped to [0, 1], and `Rule::Scott` follows NumPy.
+- `NegBinomial::new(r, p)` counts failures before the `r`-th success, with `p` the success probability, as SciPy's `nbinom` and R's `dnbinom`. It counted successes before the `r`-th failure: replace `p` by `1 − p` for the old distribution, or, for a very small old `p`, use `from_mean_size(r·p/(1 − p), r)`. `from_mean_size` is unchanged. A subnormal `p` is an error.
+- `ProportionH::Rate` has a new field `method`, which picks the test and the interval together: `ProportionMethod::Exact` (the `Default`), the exact binomial test with the Clopper–Pearson interval; `Wilson`, the score test with Wilson's interval, as R `prop.test(correct = FALSE)`; or `WilsonCorr`, both with continuity correction, as R `prop.test`. The Wald interval is gone. The two-sided p of the exact test is twice the smaller tail, so it always agrees with the interval; it was the p of R `binom.test`, which differs unless `p0` is 0.5. `Rule::Scott` follows NumPy.
 - Numbers can differ from 0.4. Most move in the last digits. Larger changes are corrections, mainly for data far from zero relative to its spread, far tails and extreme parameters. Most samplers give other draws for the same seed. So does the permutation test of `Table`, which draws whole tables with the observed margins and not the shuffles of `draw_permutation`: its p-value moves within simulation noise.
 
 ## [0.4.1] — 2026-12-09

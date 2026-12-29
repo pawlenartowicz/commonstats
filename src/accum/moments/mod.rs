@@ -345,12 +345,12 @@ impl Accumulator for Variance {
     }
 }
 
-/// Pooled sample variance sp² = [(nA−1)·vA + (nB−1)·vB] / (nA+nB−2) of two groups.
+/// Pooled sample variance sp² = (M2_A + M2_B) / (nA+nB−2) of two groups, defined
+/// from 3 values in both together: a group of one value adds no squares.
 /// One source of truth for the equal-variance t-test, its CI, and Cohen's d.
 pub(crate) fn pooled_var(sa: &Variance, sb: &Variance) -> f64 {
     let (na, nb) = (sa.count() as f64, sb.count() as f64);
-    ((na - 1.0) * sa.var_unchecked(Ddof::Sample) + (nb - 1.0) * sb.var_unchecked(Ddof::Sample))
-        / (na + nb - 2.0)
+    (sa.m2 + sb.m2) / (na + nb - 2.0)
 }
 
 /// Central moments to 4th order. Terriberry's parallel merge formulas.

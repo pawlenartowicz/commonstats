@@ -1,5 +1,5 @@
 use super::{LOGNORMAL_DD_FROM, Normal, POLISH_TAIL_FROM, ln_terms_dd_region};
-use crate::dd::{Dd, TWO_PROD_MAX, dd_add, dd_div, dd_mul, dd_neg, ln_dd};
+use crate::dd::{Dd, TWO_PROD_MAX, dd_add, dd_div, dd_mul, dd_neg, ln_dd, ln_minus_dd};
 use crate::dist::draws::std_normal_draw;
 use crate::dist::{Bound, ContinuousCdf, ContinuousDensity, Distribution, LN_SQRT_2PI_DD, Sampler};
 use crate::error::StatError;
@@ -15,13 +15,27 @@ use crate::special::inverse::polish_root;
 /// 5e-15 is at `|z|` = 4.75.
 const LOGNORMAL_TAIL_DD_FROM: f64 = 4.0;
 
+/// `|μ|·(1 + |z|)/σ` above which `z = (ln x − μ)/σ` comes from the
+/// double-double difference (`z_near`). The rounding of `ln x` moves `z` by up
+/// to `|μ|/σ·ε/2`, and so the cdf, the sf and the density by at most about
+/// `1 + |z|` times that, relative: 7e-15 at 64.
+const LOGNORMAL_MU_DD_FROM: f64 = 64.0;
+
+const STD_NORMAL: Normal = Normal { mean: 0.0, sd: 1.0 };
+
+/// `σ` below which `z` in double-double takes `ln x − μ` from `ln_minus_dd`:
+/// the 1e-22 that `ln_dd` leaves in `ln x` is `1e-22/σ` in `z`, and up to 40
+/// times that in a tail, 4e-15 here.
+const LOGNORMAL_LN_DD_FROM: f64 = 1e-6;
+
 /// Log-normal distribution: `ln X ~ N(μ, σ)`.
 ///
 /// Convention: `μ`/`σ` are the mean/sd of the **log**. Matches
-/// `scipy.stats.lognorm(s=σ, scale=e^μ)`. CDF/quantile delegate to a `Normal`
-/// on `ln x`, except the cdf/sf tails past `|z| = 4` (`z = (ln x − μ)/σ`), which
-/// take `z` in double-double, as the density takes its log where its terms are
-/// large.
+/// `scipy.stats.lognorm(s=σ, scale=e^μ)`. The cdf is `Φ(z)`, `z = (ln x − μ)/σ`,
+/// with `z` in double-double in the cdf/sf tails past `|z| = 4` and, in every
+/// function of `x`, where `|μ|` is large against `σ`; the density takes its whole
+/// log in double-double where its terms are large. The quantile is `exp` of the
+/// normal one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogNormal {
     mu: f64,
@@ -49,7 +63,8 @@ impl LogNormal {
         }
         Ok(LogNormal { mu, sigma })
     }
-    fn z(&self) -> Normal {
+    /// `ln X ~ N(μ, σ)`.
+    fn ln_normal(&self) -> Normal {
         Normal {
             mean: self.mu,
             sd: self.sigma,
@@ -127,7 +142,7 @@ impl ContinuousDensity for LogNormal {
             return 0.0;
         }
         let lx = math::log(x);
-        let z = (lx - self.mu) / self.sigma;
+        let z = self.z_near(x, lx);
         let c = self.sigma * math::sqrt(2.0 * core::f64::consts::PI);
         // A subnormal `x·σ·√(2π)` keeps only its remaining bits (5 at
         // 2e-320), so there the exact `x` divides last. Where `e^{−z²/2}` or
@@ -157,13 +172,14 @@ impl ContinuousDensity for LogNormal {
         }
     }
     /// `−z²/2 − ln x − ln σ − ln√(2π)` in f64; where its terms pass
-    /// `LOGNORMAL_DD_FROM` in size, the double-double of `density` rounded once.
+    /// `LOGNORMAL_DD_FROM` in size, or cancel to less than 1e-3 of that size,
+    /// the double-double of `density` rounded once.
     fn log_density(&self, x: f64) -> f64 {
         if x <= 0.0 {
             return f64::NEG_INFINITY;
         }
         let (l, s) = self.ln_density_f64(x);
-        if ln_terms_dd_region(l, s, LOGNORMAL_DD_FROM) {
+        if ln_terms_dd_region(l, s, LOGNORMAL_DD_FROM) || math::fabs(l) < 1e-3 * s {
             let v = self.ln_density_dd(x);
             v.0 + v.1
         } else {
@@ -177,17 +193,36 @@ impl LogNormal {
     /// terms, `z²/2 + |ln x| + |ln σ|`.
     fn ln_density_f64(&self, x: f64) -> (f64, f64) {
         let lx = math::log(x);
-        let z = (lx - self.mu) / self.sigma;
+        let z = self.z_near(x, lx);
         let ls = math::log(self.sigma);
         (
             -0.5 * z * z - lx - ls - 0.5 * math::log(2.0 * core::f64::consts::PI),
             0.5 * z * z + math::fabs(lx) + math::fabs(ls),
         )
     }
+    /// `z = (ln x − μ)/σ` in f64, `lx = ln x`; from `z_dd` where the rounding of
+    /// `lx` would show (`LOGNORMAL_MU_DD_FROM`; never at `μ = 0`).
+    fn z_near(&self, x: f64, lx: f64) -> f64 {
+        let z = (lx - self.mu) / self.sigma;
+        let a = math::fabs(z);
+        if math::fabs(self.mu) * (1.0 + a) > LOGNORMAL_MU_DD_FROM * self.sigma
+            && a < TWO_PROD_MAX
+            && self.sigma < TWO_PROD_MAX
+        {
+            self.z_dd(x).0
+        } else {
+            z
+        }
+    }
     /// `z = (ln x − μ)/σ` in double-double. For `σ < 2⁹⁹⁵` and `|z| < 2⁹⁹⁵`
     /// (`dd_div`'s range), which the callers' regions ensure.
     fn z_dd(&self, x: f64) -> Dd {
-        dd_div(dd_add(ln_dd((x, 0.0)), (-self.mu, 0.0)), (self.sigma, 0.0))
+        let d = if self.sigma < LOGNORMAL_LN_DD_FROM {
+            ln_minus_dd(x, self.mu)
+        } else {
+            dd_add(ln_dd((x, 0.0)), (-self.mu, 0.0))
+        };
+        dd_div(d, (self.sigma, 0.0))
     }
     /// `−z²/2 − ln x − ln σ − ln√(2π)` in double-double. Inside the region
     /// `z²/2 < 2453` (each other term is below 745). For `σ ≥ 2⁹⁹⁵`, where
@@ -206,7 +241,7 @@ impl LogNormal {
         let l = dd_add(l, dd_neg(ln_dd((self.sigma, 0.0))));
         dd_add(l, dd_neg(LN_SQRT_2PI_DD))
     }
-    /// The smaller tail at `x`, `½·erfc(t)` with `t = |z|/√2`, where
+    /// The smaller tail at `x`, `z = z_near(x, ln x)`: `½·erfc(t)` with `t = |z|/√2`, where
     /// `LOGNORMAL_TAIL_DD_FROM < |z| < 40` and `σ < 2⁹⁹⁵`: `(upper, P, ln P)`,
     /// `upper` when it is the sf. There `z`'s f64 rounding (of `ln x`, of the
     /// division, of `σ√2`) costs `|z|·δz` of the tail, so `t = th + tl` is a
@@ -214,9 +249,8 @@ impl LogNormal {
     /// tl·g)` with `g = −d ln erfc/dt = 2/(√π·erfcx(th))`; `|tl·g| < 1e-13`,
     /// so the second order is below 1e-26. Past `|z| = 40` the tail is 0 and
     /// its log is `−z²/2` to a few ε relative; `None` outside the region.
-    fn tail_dd(&self, x: f64, lx: f64) -> Option<(bool, f64, f64)> {
+    fn tail_dd(&self, x: f64, z: f64) -> Option<(bool, f64, f64)> {
         const FRAC_1_SQRT_2_DD: Dd = (core::f64::consts::FRAC_1_SQRT_2, -4.833_646_656_726_457e-17);
-        let z = (lx - self.mu) / self.sigma;
         let a = math::fabs(z);
         if !(a > LOGNORMAL_TAIL_DD_FROM && a < 40.0 && self.sigma < TWO_PROD_MAX) {
             return None;
@@ -237,16 +271,16 @@ impl LogNormal {
 }
 
 impl ContinuousCdf for LogNormal {
-    /// `Φ(z)`, `z = (ln x − μ)/σ`; the lower tail past `|z| =
+    /// `Φ(z)`, `z = (ln x − μ)/σ` (`z_near`); the lower tail past `|z| =
     /// LOGNORMAL_TAIL_DD_FROM` with `z` in double-double (`tail_dd`).
     fn cdf(&self, x: f64) -> f64 {
         if x <= 0.0 {
             return 0.0;
         }
-        let lx = math::log(x);
-        match self.tail_dd(x, lx) {
+        let z = self.z_near(x, math::log(x));
+        match self.tail_dd(x, z) {
             Some((false, p, _)) => p,
-            _ => self.z().cdf(lx),
+            _ => STD_NORMAL.cdf(z),
         }
     }
     /// Mirror of `cdf`.
@@ -254,13 +288,13 @@ impl ContinuousCdf for LogNormal {
         if x <= 0.0 {
             return 1.0;
         }
-        let lx = math::log(x);
-        match self.tail_dd(x, lx) {
+        let z = self.z_near(x, math::log(x));
+        match self.tail_dd(x, z) {
             Some((true, p, _)) => p,
-            _ => self.z().sf(lx),
+            _ => STD_NORMAL.sf(z),
         }
     }
-    /// `ln cdf(x)`: the underlying normal's `ln_cdf` at `ln x`, also where the
+    /// `ln cdf(x)`: the standard normal's `ln_cdf` at `z` (`z_near`), also where the
     /// cdf underflows; past `|z| = 4` from `z` in double-double, as `cdf`.
     /// `−∞` for `x ≤ 0`, `0` at `+∞`, NaN for a NaN `x`.
     /// Matches `scipy.stats.lognorm(s=σ, scale=e^μ).logcdf`.
@@ -268,14 +302,14 @@ impl ContinuousCdf for LogNormal {
         if x <= 0.0 {
             return f64::NEG_INFINITY;
         }
-        let lx = math::log(x);
-        match self.tail_dd(x, lx) {
+        let z = self.z_near(x, math::log(x));
+        match self.tail_dd(x, z) {
             Some((false, _, ln_p)) => ln_p,
             Some((true, p, _)) => libm::log1p(-p),
-            None => self.z().ln_cdf(lx),
+            None => STD_NORMAL.ln_cdf(z),
         }
     }
-    /// `ln sf(x)`: the underlying normal's `ln_sf` at `ln x`; past `|z| = 4`
+    /// `ln sf(x)`: the standard normal's `ln_sf` at `z` (`z_near`); past `|z| = 4`
     /// from `z` in double-double, as `cdf`. `0` for
     /// `x ≤ 0`, `−∞` at `+∞`, NaN for a NaN `x`. Matches
     /// `scipy.stats.lognorm(s=σ, scale=e^μ).logsf`.
@@ -283,21 +317,21 @@ impl ContinuousCdf for LogNormal {
         if x <= 0.0 {
             return 0.0;
         }
-        let lx = math::log(x);
-        match self.tail_dd(x, lx) {
+        let z = self.z_near(x, math::log(x));
+        match self.tail_dd(x, z) {
             Some((true, _, ln_p)) => ln_p,
             Some((false, p, _)) => libm::log1p(-p),
-            None => self.z().ln_sf(lx),
+            None => STD_NORMAL.ln_sf(z),
         }
     }
     /// `exp` of the underlying normal's quantile, with one Newton step on the
     /// tail mass where that tail is at most 1e-10 and `σ·|z| > 16` (`polish_tail`).
     fn quantile(&self, p: f64) -> Result<f64, StatError> {
-        Ok(self.polish_tail(self.z().quantile(p)?, p, false))
+        Ok(self.polish_tail(self.ln_normal().quantile(p)?, p, false))
     }
     /// `exp` of the underlying normal's `isf`; see `quantile`.
     fn isf(&self, q: f64) -> Result<f64, StatError> {
-        Ok(self.polish_tail(self.z().isf(q)?, q, true))
+        Ok(self.polish_tail(self.ln_normal().isf(q)?, q, true))
     }
 }
 

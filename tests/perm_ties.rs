@@ -5,7 +5,7 @@ use commonstats::accum::Accumulator;
 use commonstats::resample::{NullDist, draw_permutation, draw_sign_flips, min_p_value, p_fwe};
 use commonstats::{
     Bivariate, BivariateH, CorMethod, Groups, GroupsH, Method, Ols, OlsH, OneSample, OneSampleH,
-    RankMethod, Sidedness, Table, TableH, TwoSample, TwoSampleH, VarAssumption,
+    RankMethod, Sidedness, Table, TableH, TableMethod, TwoSample, TwoSampleH, VarAssumption,
 };
 
 /// Name, offset and half-range in steps, steps per unit.
@@ -319,7 +319,7 @@ fn every_t_f_and_r_counts_exactly() {
                 .collect();
             let r = Groups::fit(&[&y[..4], &y[4..9], &y[9..]])
                 .unwrap()
-                .test(GroupsH::Omnibus, Sidedness::Greater, method)
+                .test(GroupsH::Omnibus, Sidedness::TwoSided, method)
                 .unwrap();
             assert_count(&r, &exact, &format!("{label}: ANOVA"));
 
@@ -533,7 +533,7 @@ fn close_statistics_of_large_samples_are_not_ties() {
     let squares: Vec<Exact> = exact.iter().map(|e| Exact(e.0 * e.0, 1)).collect();
     let r = Groups::fit(&[&y[..NA], &y[NA..]])
         .unwrap()
-        .test(GroupsH::Omnibus, Sidedness::Greater, method)
+        .test(GroupsH::Omnibus, Sidedness::TwoSided, method)
         .unwrap();
     assert_count(&r, &squares, "ANOVA");
 }
@@ -570,8 +570,10 @@ fn table_p_is_the_hypergeometric_p() {
         let got = Table::fit(&[&rows[0], &rows[1]])
             .unwrap()
             .test(
-                TableH::Independence,
-                Sidedness::Greater,
+                TableH::Independence {
+                    method: TableMethod::ChiSq,
+                },
+                Sidedness::TwoSided,
                 Method::Permutation { n_perm: B, seed: 7 },
             )
             .unwrap()
@@ -660,7 +662,7 @@ fn a_spread_of_pure_rounding_is_not_a_tie() {
         assert_eq!(r.p_value, alone, "{var:?}");
     }
     let f = Groups::fit(&[&g, &h, &k]).unwrap();
-    let r = f.test(GroupsH::Omnibus, up, method).unwrap();
+    let r = f.test(GroupsH::Omnibus, two, method).unwrap();
     assert_eq!(r.p_value, alone, "ANOVA");
 
     // All 2⁵ sign patterns.
