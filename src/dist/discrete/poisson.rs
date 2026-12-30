@@ -75,7 +75,7 @@ impl Distribution for Poisson {
         (self.lambda > 0.0).then(|| 1.0 / math::sqrt(self.lambda))
     }
     fn kurtosis_excess(&self) -> Option<f64> {
-        (self.lambda > 0.0).then(|| 1.0 / self.lambda)
+        (self.lambda > 0.0).then_some(1.0 / self.lambda)
     }
 }
 
