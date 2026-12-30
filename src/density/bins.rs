@@ -4,6 +4,7 @@ use crate::accum::{Accumulator, HistResult, Histogram, from_slice};
 use crate::descriptive;
 use crate::error::StatError;
 use crate::math;
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -134,7 +135,11 @@ pub fn histogram(xs: &[f64], bins: Bins) -> Result<HistResult, StatError> {
         return histogram_edges(xs, edges);
     }
 
-    let finite: Vec<f64> = xs.iter().copied().filter(|x| !x.is_nan()).collect();
+    let finite: Cow<[f64]> = if xs.iter().any(|x| x.is_nan()) {
+        xs.iter().copied().filter(|x| !x.is_nan()).collect()
+    } else {
+        xs.into()
+    };
     if finite.is_empty() {
         return Err(StatError::NonFinite(
             "histogram: every value is NaN, no range for the bins",

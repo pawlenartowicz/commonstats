@@ -1942,8 +1942,6 @@ def _ranksum_truth(a, b, side):
     pooled = a + b
     sizes = [pooled.count(v) for v in sorted(set(pooled))]
     tied = max(sizes) > 1
-    if len(sizes) == 1:
-        return u2, u2 / 2, tied, mp.mpf("nan")
     if tied:
         lo = _tied_u_cdf(sizes, na, u2)
         hi = _tied_u_cdf(sizes[::-1], na, 2 * na * nb - u2)
@@ -1983,7 +1981,7 @@ def gen_htest_rank():
         for side in SIDES:
             u2, u, tied, p = _ranksum_truth(a, b, side)
             alt = SIDES.index(side)
-            jobs.append({"func": "wilcox_alt", "args": [alt, int(not mp.isnan(p)), len(a)] + a + b})
+            jobs.append({"func": "wilcox_alt", "args": [alt, 1, len(a)] + a + b})
             alts = {"less": "less", "greater": "greater", "two_sided": "two-sided"}[side]
             # SciPy's exact p ignores ties.
             sp = None if tied else float(st.mannwhitneyu(a, b, alternative=alts, method="exact").pvalue)
@@ -2012,13 +2010,8 @@ def gen_htest_rank():
     failures = []
     for row in rows:
         t = row["_truth"]
-        all_tied = math.isnan(float(t))
         for src in ("scipy_p", "r_p"):
             v = row[src]
-            if all_tied:
-                if row["side"] == "two_sided" and v is not None:
-                    failures.append((row["side"], src, v, "expected NaN"))
-                continue
             if src == "scipy_p" and row["tied"]:
                 continue
             if v is None or abs(mp.mpf(v) - t) > CONV_REL * abs(t):
@@ -2040,8 +2033,6 @@ def gen_htest_rank():
     rows = [row for row in rows if row["tied"] or row["side"] != "two_sided"]
     for row in rows:
         row.pop("_truth")
-        if math.isnan(row["p"]):
-            row["p"] = None
     with open(os.path.join(OUT, "htest_ranksum.json"), "w") as f:
         json.dump({"rows": rows, "effects": effects}, f, indent=0)
     print(f"wrote htest_ranksum.json ({len(rows)} rows, {len(effects)} effects)")

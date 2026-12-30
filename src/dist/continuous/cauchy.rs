@@ -32,7 +32,7 @@ impl Cauchy {
     pub fn new(loc: f64, scale: f64) -> Result<Self, StatError> {
         if !loc.is_finite() || !positive_normal(scale) {
             return Err(StatError::DomainError(
-                "Cauchy: scale must be finite and ≥ f64::MIN_POSITIVE (normal)",
+                "Cauchy: loc must be finite, scale finite and ≥ f64::MIN_POSITIVE (normal)",
             ));
         }
         Ok(Cauchy { loc, scale })

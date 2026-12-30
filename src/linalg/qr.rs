@@ -96,19 +96,26 @@ pub struct Qr {
 /// assert!((b[0] - 1.0).abs() < 1e-14 && (b[1] - 2.0).abs() < 1e-14);
 /// ```
 pub fn qr(x: &[f64], n: usize, p: usize) -> Result<Qr, StatError> {
+    qr_owned(x.to_vec(), n, p)
+}
+
+/// [`qr`] in the buffer of `x`.
+pub(crate) fn qr_owned(x: Vec<f64>, n: usize, p: usize) -> Result<Qr, StatError> {
     if n < p {
         return Err(StatError::DomainError("qr: needs n ≥ p"));
     }
     check_len(n, p, x.len())?;
-    let mut f = Qr {
-        n,
-        p,
-        a: alloc::vec![0.0; n * p],
-        tau: alloc::vec![0.0; p],
-        norms: alloc::vec![0.0; p],
-    };
-    f.refactor(x)?;
-    Ok(f)
+    check_finite(&x)?;
+    let mut norms = alloc::vec![0.0; p];
+    rank_norms(&x, n, &mut norms);
+    Qr::from_scanned(x, n, p, norms)
+}
+
+fn check_finite(x: &[f64]) -> Result<(), StatError> {
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(StatError::NonFinite("qr: an entry is NaN or ±∞"));
+    }
+    Ok(())
 }
 
 /// `‖x_j‖` of the columns of the `n`-row matrix `x` into `out`, one per
@@ -143,9 +150,7 @@ impl Qr {
     pub fn refactor(&mut self, x: &[f64]) -> Result<(), StatError> {
         let (n, p) = (self.n, self.p);
         check_len(n, p, x.len())?;
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(StatError::NonFinite("qr: an entry is NaN or ±∞"));
-        }
+        check_finite(x)?;
         self.a.copy_from_slice(x);
         rank_norms(&self.a, n, &mut self.norms);
         self.householder()

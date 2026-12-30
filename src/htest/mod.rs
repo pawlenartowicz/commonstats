@@ -13,7 +13,7 @@
 //! | Question | Data | Fit and hypothesis |
 //! |---|---|---|
 //! | Do the means differ? | two groups | [`TwoSample::fit`], [`TwoSampleH::Mean`] with [`VarAssumption::Welch`], which does not assume equal variances |
-//! | Does one group tend to have larger values? | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::Auto`]: Brunner–Munzel when both groups have at least 10 values and do not separate completely, else Mann–Whitney |
+//! | Does one group tend to have larger values? | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::Auto`]: Brunner–Munzel when both groups have at least 10 values, do not separate completely and are not all tied, else Mann–Whitney |
 //! | The same, at a level such as 0.001 with small groups | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::MannWhitney`] |
 //! | Does the mean difference differ from 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::Mean`] |
 //! | Do the differences tend to one side of 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] |

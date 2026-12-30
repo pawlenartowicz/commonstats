@@ -28,21 +28,20 @@ pub(in crate::htest) struct Pooled2 {
     pub n: u64,
 }
 
-/// Sort the pooled sample (`total_cmp`) and mark the tie-group ends. A NaN is
-/// its own group; the caller handles NaN data.
-pub(in crate::htest) fn pooled2(a: &[f64], b: &[f64]) -> Pooled2 {
-    let pooled: Vec<f64> = a.iter().chain(b).copied().collect();
+/// Sort the pooled sample, A in its first `m` values, by `total_cmp` and mark
+/// the tie-group ends. A NaN is its own group; the caller handles NaN data.
+pub(in crate::htest) fn pooled2(pooled: &[f64], m: usize) -> Pooled2 {
     let mut order: Vec<u32> = (0..pooled.len() as u32).collect();
     order.sort_unstable_by(|&i, &j| pooled[i as usize].total_cmp(&pooled[j as usize]));
     let end = (0..order.len())
         .map(|s| s + 1 == order.len() || pooled[order[s] as usize] != pooled[order[s + 1] as usize])
         .collect();
     Pooled2 {
-        in_a: order.iter().map(|&i| (i as usize) < a.len()).collect(),
+        in_a: order.iter().map(|&i| (i as usize) < m).collect(),
         order,
         end,
-        m: a.len() as u64,
-        n: b.len() as u64,
+        m: m as u64,
+        n: (pooled.len() - m) as u64,
     }
 }
 
@@ -896,7 +895,7 @@ mod tests {
             for kind in 0..4 {
                 let a: Vec<f64> = (0..m).map(|_| draw(kind)).collect();
                 let b: Vec<f64> = (0..n).map(|_| draw(kind)).collect();
-                let pooled = pooled2(&a, &b);
+                let pooled = pooled2(&[&a[..], &b].concat(), m);
                 for side in [Sidedness::TwoSided, Sidedness::Greater, Sidedness::Less] {
                     let (dmn, merged) = ks2_merged(&a, &b, side);
                     assert_eq!(dmn, ks2_stat(&pooled, side), "{m} {n} {kind} {side:?}");

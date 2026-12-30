@@ -7,7 +7,7 @@ use crate::descriptive::{Ddof, max, min, need_n, need_one, variance_scaled};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
 use crate::htest::effect::hedges_g;
-use crate::htest::ks::pooled2;
+use crate::htest::ks::{Pooled2, pooled2};
 use crate::htest::perm::{Exact, Null};
 use crate::htest::rank::{brunner_munzel, pooled_ranks, rank_sum_p, u_a};
 use crate::htest::result::{
@@ -18,6 +18,7 @@ use crate::htest::steps::{exact_sums, from_first, max_abs, sums_fit, whole_steps
 use crate::htest::tails::{f_cdf, f_sf, f_two_sided, t_p};
 use crate::math::{self, scaled};
 use crate::{htest::perm, resample::draw_split};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 mod edf;
@@ -46,12 +47,13 @@ pub enum VarAssumption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum RankMethod {
-    /// Brunner–Munzel when both groups have at least 10 values and do not
-    /// separate completely (every value of one above every value of the other),
-    /// else Mann–Whitney. The spread of the data plays no part. A permutation p
-    /// needs no t distribution, so under [`Method::Permutation`] it is
-    /// Brunner–Munzel from 2 values in both groups, and Mann–Whitney where a group
-    /// has one value, which has no rank variance.
+    /// Brunner–Munzel when both groups have at least 10 values, do not
+    /// separate completely (every value of one above every value of the other)
+    /// and are not all one value, else Mann–Whitney. Otherwise the spread of the
+    /// data plays no part. A permutation p needs no t distribution, so under
+    /// [`Method::Permutation`] it is Brunner–Munzel from 2 values in both groups,
+    /// and Mann–Whitney where a group has one value or every value is tied, which
+    /// leaves no rank variance.
     ///
     /// For a level far below 0.05 with small groups choose
     /// [`MannWhitney`](Self::MannWhitney): at level 0.001 with 10 against 10,
@@ -256,10 +258,10 @@ fn spread_scaled(a: &[f64], b: &[f64]) -> Option<(i32, f64, Samples)> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct TwoSample {
-    // The samples as given: ranks come from these, since scaling can underflow
-    // small values into ties.
-    a: Vec<f64>,
-    b: Vec<f64>,
+    // The samples as given, A then B: ranks come from these, since scaling can
+    // underflow small values into ties. One buffer, which the rank tests and the
+    // shuffles read as the pooled sample.
+    pooled: Vec<f64>,
     // Of the samples scaled by 2^-scale_exp.
     sa: Variance,
     sb: Variance,
@@ -294,12 +296,13 @@ impl TwoSample {
         need_one(a)?;
         need_one(b)?;
         let (sa, sb) = (Variance::two_pass(a), Variance::two_pass(b));
-        let (a, b) = (a.to_vec(), b.to_vec());
+        let mut pooled = Vec::with_capacity(a.len() + b.len());
+        pooled.extend_from_slice(a);
+        pooled.extend_from_slice(b);
         // Never for a group of one value, whose variance is NaN.
         if in_range(sa.var(Ddof::Sample)) && in_range(sb.var(Ddof::Sample)) {
             return Ok(TwoSample {
-                a,
-                b,
+                pooled,
                 var_ratio: sa.var(Ddof::Sample) / sb.var(Ddof::Sample),
                 sa,
                 sb,
@@ -307,8 +310,8 @@ impl TwoSample {
                 scaled: None,
             });
         }
-        let mut k = scale_exp(&[&a, &b]);
-        let mut down = (scaled(&a, k), scaled(&b, k));
+        let mut k = scale_exp(&[a, b]);
+        let mut down = (scaled(a, k), scaled(b, k));
         let (mut sa, mut sb) = (Variance::two_pass(&down.0), Variance::two_pass(&down.1));
         // One finite value has no spread, as constant data: 0.
         let var = |s: &Variance| match s.count() {
@@ -321,14 +324,13 @@ impl TwoSample {
         // squares; then the factor is taken from the spread instead. A NaN
         // variance (NaN or ±∞ in the data) stays: every answer is NaN.
         if !(va.is_nan() || vb.is_nan()) && (va < SPREAD_UNDERFLOW || vb < SPREAD_UNDERFLOW) {
-            if let Some((ks, q, at_spread)) = spread_scaled(&a, &b) {
+            if let Some((ks, q, at_spread)) = spread_scaled(a, b) {
                 (k, var_ratio, down) = (ks, q, at_spread);
                 (sa, sb) = (Variance::two_pass(&down.0), Variance::two_pass(&down.1));
             }
         }
         Ok(TwoSample {
-            a,
-            b,
+            pooled,
             sa,
             sb,
             scale_exp: k,
@@ -338,19 +340,34 @@ impl TwoSample {
     }
 
     /// Pooled midranks (a then b) and the tie-group sizes.
-    fn pooled_ranks(&self) -> (Vec<f64>, Vec<u32>) {
-        pooled_ranks(&self.a, &self.b)
+    pub(super) fn pooled_ranks(&self) -> (Vec<f64>, Vec<u32>) {
+        pooled_ranks(&self.pooled)
+    }
+
+    /// The samples A and B as given.
+    fn parts(&self) -> (&[f64], &[f64]) {
+        self.pooled.split_at(self.sa.count() as usize)
+    }
+
+    /// The order of the pooled sample.
+    pub(super) fn pooled_order(&self) -> Pooled2 {
+        pooled2(&self.pooled, self.sa.count() as usize)
+    }
+
+    fn any_nan(&self) -> bool {
+        self.pooled.iter().any(|x| x.is_nan())
     }
 
     /// The smaller group has the 2 values its own variance needs.
     fn need_variances(&self) -> Result<(), StatError> {
-        need_n(2, self.a.len().min(self.b.len()))
+        let (a, b) = self.parts();
+        need_n(2, a.len().min(b.len()))
     }
 
     /// The groups have the sizes that the t of `Mean` under `var` needs.
     fn need_t(&self, var: VarAssumption) -> Result<(), StatError> {
         match var {
-            VarAssumption::Equal => need_n(3, self.a.len() + self.b.len()),
+            VarAssumption::Equal => need_n(3, self.pooled.len()),
             VarAssumption::Welch => self.need_variances(),
         }
     }
@@ -407,7 +424,7 @@ impl TwoSample {
     ///   0.001 up is mostly below 0.01%; the largest found is 7%, for 147 against
     ///   30 654 with 86% of all values equal.
     ///
-    /// With every value tied, `U = nA·nB/2` and p is NaN. A NaN in the data gives
+    /// With every value tied, `U = nA·nB/2` and p is 1. A NaN in the data gives
     /// NaN. Matches R `wilcox.test(a, b, alternative = …, exact = TRUE)` and,
     /// without ties, `scipy.stats.mannwhitneyu(a, b, method = 'exact')`
     /// (`tests/fixtures/htest_ranksum.json`). Their defaults for large samples are
@@ -511,7 +528,8 @@ impl TwoSample {
     /// `df2` is `None` for all but `Var`.
     ///
     /// Under `Method::Permutation`, all but `Var`
-    /// (`RankMethod::Auto` is Brunner–Munzel from 2 values in both groups): the
+    /// (`RankMethod::Auto` is Brunner–Munzel from 2 values in both groups, unless
+    /// every value is tied): the
     /// values of `a` then `b` are pooled and shuffled, the first nA after the
     /// shuffle are group A, and each draw's t is the pooled or Welch t (as
     /// `var`) of the regrouped values, or for Mann–Whitney the U of the pooled
@@ -553,7 +571,7 @@ impl TwoSample {
                 match method {
                     Method::Analytic => Ok(analytic(t, Some(df), None, t_p(t, df, side), side)),
                     Method::Permutation { n_perm, seed } => {
-                        perm::check(n_perm, (self.a.len() + self.b.len()) as u64)?;
+                        perm::check(n_perm, self.pooled.len() as u64)?;
                         let stat = self.shuffle_stat(var, seed);
                         perm::result(t, Some(df), None, side, n_perm, false, stat)
                     }
@@ -590,15 +608,16 @@ impl TwoSample {
     }
 
     /// The rank test `rank` stands for on these samples, never `Auto`. A NaN in
-    /// the data does not count as separation.
+    /// the data counts neither as separation nor as a tie.
     fn resolve(&self, rank: RankMethod, method: Method) -> RankMethod {
         if rank != RankMethod::Auto {
             return rank;
         }
-        if self.need_variances().is_err() {
+        let tied = self.pooled.iter().all(|&x| x == self.pooled[0]);
+        if tied || self.need_variances().is_err() {
             return RankMethod::MannWhitney;
         }
-        let (a, b) = (&self.a[..], &self.b[..]);
+        let (a, b) = self.parts();
         let above = |x, y| matches!((min(x), max(y)), (Ok(lo), Ok(hi)) if lo > hi);
         let small = a.len().min(b.len()) < BM_MIN;
         if method == Method::Analytic && (small || above(a, b) || above(b, a)) {
@@ -609,11 +628,11 @@ impl TwoSample {
     }
 
     fn mann_whitney_test(&self, side: Sidedness, method: Method) -> Result<TestResult, StatError> {
-        let (a, b) = (&self.a, &self.b);
-        if a.iter().chain(b).any(|x| x.is_nan()) {
+        if self.any_nan() {
             return self.nan_rank_result(None, side, method);
         }
         let (ranks, sizes) = self.pooled_ranks();
+        let (a, b) = self.parts();
         let (ia, ib) = (a.len(), b.len());
         let u = u_a(&ranks, ia);
         match method {
@@ -623,7 +642,7 @@ impl TwoSample {
             }
             Method::Permutation { n_perm, seed } => {
                 perm::check(n_perm, (ia + ib) as u64)?;
-                let stat = self.rank_shuffle_stat(seed);
+                let stat = self.rank_shuffle_stat(&ranks, seed);
                 perm::result(u, None, None, side, n_perm, false, stat)
             }
         }
@@ -635,11 +654,11 @@ impl TwoSample {
         method: Method,
     ) -> Result<TestResult, StatError> {
         self.need_variances()?;
-        let (a, b) = (&self.a, &self.b);
-        if a.iter().chain(b).any(|x| x.is_nan()) {
+        if self.any_nan() {
             return self.nan_rank_result(Some(f64::NAN), side, method);
         }
-        let bm = brunner_munzel(&pooled2(a, b), &mut alloc::vec![0.0; a.len() + b.len()]);
+        let p = self.pooled_order();
+        let bm = brunner_munzel(&p, &mut alloc::vec![0.0; self.pooled.len()]);
         match method {
             Method::Analytic => {
                 // Without a df there is no t distribution; `t_p` would give the limit of ±∞.
@@ -651,8 +670,8 @@ impl TwoSample {
                 Ok(analytic(bm.stat, Some(bm.df), None, p, side))
             }
             Method::Permutation { n_perm, seed } => {
-                perm::check(n_perm, (a.len() + b.len()) as u64)?;
-                let stat = self.bm_shuffle_stat(seed);
+                perm::check(n_perm, self.pooled.len() as u64)?;
+                let stat = self.bm_shuffle_stat(p, seed);
                 perm::result(bm.stat, Some(bm.df), None, side, n_perm, false, stat)
             }
         }
@@ -670,7 +689,7 @@ impl TwoSample {
         match method {
             Method::Analytic => Ok(analytic(nan, df, None, nan, side)),
             Method::Permutation { n_perm, .. } => {
-                perm::check(n_perm, (self.a.len() + self.b.len()) as u64)?;
+                perm::check(n_perm, self.pooled.len() as u64)?;
                 perm::result(nan, df, None, side, n_perm, false, |_, null| {
                     null.push(nan, 0.0, || None);
                 })
@@ -691,18 +710,17 @@ impl TwoSample {
         var: VarAssumption,
         seed: u64,
     ) -> impl FnMut(u64, &mut Null) + '_ {
-        let na = self.a.len();
-        let n = na + self.b.len();
-        let given = [&self.a[..], &self.b].concat();
-        let steps = whole_steps(&given);
+        let na = self.sa.count() as usize;
+        let n = self.pooled.len();
+        let steps = whole_steps(self.pooled.iter());
         let whole = steps.is_some();
-        let x = match (steps, &self.scaled) {
+        let x: Cow<[f64]> = match (steps, &self.scaled) {
             (Some(mut k), _) => {
                 from_first(&mut k);
-                k
+                k.into()
             }
-            (None, Some((a, b))) => [&a[..], b].concat(),
-            (None, None) => given,
+            (None, Some((a, b))) => [&a[..], b].concat().into(),
+            (None, None) => (&self.pooled).into(),
         };
         let max = max_abs(&x);
         let whole = whole && sums_fit(n, max);
@@ -734,10 +752,13 @@ impl TwoSample {
     /// midranks at the first nA shuffled positions, doubled and summed as
     /// integers, so equal U are equal bit for bit. Draw 0 gives the analytic
     /// U − nA·nB/2 bit for bit.
-    pub(super) fn rank_shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
-        let na = self.a.len();
-        let n = na + self.b.len();
-        let (ranks, _) = self.pooled_ranks();
+    pub(super) fn rank_shuffle_stat(
+        &self,
+        ranks: &[f64],
+        seed: u64,
+    ) -> impl FnMut(u64, &mut Null) + use<> {
+        let na = self.sa.count() as usize;
+        let n = ranks.len();
         let twice: Vec<u64> = ranks.iter().map(|r| (2.0 * r) as u64).collect();
         // 2·(nA(nA + 1)/2 + nA·nB/2), in u64 because it passes a 32-bit `usize`
         // (wasm32). Σ 2R ≤ n(n + 1) fits too, as n ≤ u32::MAX.
@@ -759,14 +780,17 @@ impl TwoSample {
     /// sums of at most N terms, and rounding the mean moves each placement by
     /// at most ε·N; with `D² = nA·S²_A + nB·S²_B` that is a share of at most
     /// about `ε·N·(1 + √N/D)` of D.
-    pub(super) fn bm_shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
-        let mut p = pooled2(&self.a, &self.b);
-        let na = self.a.len();
-        let n = na + self.b.len();
+    pub(super) fn bm_shuffle_stat(
+        &self,
+        mut p: Pooled2,
+        seed: u64,
+    ) -> impl FnMut(u64, &mut Null) + use<> {
+        let na = self.sa.count() as usize;
+        let n = self.pooled.len();
         let mut idx = alloc::vec![0u32; n];
         let mut in_a = alloc::vec![false; n];
         let mut place = alloc::vec![0.0; n];
-        let (fa, fb) = (na as f64, self.b.len() as f64);
+        let (fa, fb) = (na as f64, (n - na) as f64);
         let fits = sums_fit(n, 2.0 * n as f64);
         move |d, null| {
             mark_a(na, d, seed, &mut idx, &mut in_a);
@@ -805,7 +829,7 @@ impl TwoSample {
     /// Matches R `brunnermunzel.test(b, a)`, which does not clip, where the
     /// interval lies inside [0, 1] (`tests/fixtures/htest_bm.json`).
     /// `RankMethod::Auto` has it where its analytic test is Brunner–Munzel: both
-    /// groups with at least 10 values and not completely separated.
+    /// groups with at least 10 values, not completely separated and not all tied.
     ///
     /// # Errors
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
@@ -825,9 +849,9 @@ impl TwoSample {
                 }
                 check_level(level)?;
                 self.need_variances()?;
-                let (a, b) = (&self.a, &self.b);
-                let bm = brunner_munzel(&pooled2(a, b), &mut alloc::vec![0.0; a.len() + b.len()]);
-                if bm.df.is_nan() || a.iter().chain(b).any(|x| x.is_nan()) {
+                let place = &mut alloc::vec![0.0; self.pooled.len()];
+                let bm = brunner_munzel(&self.pooled_order(), place);
+                if bm.df.is_nan() || self.any_nan() {
                     return Ok(Ci {
                         lower: f64::NAN,
                         upper: f64::NAN,
@@ -911,8 +935,12 @@ impl TwoSample {
                     EffectKind::Default | EffectKind::CohenD | EffectKind::HedgesG => {
                         self.need_t(VarAssumption::Equal)?;
                     }
-                    EffectKind::GlassDelta { control: Group::A } => need_n(2, self.a.len())?,
-                    EffectKind::GlassDelta { control: Group::B } => need_n(2, self.b.len())?,
+                    EffectKind::GlassDelta { control: Group::A } => {
+                        need_n(2, self.parts().0.len())?
+                    }
+                    EffectKind::GlassDelta { control: Group::B } => {
+                        need_n(2, self.parts().1.len())?
+                    }
                     _ => {}
                 }
                 let diff = sa.mean_diff(sb);
@@ -925,8 +953,8 @@ impl TwoSample {
                         // The control group's sd at its own scale: at the shared
                         // one a spread far below the other group's underflows.
                         let (v, k) = variance_scaled(match control {
-                            Group::A => &self.a,
-                            Group::B => &self.b,
+                            Group::A => self.parts().0,
+                            Group::B => self.parts().1,
                         });
                         let sd = math::sqrt(v.var_unchecked(Ddof::Sample));
                         Some(libm::scalbn(diff / sd, self.scale_exp - k))
@@ -949,10 +977,10 @@ impl TwoSample {
                 let u2 = if sizes.is_empty() {
                     f64::NAN
                 } else {
-                    2.0 * u_a(&ranks, self.a.len())
+                    2.0 * u_a(&ranks, self.sa.count() as usize)
                 };
                 // In f64: the product can pass a 32-bit `usize` (wasm32).
-                let pairs = self.a.len() as f64 * self.b.len() as f64;
+                let pairs = sa.count() as f64 * sb.count() as f64;
                 effect(kind, EffectKind::ProbSuperiority, |k| match k {
                     EffectKind::ProbSuperiority => Some(u2 / 2.0 / pairs),
                     EffectKind::RankBiserial => Some((u2 - pairs) / pairs),

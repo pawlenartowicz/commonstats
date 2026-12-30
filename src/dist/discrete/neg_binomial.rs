@@ -14,7 +14,7 @@ use crate::special::saddle::{binom_saddle, binom_saddle_dd};
 ///
 /// Convention: that of `scipy.stats.nbinom(n=r, p=p)` and R's
 /// `dnbinom(k, size = r, prob = p)`, with `r > 0` real-valued and
-/// `p ∈ (0, 1)`; support `{0, 1, …}`. `mass(k) = C(k+r−1, k) p^r (1−p)^k`.
+/// `p ∈ (0, 1]`; support `{0, 1, …}`. `mass(k) = C(k+r−1, k) p^r (1−p)^k`.
 /// CDF `P(X ≤ k) = I_p(r, k+1)`, `sf` its complement `I_{1−p}(k+1, r)`, each
 /// evaluated directly.
 ///
@@ -31,11 +31,11 @@ pub struct NegBinomial {
 }
 
 impl NegBinomial {
-    /// Construct with `r > 0`, `p ∈ (0, 1)`.
+    /// Construct with `r > 0`, `p ∈ (0, 1]`. At `p = 1` all mass is at 0.
     ///
     /// # Errors
     /// `DomainError` if `r` non-finite or `≤ 0`; `ProbabilityOutOfRange(p)` if
-    /// `p ∉ (0, 1)` or `p` is subnormal.
+    /// `p ∉ (0, 1]` or `p` is subnormal.
     ///
     /// ```
     /// use commonstats::dist::discrete::NegBinomial;
@@ -54,7 +54,7 @@ impl NegBinomial {
             ));
         }
         // `mass` forms `p·(r + k)`, which has too few bits at a subnormal `p`.
-        if !math::positive_normal(p) || p >= 1.0 {
+        if !math::positive_normal(p) || p > 1.0 {
             return Err(StatError::ProbabilityOutOfRange(p));
         }
         Ok(NegBinomial { r, p, q: 1.0 - p })
@@ -62,11 +62,11 @@ impl NegBinomial {
     /// Construct from mean `μ` and size `θ`, the parameterization of R's
     /// `dnbinom(k, size = θ, mu = μ)` / `rnbinom(n, size = θ, mu = μ)`:
     /// variance `μ + μ²/θ`. Maps to `r = θ`, `p = θ/(μ + θ)`, so
-    /// `r·(1−p)/p = μ`.
+    /// `r·(1−p)/p = μ`. At `μ = 0` all mass is at 0.
     ///
     /// # Errors
-    /// `DomainError` if `mu` or `size` is non-finite or `≤ 0`;
-    /// `ProbabilityOutOfRange` if `1 − p = μ/(μ + θ)` is below `f64::MIN_POSITIVE` or
+    /// `DomainError` if `mu` or `size` is non-finite, `mu < 0` or `size ≤ 0`;
+    /// `ProbabilityOutOfRange` if `mu > 0` and `1 − p = μ/(μ + θ)` is below `f64::MIN_POSITIVE` or
     /// rounds to 1 in f64.
     ///
     /// ```
@@ -80,14 +80,14 @@ impl NegBinomial {
     /// assert!(NegBinomial::from_mean_size(3.0, 0.0).is_err());
     /// ```
     pub fn from_mean_size(mu: f64, size: f64) -> Result<Self, StatError> {
-        if !mu.is_finite() || !size.is_finite() || mu <= 0.0 || size <= 0.0 {
+        if !mu.is_finite() || !size.is_finite() || mu < 0.0 || size <= 0.0 {
             return Err(StatError::DomainError(
-                "NegBinomial: mu and size must be finite and > 0",
+                "NegBinomial: mu must be finite and ≥ 0, size finite and > 0",
             ));
         }
         let (q, p) = math::shares(mu, size);
         // A subnormal `q` has too few bits to give `μ` back.
-        if q < f64::MIN_POSITIVE || q >= 1.0 {
+        if (mu > 0.0 && q < f64::MIN_POSITIVE) || q >= 1.0 {
             return Err(StatError::ProbabilityOutOfRange(q));
         }
         Ok(NegBinomial { r: size, p, q })
@@ -232,13 +232,14 @@ impl DiscreteCdf for NegBinomial {
         self.tails(k).1
     }
     /// `TooLarge` where the quantile exceeds `i64::MAX`: at `p = 1` (the support
-    /// is unbounded, so it is +∞), or for a large `r` or a success probability near 0.
+    /// is unbounded, so it is +∞; 0 at a success probability of 1), or for a large `r` or a success probability near 0.
     /// About 2 `cdf` calls when the Cornish–Fisher start is right, `O(log distance)` otherwise (at most about 126).
     fn quantile(&self, p: f64) -> Result<i64, StatError> {
         let mean = self.r * self.q / self.p;
         let sd = math::sqrt(mean / self.p);
         let guess = cornish_fisher_guess(mean, sd, (1.0 + self.q) / math::sqrt(self.r * self.q), p);
-        discrete_quantile(self, p, 0, None, guess, &|k| {
+        let hi = (self.q == 0.0).then_some(0);
+        discrete_quantile(self, p, 0, hi, guess, &|k| {
             subnormal_margin(self.tail_parts(k), p)
         })
     }

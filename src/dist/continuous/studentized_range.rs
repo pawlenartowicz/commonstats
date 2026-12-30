@@ -142,7 +142,7 @@ impl ContinuousDensity for StudentizedRange {
     /// relative.
     fn density(&self, q: f64) -> f64 {
         if self.k == 2.0 && q >= 0.0 {
-            if let Ok(t) = StudentT::new(self.df) {
+            if let Some(t) = self.finite_t() {
                 let x = q * core::f64::consts::FRAC_1_SQRT_2;
                 let l = t.log_density(x);
                 let f = if l < -21.0 && l > -1e3 {
@@ -171,8 +171,7 @@ impl ContinuousDensity for StudentizedRange {
             return f64::NEG_INFINITY;
         }
         if self.k == 2.0 {
-            // Of the df that `new` accepts, `StudentT` rejects only ν = ∞.
-            let Ok(t) = StudentT::new(self.df) else {
+            let Some(t) = self.finite_t() else {
                 return -(0.5 * q) * (0.5 * q) - LN_SQRT_PI;
             };
             return 0.5 * core::f64::consts::LN_2
@@ -347,10 +346,8 @@ impl StudentizedRange {
         let (k, nu) = (self.k, self.df);
         let alpha = target / (k * (k - 1.0));
         let seed = if upper && alpha < 0.5 {
-            let t = match StudentT::new(nu) {
-                Ok(t) => t.isf(alpha).unwrap_or(f64::NAN),
-                Err(_) => -norm_quantile(alpha),
-            };
+            let t = StudentT::new(nu).and_then(|t| t.isf(alpha));
+            let t = t.unwrap_or(f64::NAN);
             core::f64::consts::SQRT_2 * t
         } else {
             f64::NAN
@@ -566,6 +563,14 @@ impl StudentizedRange {
         None
     }
 
+    /// The `T_ν` behind k = 2; `None` at ν = ∞, which the t kernels do not take.
+    fn finite_t(&self) -> Option<StudentT> {
+        if self.df == f64::INFINITY {
+            return None;
+        }
+        StudentT::new(self.df).ok()
+    }
+
     /// `(cdf, sf)` at k = 2 for finite `q > 0`: `W = √2·|T_ν|`, so these are
     /// twice `StudentT::halves` at `x = q/√2`, and `(erf(q/2), erfc(q/2))` at
     /// ν = ∞; `q·k2_slope` where that applies.
@@ -574,7 +579,7 @@ impl StudentizedRange {
             let c = q * s;
             return (c, 1.0 - c);
         }
-        let Ok(t) = StudentT::new(self.df) else {
+        let Some(t) = self.finite_t() else {
             return (crate::special::erf(0.5 * q), crate::special::erfc(0.5 * q));
         };
         let (central, tail) = t.halves(q * core::f64::consts::FRAC_1_SQRT_2);
@@ -601,7 +606,9 @@ impl StudentizedRange {
             return libm::log1p(-cdf);
         }
         let x = q * core::f64::consts::FRAC_1_SQRT_2;
-        let ln_tail = StudentT::new(self.df).map_or_else(|_| ln_norm_upper(x), |t| t.ln_tail(x));
+        let ln_tail = self
+            .finite_t()
+            .map_or_else(|| ln_norm_upper(x), |t| t.ln_tail(x));
         core::f64::consts::LN_2 + ln_tail
     }
 

@@ -241,7 +241,7 @@ impl Accumulator for BootDist {
                 level: self.level,
             };
         }
-        let sorted = crate::math::sorted_total(&self.stats);
+        let sorted = crate::math::sorted_total(self.stats.iter().copied());
         let alpha = 1.0 - self.level;
         Ci {
             lower: quantile_sorted(&sorted, alpha / 2.0),

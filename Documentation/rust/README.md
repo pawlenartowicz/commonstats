@@ -109,14 +109,14 @@ Five tests draw a statistic of their own. For `SignedRank` it is W⁺ less its m
 |---|---|---|---|---|---|---|
 | `OneSample::fit(x)` | `OneSampleH::Mean { mu0 }` | one-sample t, df n − 1 | all | sign flips of `x − mu0` | t CI of the mean | `CohenD`, `HedgesG`, `Unstandardised` |
 | `OneSample::fit_paired(a, b)` | `OneSampleH::Mean { mu0 }` on `a − b` | paired t | all | sign flips of `a − b − mu0` | t CI of the mean difference | `CohenD` (d_z), `HedgesG`, `Unstandardised` |
-| `OneSample::fit(x)`, `OneSample::fit_paired(a, b)` | `OneSampleH::SignedRank { mu0 }` | Wilcoxon signed-rank W⁺, the sum of the ranks of \|d\| over d = x − mu0 > 0 (or a − b − mu0), df `None`; p exact with ties and zeros; zeros keep their place in the ranking, as in R; NaN when every d is 0 | all | sign flips of the ranks | — | `RankBiserial` |
+| `OneSample::fit(x)`, `OneSample::fit_paired(a, b)` | `OneSampleH::SignedRank { mu0 }` | Wilcoxon signed-rank W⁺, the sum of the ranks of \|d\| over d = x − mu0 > 0 (or a − b − mu0), df `None`; p exact with ties and zeros; zeros keep their place in the ranking, as in R; p = 1 when every d is 0 | all | sign flips of the ranks | — | `RankBiserial` |
 | `OneSample::fit(x)`, `OneSample::fit_paired(a, b)` | `OneSampleH::Skewness` | D'Agostino skewness Z (n ≥ 8), df `None`; NaN on constant data | all | — | — | — |
 | | `OneSampleH::KolmogorovSmirnov { dist, exact }`, `dist` any `&dyn dist::ContinuousCdf` (the ready-made ones need feature `dist`) | one-sample Kolmogorov–Smirnov D⁺ (`Greater`: ECDF above `dist`'s CDF, as R and SciPy), D⁻ or D, df `None`; one-sided p exact; two-sided p as `exact: KsExact` says (`Auto`: within 1e-12 at every n, from a table, Durbin's matrix or a corrected approximation; `Always`: the matrix; `Never`: the approximation) | all | — | — | — |
 | | `OneSampleH::AndersonDarling { dist }`, `dist` as for `KolmogorovSmirnov` | Anderson–Darling A² against `dist`, more weight in the tails than Kolmogorov–Smirnov, df `None`; p from the null distribution at the given n (stored series, within 1e-12) | `TwoSided` | — | — | — |
 | | `OneSampleH::Normality` | Anderson–Darling A² with the mean and sd of the data (n ≥ 3), df `None`; p from the null distribution at the given n (stored series, within 0.04% for p from 0.001 up); NaN on constant data | `TwoSided` | — | — | — |
 | `TwoSample::fit(a, b)` | `TwoSampleH::Mean { var }`, `var` = `VarAssumption::Equal` (pooled) or `Welch` | two-sample t | all | shuffle the pooled values, first nA are group A | pooled or Welch t CI of `mean(a) − mean(b)` | `CohenD` (pooled sd), `HedgesG`, `GlassDelta { control: Group::A \| Group::B }`, `Unstandardised` |
 | | `TwoSampleH::Var` | F = var(a)/var(b), df nA − 1, df2 nB − 1 | all | — | — | `VarianceRatio` |
-| | `TwoSampleH::Rank { method: RankMethod::Auto }` | Brunner–Munzel when both groups have at least 10 values and do not separate completely, else Mann–Whitney; `rank_method` of the result names it | all | Brunner–Munzel, or Mann–Whitney where a group has one value | where the analytic test is Brunner–Munzel | `ProbSuperiority`, `RankBiserial` |
+| | `TwoSampleH::Rank { method: RankMethod::Auto }` | Brunner–Munzel when both groups have at least 10 values, do not separate completely and are not all tied, else Mann–Whitney; `rank_method` of the result names it | all | Brunner–Munzel, or Mann–Whitney where a group has one value or every value is tied | where the analytic test is Brunner–Munzel | `ProbSuperiority`, `RankBiserial` |
 | | `TwoSampleH::Rank { method: RankMethod::MannWhitney }` | Mann–Whitney U of a, df `None`; exact without ties, and with ties where that is quick, else an approximation (rule in the docs of `TwoSample::test`) | all | shuffle the pooled values, first nA are group A | — | `ProbSuperiority`, `RankBiserial` |
 | | `TwoSampleH::Rank { method: RankMethod::BrunnerMunzel }` | Brunner–Munzel t (positive when A tends larger), t df; for separated groups ±∞ with df and p NaN, NaN when all tied | all | shuffle the pooled values, first nA are group A; each draw recomputes the statistic; gives a p for separated groups too | t CI of P(A > B) + ½·P(A = B), clipped to [0, 1] | `ProbSuperiority`, `RankBiserial` |
 | | `TwoSampleH::KolmogorovSmirnov` | Kolmogorov–Smirnov D⁺ (`Greater`: CDF of a above b's, as R and SciPy), D⁻ or D, df `None`; p conditional on the pooled values, so ties count; exact while that is quick, and longer where the large-sample form would be more than 1% off, else that form (rule in the docs of `TwoSample::test`) | all | relabel the pooled sorted values, first nA shuffled positions are a | — | — |
@@ -220,7 +220,7 @@ Every scale, shape, rate and df parameter of the continuous families must be fin
 ```rust
 // continuous
 dist::Normal::new(mean: f64, sd: f64)          // N(μ, σ)
-dist::StudentT::new(df: f64)                   // Student's t
+dist::StudentT::new(df: f64)                   // Student's t; df = ∞ allowed, the standard normal
 dist::ChiSquared::new(k: f64)                  // χ²(k)
 dist::FisherF::new(dfn: f64, dfd: f64)         // F(d1, d2)
 dist::Uniform::new(a: f64, b: f64)             // Uniform[a, b]
@@ -235,7 +235,7 @@ dist::StudentizedRange::new(k: f64, df: f64)  // Tukey's q(k, ν); 1 < k ≤ 1e6
 dist::StudentT::new(5.0)?.loc_scale(10.0, 2.0)? // any continuous type: the distribution of loc + scale·X
 
 // multivariate
-dist::MultivariateNormal::new(mean: &[f64], cov: &[f64]) // N_p(μ, Σ), Σ column-major p × p; log_density, density, mahalanobis_sq, entropy, sample(rng, out)
+dist::MultivariateNormal::new(mean: &[f64], cov: &[f64]) // N_p(μ, Σ), Σ column-major p × p, symmetric; log_density, density, mahalanobis_sq, entropy, sample(rng, out)
 dist::MultivariateNormal::from_cholesky(mean: &[f64], l: &[f64]) // from the lower Cholesky factor L of Σ = L·Lᵀ
 dist::MultivariateNormal::new_with(mean, cov, precision: MvnPrecision) // and from_cholesky_with; Auto (default): double-double solve where the condition number of Σ with variances scaled to 1 passes ≈ 1e3; F64: f64 path only
 
@@ -386,7 +386,7 @@ special::digamma(x: f64)   -> f64 // ψ(x)
 special::gamma_p(a: f64, x: f64) -> f64 // regularized lower incomplete gamma P(a, x)
 special::gamma_q(a: f64, x: f64) -> f64 // regularized upper incomplete gamma Q(a, x) = 1 − P(a, x)
 special::beta_reg(a: f64, b: f64, x: f64)     -> f64 // regularized incomplete beta I_x(a, b)
-special::inv_beta_reg(a: f64, b: f64, p: f64) -> f64 // the x with I_x(a, b) = p
+special::inv_beta_reg(a: f64, b: f64, p: f64) -> f64 // the x with I_x(a, b) = p, p in [0, 1]
 special::logsumexp(xs: &[f64]) -> f64 // ln Σ exp(xᵢ); −∞ for an empty slice
 special::logit(p: f64)     -> f64 // log-odds ln(p/(1 − p)), p in [0, 1]
 special::logistic(x: f64)  -> f64 // 1/(1 + e^(−x)), the inverse of logit
@@ -445,7 +445,7 @@ Accuracy is checked against reference values correct to about 1 ulp of f64, for 
 
 A row passes when its relative error is at most 1e-14. Up to 1e-12 it passes only with r ≤ 10, where r counts how many times larger the error is than that of a backward-stable algorithm, or as a speed exception, which the module tables list. A NaN, an error for a valid input, a hang and a wrong discrete quantile always fail. When the tables were measured, symmetries (bit for bit), complements (within 5 ulps), monotonicity and quantile round trips were checked too. The crate root docs give the full rule, the one for log-valued results included. A test whose p-value is an approximation has its measured error in its docs instead; the limits above do not apply to it.
 
-The `special`, `special::incomplete`, `dist::continuous`, `dist::discrete`, `dist::multivariate` and `htest` module docs carry the per-function tables. A fixed sample of the reference values, up to 2,000 per function spread evenly over its input regimes, is in `tests/fixtures/accuracy_*.json`, and `tests/accuracy.rs` replays it in `cargo test --features dist,bit-parity`. With the std float math the replay is ignored by default, because its last digits depend on the host; `cargo test --features dist --test accuracy -- --ignored` runs it.
+The `special`, `special::incomplete`, `dist::continuous`, `dist::discrete`, `dist::multivariate` and `htest` module docs carry the per-function tables. A fixed sample of the reference values, up to 2,000 per function spread evenly over its input regimes and without the exceptions those tables list, is in `tests/fixtures/accuracy_*.json`, and `tests/accuracy.rs` replays it in `cargo test --features dist,bit-parity`. With the std float math the replay is ignored by default, because its last digits depend on the host; `cargo test --features dist --test accuracy -- --ignored` runs it.
 
 The hypothesis tests, descriptives, density, transforms and linear algebra are checked against the oracle fixtures in `tests/fixtures/`, which `scripts/gen_oracle.py` makes. Most expected values come from mpmath at 60 decimal digits or from exact arithmetic, and SciPy and R, where they compute the quantity, are checked against them when a fixture is made (relative 1e-9 in most cases). The expected values of `Ols`, `Logistic` and `p_adjust_bh` come mainly from R, those of the linear algebra mainly from NumPy, SciPy and the NIST certified values. None of these is a dependency of the crate or of CI, which runs `cargo test` on the committed fixtures.
 

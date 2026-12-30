@@ -14,6 +14,7 @@ use crate::htest::steps::{exact_sum, from_first, max_abs, sums_fit, whole_steps}
 use crate::htest::tails::f_sf;
 use crate::math;
 use crate::{htest::perm, resample::draw_split};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// `(SSB, SSW)` of groups with moments `vars`, summed in slice order:
@@ -191,15 +192,18 @@ impl Groups {
         let mut end = alloc::vec![0usize; k];
         let mut buf = alloc::vec![0.0; n];
         let mut vars = alloc::vec![Variance::default(); k];
-        let given: Vec<f64> = (self.values.iter())
-            .map(|&x| libm::scalbn(x, self.scale_exp))
-            .collect();
-        let steps = whole_steps(&given).map(|mut k| {
+        let given: Cow<[f64]> = if self.scale_exp == 0 {
+            Cow::Borrowed(&self.values)
+        } else {
+            let back = |&x: &f64| libm::scalbn(x, self.scale_exp);
+            self.values.iter().map(back).collect()
+        };
+        let steps = whole_steps(given.iter()).map(|mut k| {
             from_first(&mut k);
             k
         });
         let whole = steps.is_some();
-        let values = steps.unwrap_or_else(|| self.values.clone());
+        let values = steps.map_or(Cow::Borrowed(&self.values[..]), Cow::Owned);
         let max = max_abs(&values);
         let whole = whole && sums_fit(n, max);
         let total = if whole { exact_sum(&values) } else { 0 };
@@ -221,7 +225,7 @@ impl Groups {
                     next += 1;
                 }
             }
-            for (&g, &x) in label.iter().zip(&values) {
+            for (&g, &x) in label.iter().zip(values.iter()) {
                 let r = rank[g];
                 buf[end[r]] = x;
                 end[r] += 1;

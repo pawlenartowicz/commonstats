@@ -13,12 +13,10 @@ use core::f64::consts::{PI, TAU};
 use core::iter::once;
 use core::ops::{Add, Sub};
 
-/// Midranks of `a` then `b` in the pooled sample, and the sizes of the groups of
-/// equal values in ascending order of value. A NaN in either sample gives NaN
-/// ranks at it and no sizes.
-pub(super) fn pooled_ranks(a: &[f64], b: &[f64]) -> (Vec<f64>, Vec<u32>) {
-    let pooled: Vec<f64> = a.iter().chain(b).copied().collect();
-    let ranks = rank(&pooled, Ties::Average).expect("a fitted sample is not empty");
+/// Midranks of the pooled sample, and the sizes of the groups of equal values in
+/// ascending order of value. A NaN gives a NaN rank at it and no sizes.
+pub(super) fn pooled_ranks(pooled: &[f64]) -> (Vec<f64>, Vec<u32>) {
+    let ranks = rank(pooled, Ties::Average).expect("a fitted sample is not empty");
     if pooled.iter().any(|x| x.is_nan()) {
         return (ranks, Vec::new());
     }
@@ -469,11 +467,14 @@ where
 
 /// p-value of the Mann–Whitney statistic `u` of A for `side`, with `sizes` the
 /// tie-group sizes of the pooled sample in ascending order of value; none means
-/// no ties. `tied_cdf` with ties, `wilcox_tail` without. NaN when every value is
-/// tied or `u` is NaN.
+/// no ties. `tied_cdf` with ties, `wilcox_tail` without. 1 when every value is
+/// tied, as U is then the same for every split; NaN for a NaN `u`.
 pub(super) fn rank_sum_p(u: f64, na: usize, nb: usize, sizes: &[u32], side: Sidedness) -> f64 {
-    if u.is_nan() || sizes.len() == 1 {
-        return f64::NAN;
+    if u.is_nan() {
+        return u;
+    }
+    if sizes.len() == 1 {
+        return 1.0;
     }
     let mn = na as f64 * nb as f64;
     let tied = sizes.iter().any(|&t| t > 1);
@@ -602,7 +603,7 @@ mod tests {
             .map(|m| {
                 let (a, b): (Vec<u32>, Vec<u32>) = (0..10).partition(|i| m >> i & 1 == 1);
                 let f = |v: Vec<u32>| v.into_iter().map(f64::from).collect::<Vec<_>>();
-                brunner_munzel(&pooled2(&f(a), &f(b)), &mut [0.0; 10]).stat
+                brunner_munzel(&pooled2(&f([a, b].concat()), 5), &mut [0.0; 10]).stat
             })
             .collect();
         for (side, count) in [

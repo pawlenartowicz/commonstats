@@ -16,6 +16,7 @@ use crate::htest::steps::{exact_sum, from_first, max_abs, sums_fit, whole_steps}
 use crate::htest::tails::t_p;
 use crate::math;
 use crate::{htest::perm, resample::draw_permutation};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// `1 − r²` below which it is summed from the residuals: `1 − r·r` carries the
@@ -314,7 +315,7 @@ impl Bivariate {
             _ => None,
         };
         let steps = |x: &[f64]| {
-            let mut k = whole_steps(x)?;
+            let mut k = whole_steps(x.iter())?;
             from_first(&mut k);
             sums_fit(n, max_abs(&k)).then_some(k)
         };
@@ -325,7 +326,10 @@ impl Bivariate {
             steps(&self.a).zip(steps(&self.b))
         };
         let sums = whole.as_ref().map(|(a, b)| exact_sum(a) * exact_sum(b));
-        let (x, y) = whole.unwrap_or_else(|| (self.a.clone(), self.b.clone()));
+        let (x, y): (Cow<[f64]>, Cow<[f64]>) = match whole {
+            Some((x, y)) => (x.into(), y.into()),
+            None => ((&self.a).into(), (&self.b).into()),
+        };
         let c = match sums {
             Some(_) => comoment_pairs(&x, &y).expect("two samples of one length n ≥ 3"),
             None => self.c.clone(),
@@ -337,6 +341,7 @@ impl Bivariate {
             if let Some(pairing) = &mut pairing {
                 return null.push(pairing.s(|i| idx[i] as usize), 0.0, || None);
             }
+            let y = &y[..];
             for (v, &i) in b.iter_mut().zip(&idx) {
                 *v = y[i as usize];
             }

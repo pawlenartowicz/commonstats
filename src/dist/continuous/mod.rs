@@ -174,9 +174,59 @@ fn ln_gamma_1p(s: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dist::Sampler;
     use crate::dist::draws::std_normal_draw;
+    use crate::dist::{ContinuousCdf, ContinuousDensity, Distribution, Sampler};
+    use crate::error::StatError;
     use crate::rng::CommonStatsRng;
+
+    #[test]
+    fn t_at_infinite_df_is_the_normal() {
+        let (t, n) = (
+            StudentT::new(f64::INFINITY).unwrap(),
+            Normal::new(0.0, 1.0).unwrap(),
+        );
+        let same = |a: f64, b: f64| assert_eq!(a.to_bits(), b.to_bits(), "{a:e} {b:e}");
+        for x in [0.0, 1e-300, 0.3, 5.0, 38.0, 1e200, f64::INFINITY] {
+            for x in [x, -x] {
+                same(t.density(x), n.density(x));
+                same(t.log_density(x), n.log_density(x));
+                same(t.cdf(x), n.cdf(x));
+                same(t.sf(x), n.sf(x));
+                same(t.ln_cdf(x), n.ln_cdf(x));
+                same(t.ln_sf(x), n.ln_sf(x));
+            }
+        }
+        assert!(t.cdf(f64::NAN).is_nan());
+        let range = StudentizedRange::new(2.0, f64::INFINITY).unwrap();
+        for p in [0.0, 1e-320, 1e-10, 0.2, 0.5, 0.9, 1.0] {
+            same(t.quantile(p).unwrap(), n.quantile(p).unwrap());
+            same(t.isf(p).unwrap(), n.isf(p).unwrap());
+            if p > 1e-300 && p < 0.25 {
+                // `range` with k = 2 is √2·|T|; past ½ it is solved on the cdf.
+                let want = core::f64::consts::SQRT_2 * n.isf(p).unwrap();
+                same(range.isf(2.0 * p).unwrap(), want);
+            }
+        }
+        let (mut a, mut b) = (CommonStatsRng::new(1, 1), CommonStatsRng::new(1, 1));
+        for _ in 0..1000 {
+            same(t.sample(&mut a), n.sample(&mut b));
+        }
+        assert_eq!((t.mean(), t.variance()), (Some(0.0), Some(1.0)));
+        assert_eq!((t.skewness(), t.kurtosis_excess()), (Some(0.0), Some(0.0)));
+        assert_eq!(t, t);
+    }
+
+    #[test]
+    fn a_bad_location_is_named_in_the_error() {
+        let nan = f64::NAN;
+        let named = |r: Result<(), StatError>, name: &str| match r {
+            Err(StatError::DomainError(m)) => assert!(m.contains(name), "{m}"),
+            r => panic!("{name}: {r:?}"),
+        };
+        named(Normal::new(nan, 1.0).map(|_| ()), "mean");
+        named(Cauchy::new(nan, 1.0).map(|_| ()), "loc");
+        named(LogNormal::new(nan, 1.0).map(|_| ()), "mu");
+    }
 
     #[test]
     fn draws_finite_where_only_the_offset_overflows() {

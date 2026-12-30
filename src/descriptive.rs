@@ -221,8 +221,9 @@ pub fn mean(xs: &[f64]) -> Result<f64, StatError> {
 }
 
 /// Two-pass variance of `xs` and the `k` of [`variance_scaled`].
-fn variance_of(xs: &[f64]) -> Result<(Variance, i32), StatError> {
-    need_two(xs)?;
+fn variance_of(xs: &[f64], ddof: Ddof) -> Result<(Variance, i32), StatError> {
+    need_one(xs)?;
+    need_n(ddof.min_n(), xs.len())?;
     Ok(variance_scaled(xs)) // two-pass override: whole vector in hand
 }
 /// Degrees-of-freedom convention for [`var`] / [`sd`]: the divisor is `n − ddof`.
@@ -237,6 +238,13 @@ pub enum Ddof {
     Population,
 }
 impl Ddof {
+    /// Fewest values with a positive divisor.
+    fn min_n(self) -> usize {
+        match self {
+            Ddof::Sample => 2,
+            Ddof::Population => 1,
+        }
+    }
     /// `ss / (n − ddof)`; NaN when `n − ddof` is not positive.
     pub(crate) fn divide(self, ss: f64, n: u64) -> f64 {
         let d = match self {
@@ -256,7 +264,7 @@ impl Ddof {
 ///
 /// # Errors
 /// [`StatError::EmptyInput`] if `xs` is empty;
-/// [`StatError::TooFewObservations`] for one value.
+/// [`StatError::TooFewObservations`] for one value under [`Ddof::Sample`].
 ///
 /// ```
 /// use commonstats::{var, Ddof};
@@ -265,7 +273,7 @@ impl Ddof {
 /// assert!((var(&xs, Ddof::Population).unwrap() - 4.0).abs() < 1e-13);
 /// ```
 pub fn var(xs: &[f64], ddof: Ddof) -> Result<f64, StatError> {
-    let (s, k) = variance_of(xs)?;
+    let (s, k) = variance_of(xs, ddof)?;
     Ok(libm::scalbn(s.var(ddof), 2 * k))
 }
 /// Standard deviation of `xs` under the chosen degrees-of-freedom convention
@@ -274,7 +282,7 @@ pub fn var(xs: &[f64], ddof: Ddof) -> Result<f64, StatError> {
 ///
 /// # Errors
 /// [`StatError::EmptyInput`] if `xs` is empty;
-/// [`StatError::TooFewObservations`] for one value.
+/// [`StatError::TooFewObservations`] for one value under [`Ddof::Sample`].
 ///
 /// ```
 /// use commonstats::{sd, Ddof};
@@ -282,7 +290,7 @@ pub fn var(xs: &[f64], ddof: Ddof) -> Result<f64, StatError> {
 /// assert!((s - (32.0_f64 / 7.0).sqrt()).abs() < 1e-13);
 /// ```
 pub fn sd(xs: &[f64], ddof: Ddof) -> Result<f64, StatError> {
-    let (s, k) = variance_of(xs)?;
+    let (s, k) = variance_of(xs, ddof)?;
     Ok(libm::scalbn(s.sd(ddof), k))
 }
 
@@ -333,23 +341,17 @@ pub fn kurtosis_excess(xs: &[f64]) -> Result<f64, StatError> {
     Ok(moments_scaled::<true>(xs).0.kurtosis_excess())
 }
 
-/// Errors for samples of different lengths or fewer than 2 pairs.
-fn check_pairs(a: &[f64], b: &[f64]) -> Result<(), StatError> {
+/// Errors for samples of different lengths or fewer than `needed` pairs.
+fn check_pairs(a: &[f64], b: &[f64], needed: usize) -> Result<(), StatError> {
     crate::linalg::check_len(a.len(), 1, b.len())?;
-    if a.len() < 2 {
-        return Err(StatError::TooFewObservations {
-            needed: 2,
-            got: a.len(),
-        });
-    }
-    Ok(())
+    need_n(needed, a.len())
 }
 
 /// Returns the co-moment of `a · 2^-ka`, `b · 2^-kb` and `(ka, kb)`; both are 0
 /// unless a spread left the accumulator's range with every value finite (NaN
 /// or ±∞ make the result NaN at any scale).
-fn comoment_of(a: &[f64], b: &[f64]) -> Result<(CoMoment, i32, i32), StatError> {
-    check_pairs(a, b)?;
+fn comoment_of(a: &[f64], b: &[f64], needed: usize) -> Result<(CoMoment, i32, i32), StatError> {
+    check_pairs(a, b, needed)?;
     let c = comoment_pairs(a, b)?;
     if c.in_range() {
         return Ok((c, 0, 0));
@@ -372,7 +374,8 @@ fn comoment_of(a: &[f64], b: &[f64]) -> Result<(CoMoment, i32, i32), StatError> 
 ///
 /// # Errors
 /// [`StatError::MismatchedLengths`] if lengths differ;
-/// [`StatError::TooFewObservations`] for fewer than 2 pairs.
+/// [`StatError::TooFewObservations`] for no pairs, and for one pair under
+/// [`Ddof::Sample`].
 ///
 /// ```
 /// use commonstats::{cov, Ddof};
@@ -381,7 +384,7 @@ fn comoment_of(a: &[f64], b: &[f64]) -> Result<(CoMoment, i32, i32), StatError> 
 /// assert!((cov(&a, &b, Ddof::Population).unwrap() - 4.0 / 3.0).abs() < 1e-13);
 /// ```
 pub fn cov(a: &[f64], b: &[f64], ddof: Ddof) -> Result<f64, StatError> {
-    let (c, ka, kb) = comoment_of(a, b)?;
+    let (c, ka, kb) = comoment_of(a, b, ddof.min_n())?;
     Ok(libm::scalbn(c.cov(ddof), ka + kb))
 }
 /// Pearson correlation r of paired `a`, `b`. Matches
@@ -400,7 +403,7 @@ pub fn cov(a: &[f64], b: &[f64], ddof: Ddof) -> Result<f64, StatError> {
 /// assert!((r - 0.8219949365267865).abs() < 1e-13);
 /// ```
 pub fn pearson(a: &[f64], b: &[f64]) -> Result<f64, StatError> {
-    Ok(comoment_of(a, b)?.0.pearson())
+    Ok(comoment_of(a, b, 2)?.0.pearson())
 }
 
 /// Spearman's rank correlation r_s of paired `a`, `b`: Pearson's r of the
@@ -443,7 +446,7 @@ pub fn spearman(a: &[f64], b: &[f64]) -> Result<f64, StatError> {
 /// assert_eq!(t, 0.6); // 8 concordant and 2 discordant pairs of 10
 /// ```
 pub fn kendall_tau(a: &[f64], b: &[f64]) -> Result<f64, StatError> {
-    check_pairs(a, b)?;
+    check_pairs(a, b, 2)?;
     Ok(Kendall::new(&midranks(a), &midranks(b)).tau())
 }
 
@@ -479,8 +482,8 @@ pub struct Describe {
 /// its own function ([`min`], [`median`], [`mean`], [`sd`], [`skewness`], …):
 /// every field but `n` is NaN if any value is NaN. The mean, sd, skewness and
 /// kurtosis equal those of their own functions bit for bit, except that an sd
-/// below about 1e-152 can differ in the last bit. For one value, where [`sd`],
-/// [`skewness`] and [`kurtosis_excess`] return an error, those three fields are
+/// below about 1e-152 can differ in the last bit. For one value, where the
+/// sample [`sd`], [`skewness`] and [`kurtosis_excess`] return an error, those three fields are
 /// NaN and the others are that value.
 ///
 /// # Errors
@@ -508,7 +511,7 @@ pub fn describe(xs: &[f64]) -> Result<Describe, StatError> {
             kurtosis_excess: nan,
         });
     }
-    let v = math::sorted_total(xs);
+    let v = math::sorted_total(xs.iter().copied());
     // On the unsorted data, so the mean, sd, skewness and kurtosis equal their
     // own functions bit for bit; the M2 of this pass is that of `sd`, which
     // rescales only at a smaller spread.
@@ -751,6 +754,15 @@ mod tests {
             var(&[1.0], Ddof::Sample),
             Err(crate::StatError::TooFewObservations { needed: 2, got: 1 })
         );
+    }
+    #[test]
+    fn population_spread_of_one_value_is_that_of_the_accumulators() {
+        let p = Ddof::Population;
+        assert_eq!(var(&[3.0], p), Ok(from_slice::<Variance>(&[3.0]).var(p)));
+        assert_eq!((var(&[3.0], p), sd(&[3.0], p)), (Ok(0.0), Ok(0.0)));
+        assert_eq!(cov(&[3.0], &[5.0], p), Ok(0.0));
+        assert!(var(&[f64::INFINITY], p).unwrap().is_nan());
+        assert!(cov(&[], &[], p).is_err() && cov(&[3.0], &[5.0], Ddof::Sample).is_err());
     }
     #[test]
     fn pearson_mismatch_errors() {

@@ -20,7 +20,7 @@ use crate::special::saddle::{beta_lambda, beta_saddle_dev};
 /// `a`, `b`: shape parameters, > 0. At a shape of 0 or ∞ the limit, for p in
 /// (0, 1): 0 for a = 0 or b = ∞, 1 for b = 0 or a = ∞, NaN at (0, 0) and
 /// (∞, ∞), where it depends on the path. NaN for a negative or NaN shape.
-/// `p`: probability; p ≤ 0 returns 0, p ≥ 1 returns 1. A root below half the smallest subnormal returns 0, and one
+/// `p`: probability; NaN outside \[0, 1\]; 0 returns 0, 1 returns 1. A root below half the smallest subnormal returns 0, and one
 /// between that and the smallest subnormal returns the smallest subnormal.
 ///
 /// Accuracy: see the table in `special`. The error is that of [`beta_reg`] (for
@@ -31,12 +31,12 @@ use crate::special::saddle::{beta_lambda, beta_saddle_dev};
 pub fn inv_beta_reg(a: f64, b: f64, p: f64) -> f64 {
     // Also taken for a NaN shape.
     if !(a > 0.0 && b > 0.0 && a <= f64::MAX && b <= f64::MAX) {
-        return if !(a >= 0.0 && b >= 0.0) || p.is_nan() {
+        return if !(a >= 0.0 && b >= 0.0) || !(0.0..=1.0).contains(&p) {
             f64::NAN
         } else if p > 0.0 && p < 1.0 {
             beta_step(a, b)
         } else {
-            p.clamp(0.0, 1.0)
+            p
         };
     }
     inv_beta_reg_with(NO_CONST, a, b, p)
@@ -54,7 +54,7 @@ pub fn inv_beta_reg(a: f64, b: f64, p: f64) -> f64 {
 /// subnormal, then a Newton step by `tail_newton` for a root well below the mean,
 /// by `subnormal_target_polish`, or by both.
 pub(crate) fn inv_beta_reg_with(k: BetaConst, a: f64, b: f64, p: f64) -> f64 {
-    if a.is_nan() || b.is_nan() || p.is_nan() {
+    if a.is_nan() || b.is_nan() || !(0.0..=1.0).contains(&p) {
         return f64::NAN;
     }
     if p <= 0.0 {
@@ -516,6 +516,13 @@ mod tests {
         assert!(inv_beta_reg(f64::NAN, 0.5, 0.5).is_nan());
         assert!(inv_beta_reg(0.5, f64::NAN, 0.5).is_nan());
         assert!(inv_beta_reg(0.5, 0.5, f64::NAN).is_nan());
+        for (a, b) in [(2.0, 3.0), (0.0, 3.0), (f64::INFINITY, 3.0)] {
+            assert!(inv_beta_reg(a, b, -5e-324).is_nan() && inv_beta_reg(a, b, 1.1).is_nan());
+            assert_eq!(
+                (inv_beta_reg(a, b, 0.0), inv_beta_reg(a, b, 1.0)),
+                (0.0, 1.0)
+            );
+        }
         assert!(super::inv_beta_reg_upper(NO_CONST, 0.5, 0.5, f64::NAN).is_nan());
     }
 

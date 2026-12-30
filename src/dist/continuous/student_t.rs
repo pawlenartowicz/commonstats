@@ -1,4 +1,5 @@
 use super::POLISH_TAIL_FROM;
+use super::normal::STANDARD;
 use crate::dd::{Dd, dd_add, dd_mul, ln_dd};
 use crate::dist::draws::{DIRECT_FROM, gamma_draw, ln_gamma_draw, std_normal_draw};
 use crate::dist::{Bound, ContinuousCdf, ContinuousDensity, Distribution, Sampler};
@@ -12,7 +13,8 @@ use crate::special::student;
 /// Student's t distribution with `df` degrees of freedom.
 ///
 /// Convention: standard (location 0, scale 1); [`ContinuousDensity::loc_scale`] gives the others. Mean defined for `df>1`,
-/// variance `df>2`, skewness `df>3`, excess kurtosis `df>4`. The cdf and sf take
+/// variance `df>2`, skewness `df>3`, excess kurtosis `df>4`. At `df = ∞` it is
+/// `Normal(0, 1)`, bit for bit. The cdf and sf take
 /// finite sums at whole `df ≤ 50` (even `df` for `|x| < 1e6`, odd `df > 1` for
 /// `|x| < 2`), elsewhere a series in `df/(df + x²)` or an expansion in `erfc`, and
 /// the incomplete beta for an extreme `df` or a tail below 1e-305; the quantile is
@@ -31,10 +33,10 @@ pub struct StudentT {
 }
 
 impl StudentT {
-    /// Construct `t(df)` with `df > 0`.
+    /// Construct `t(df)` with `df > 0`, `∞` included.
     ///
     /// # Errors
-    /// `DomainError` if `df` is non-finite or below `f64::MIN_POSITIVE` (subnormal, zero or negative).
+    /// `DomainError` if `df` is NaN or below `f64::MIN_POSITIVE` (subnormal, zero or negative).
     ///
     /// ```
     /// use commonstats::dist::continuous::StudentT;
@@ -44,12 +46,16 @@ impl StudentT {
     /// assert!(StudentT::new(0.0).is_err());
     /// ```
     pub fn new(df: f64) -> Result<Self, StatError> {
-        if !positive_normal(df) {
+        if !positive_normal(df) && df != f64::INFINITY {
             return Err(StatError::DomainError(
-                "StudentT: df must be finite and ≥ f64::MIN_POSITIVE (normal)",
+                "StudentT: df must be ≥ f64::MIN_POSITIVE (df = ∞ allowed)",
             ));
         }
-        let c = student::density_at_0(df);
+        let c = if df == f64::INFINITY {
+            STANDARD.density(0.0)
+        } else {
+            student::density_at_0(df)
+        };
         Ok(StudentT {
             df,
             c,
@@ -69,7 +75,9 @@ impl Distribution for StudentT {
         if self.df > 1.0 { Some(0.0) } else { None }
     }
     fn variance(&self) -> Option<f64> {
-        if self.df > 2.0 {
+        if self.df == f64::INFINITY {
+            Some(1.0)
+        } else if self.df > 2.0 {
             Some(self.df / (self.df - 2.0))
         } else {
             None
@@ -92,6 +100,9 @@ impl ContinuousDensity for StudentT {
     /// `|ln f|·ε` relative rounding of the log, so the power `(1 + x²/df)^{−(df+1)/2}`
     /// is formed itself (`student::density_far`); below `ln f = −1e3` both are 0.
     fn density(&self, x: f64) -> f64 {
+        if self.df == f64::INFINITY {
+            return STANDARD.density(x);
+        }
         let l = self.log_density(x);
         if l < -21.0 && l > -1e3 {
             student::density_far(self.df, self.c, x)
@@ -100,6 +111,9 @@ impl ContinuousDensity for StudentT {
         }
     }
     fn log_density(&self, x: f64) -> f64 {
+        if self.df == f64::INFINITY {
+            return STANDARD.log_density(x);
+        }
         let df = self.df;
         // ln(1 + x²/df). Where `x²/df` overflows it is `2 ln|x| − ln df +
         // log1p(df/x²)`, and the last term is below 1e-308.
@@ -135,6 +149,9 @@ impl ContinuousCdf for StudentT {
     }
     /// The tail beyond `|x|` for `x ≥ 0`, `1 −` it below 0.
     fn sf(&self, x: f64) -> f64 {
+        if self.df == f64::INFINITY {
+            return STANDARD.sf(x);
+        }
         if x.is_nan() {
             return x;
         }
@@ -156,6 +173,9 @@ impl ContinuousCdf for StudentT {
         self.ln_side(x)
     }
     fn quantile(&self, p: f64) -> Result<f64, StatError> {
+        if self.df == f64::INFINITY {
+            return STANDARD.quantile(p);
+        }
         check_prob(p)?;
         if p == 0.0 {
             return Ok(f64::NEG_INFINITY);
@@ -172,6 +192,9 @@ impl ContinuousCdf for StudentT {
     }
     /// Symmetry: `isf(q) = −quantile(q)`, solved on the tail mass `q` directly.
     fn isf(&self, q: f64) -> Result<f64, StatError> {
+        if self.df == f64::INFINITY {
+            return STANDARD.isf(q);
+        }
         check_prob(q)?;
         if q == 0.0 {
             return Ok(f64::INFINITY);
@@ -300,6 +323,9 @@ impl StudentT {
     /// `ln P(X > x)`: the tail beyond `x` for `x ≥ 0`, its complement for
     /// `x < 0`.
     fn ln_side(&self, x: f64) -> f64 {
+        if self.df == f64::INFINITY {
+            return STANDARD.ln_sf(x);
+        }
         if x.is_nan() {
             return x;
         }
@@ -362,6 +388,9 @@ impl Sampler for StudentT {
     fn sample<R: RandomSource + ?Sized>(&self, rng: &mut R) -> f64 {
         let a = 0.5 * self.df;
         let z = std_normal_draw(rng);
+        if self.df == f64::INFINITY {
+            return z;
+        }
         if a >= DIRECT_FROM {
             z * math::sqrt(a / gamma_draw(a, rng))
         } else {

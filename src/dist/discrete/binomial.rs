@@ -15,7 +15,7 @@ use crate::special::student::powi;
 
 /// Binomial distribution `Binom(n, p)`.
 ///
-/// Convention: `n ≥ 1` trials, success prob `p ∈ [0, 1]`, support `{0..n}`.
+/// Convention: `n ≥ 0` trials, success prob `p ∈ [0, 1]`, support `{0..n}`.
 /// CDF `P(X ≤ k) = I_{1−p}(n−k, k+1)` (regularized incomplete beta), `sf` its
 /// complement `I_p(k+1, n−k)`, each evaluated directly; for `n ≤ 255` the
 /// smaller tail is the sum of the masses away from the mean. Matches
@@ -33,22 +33,22 @@ pub struct Binomial {
 }
 
 impl Binomial {
-    /// Construct with `n ≥ 1`, `p ∈ [0, 1]`.
+    /// Construct with `n ≥ 0`, `p ∈ [0, 1]`. At `n = 0` all mass is at 0.
     ///
     /// # Errors
-    /// `DomainError` if `n < 1`; `ProbabilityOutOfRange(p)` if `p ∉ [0, 1]`.
+    /// `DomainError` if `n < 0`; `ProbabilityOutOfRange(p)` if `p ∉ [0, 1]`.
     ///
     /// ```
     /// use commonstats::dist::discrete::Binomial;
     /// use commonstats::dist::DiscreteMass;
     /// let b = Binomial::new(10, 0.3).unwrap();
     /// assert!((b.mass(3) - 0.26682793200000005).abs() < 1e-12);
-    /// assert!(Binomial::new(0, 0.3).is_err());
+    /// assert!(Binomial::new(-1, 0.3).is_err());
     /// assert!(Binomial::new(10, 1.5).is_err());
     /// ```
     pub fn new(n: i64, p: f64) -> Result<Self, StatError> {
-        if n < 1 {
-            return Err(StatError::DomainError("Binomial: n must be ≥ 1"));
+        if n < 0 {
+            return Err(StatError::DomainError("Binomial: n must be ≥ 0"));
         }
         check_prob(p)?;
         Ok(Binomial { n, p })

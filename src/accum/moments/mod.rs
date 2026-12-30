@@ -280,6 +280,13 @@ impl Variance {
             spread_max,
         }
     }
+    /// The skewness of the values `xs` that [`Variance::two_pass`] gave `self`
+    /// for, without a second pass for the mean; the bits of `crate::skewness`.
+    /// `None` where that function rescales the data.
+    pub(crate) fn skewness_of(&self, xs: &[f64]) -> Option<f64> {
+        let m = Moments::second_pass::<false>(xs, (self.mean, self.mean_lo));
+        m.in_range().then(|| m.skewness())
+    }
     /// Folds `x` in; returns its deviations from the mean before and after it.
     #[inline]
     fn step(&mut self, x: f64) -> (f64, f64) {
@@ -450,9 +457,13 @@ impl Moments {
     /// deviations. The spread is the largest |d|; constant data gives zero
     /// moments and the value as mean.
     pub(crate) fn two_pass<const M4: bool>(xs: &[f64]) -> Self {
+        Self::second_pass::<M4>(xs, Sum::of(xs).mean_parts(xs.len() as f64))
+    }
+
+    /// [`Moments::two_pass`] once the mean x̄ + c is known.
+    fn second_pass<const M4: bool>(xs: &[f64], (mean, c): (f64, f64)) -> Self {
         let n = xs.len() as u64;
         let nf = n as f64;
-        let (mean, c) = Sum::of(xs).mean_parts(nf);
         let ([s2, s3, s4], spread_max) = dev_sums(xs, mean, |d| {
             let d2 = d * d;
             [d2, d2 * d, if M4 { d2 * d2 } else { 0.0 }]

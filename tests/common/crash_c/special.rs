@@ -692,10 +692,10 @@ pub(super) fn special_incbeta(c: &mut Ctx) {
             || format!("inv_beta_reg(2.0, 3.0, {})", lit(p)),
             || inv_beta_reg(2.0, 3.0, p),
             move |&v| {
-                if p <= 0.0 {
-                    (v != 0.0).then(|| format!("{} (documented 0 for p <= 0)", lit(v)))
-                } else if p >= 1.0 {
-                    (v != 1.0).then(|| format!("{} (documented 1 for p >= 1)", lit(v)))
+                if !(0.0..=1.0).contains(&p) {
+                    (!v.is_nan()).then(|| format!("{} (documented NaN outside [0, 1])", lit(v)))
+                } else if p == 0.0 || p == 1.0 {
+                    (v != p).then(|| format!("{} (documented {p})", lit(v)))
                 } else {
                     None
                 }

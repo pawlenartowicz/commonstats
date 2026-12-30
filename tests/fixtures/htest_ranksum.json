@@ -711,7 +711,7 @@
 "side": "less",
 "u": 32.0,
 "tied": true,
-"p": null,
+"p": 1.0,
 "scipy_p": null,
 "r_p": 1
 },
@@ -739,7 +739,7 @@
 "side": "greater",
 "u": 32.0,
 "tied": true,
-"p": null,
+"p": 1.0,
 "scipy_p": null,
 "r_p": 1
 },
@@ -767,9 +767,9 @@
 "side": "two_sided",
 "u": 32.0,
 "tied": true,
-"p": null,
+"p": 1.0,
 "scipy_p": null,
-"r_p": null
+"r_p": 1
 },
 {
 "a": [

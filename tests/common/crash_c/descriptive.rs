@@ -134,6 +134,10 @@ pub(super) fn descriptive_fam(c: &mut Ctx) {
                         None
                     }
                 }
+                (Ok(p), Err(e), Ok(sp)) if x.len() == 1 && is_few(e) => {
+                    (nn.len() == 1 && x[0].is_finite() && (*p, *sp) != (0.0, 0.0))
+                        .then(|| format!("{} {} for one value", lit(*p), lit(*sp)))
+                }
                 (a, b, _) => {
                     (a.is_ok() != b.is_ok()).then(|| format!("Population {a:?} but Sample {b:?}"))
                 }

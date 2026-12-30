@@ -58,7 +58,7 @@ impl LogNormal {
     pub fn new(mu: f64, sigma: f64) -> Result<Self, StatError> {
         if !mu.is_finite() || !positive_normal(sigma) {
             return Err(StatError::DomainError(
-                "LogNormal: sigma must be finite and ≥ f64::MIN_POSITIVE (normal)",
+                "LogNormal: mu must be finite, sigma finite and ≥ f64::MIN_POSITIVE (normal)",
             ));
         }
         Ok(LogNormal { mu, sigma })

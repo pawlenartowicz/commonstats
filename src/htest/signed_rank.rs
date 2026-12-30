@@ -46,7 +46,8 @@ pub(super) struct SignedRanks {
     /// In the order of the data, with the sign of the difference: 0 for a zero
     /// difference, which keeps its place in the ranking.
     signed: Vec<f64>,
-    /// The ranks of the nonzero differences; none where a difference is NaN.
+    /// The ranks of the nonzero differences; none where a difference is NaN or
+    /// every one is zero.
     groups: Vec<Group>,
     /// 2W⁺ and 2(W⁺ + W⁻), NaN where a difference is NaN.
     twice_w: f64,
@@ -92,11 +93,8 @@ impl SignedRanks {
     }
 
     /// W⁺ − (W⁺ + W⁻)/2 with the signs of the differences multiplied by `signs`,
-    /// exact. NaN where `p` is.
+    /// exact. NaN where a difference is NaN.
     pub(super) fn flipped(&self, signs: &[f64]) -> f64 {
-        if self.groups.is_empty() {
-            return f64::NAN;
-        }
         dot(signs, &self.signed) / 4.0
     }
 
@@ -109,10 +107,14 @@ impl SignedRanks {
         (2.0 * self.twice_w - self.total) / self.total
     }
 
-    /// NaN where a difference is NaN or every one is zero.
+    /// NaN where a difference is NaN; 1 where every one is zero, as W⁺ is then 0
+    /// for every choice of signs.
     pub(super) fn p(&self, side: Sidedness) -> f64 {
-        if self.groups.is_empty() {
+        if self.twice_w.is_nan() {
             return f64::NAN;
+        }
+        if self.groups.is_empty() {
+            return 1.0;
         }
         let (w, total) = (self.twice_w as u64, self.total as u64);
         // Turning every sign round swaps W⁺ and W⁻.

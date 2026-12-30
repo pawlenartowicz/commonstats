@@ -12,8 +12,8 @@ const MAX_STEPS: [f64; 2] = [math::pow2(43), math::pow2(20)];
 /// then `d` in 0..=15 where every value is the f64 nearest a whole number of
 /// steps, or the nearest f32 when every value is an f32. `m` covers means of a
 /// few items. `None` when nothing fits: logs, residuals, NaN, ±∞.
-pub(super) fn whole_steps(x: &[f64]) -> Option<Vec<f64>> {
-    let single = x.iter().all(|&v| f64::from(v as f32) == v);
+pub(super) fn whole_steps<'a>(x: impl Iterator<Item = &'a f64> + Clone) -> Option<Vec<f64>> {
+    let single = x.clone().all(|&v| f64::from(v as f32) == v);
     for (narrow, max) in [false, true].into_iter().zip(MAX_STEPS) {
         if narrow && !single {
             break;
@@ -31,8 +31,8 @@ pub(super) fn whole_steps(x: &[f64]) -> Option<Vec<f64>> {
                     };
                     math::fabs(k) < max && back == v
                 };
-                if x.iter().all(fits) {
-                    return Some(x.iter().map(|v| math::round(v * q)).collect());
+                if x.clone().all(fits) {
+                    return Some(x.map(|v| math::round(v * q)).collect());
                 }
                 q *= 10.0;
             }
@@ -95,7 +95,7 @@ mod tests {
             // 2⁴³ and more steps.
             (vec![1e13, 1.0], None),
         ] {
-            assert_eq!(whole_steps(&x), k, "{x:?}");
+            assert_eq!(whole_steps(x.iter()), k, "{x:?}");
         }
     }
 }

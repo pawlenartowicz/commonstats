@@ -253,7 +253,8 @@ impl OneSample {
             return Err(no_scheme());
         }
         let x = self.given();
-        if x.iter().any(|v| v.is_nan()) {
+        // A NaN value always makes the mean NaN; ±∞ can too.
+        if self.s.mean().is_nan() && x.iter().any(|v| v.is_nan()) {
             return Ok(analytic(f64::NAN, None, None, f64::NAN, side));
         }
         test(&x)
@@ -274,7 +275,7 @@ impl OneSample {
     /// every sample size given the ranks: each value is above or below `mu0` with
     /// probability ½. Two-sided, it is twice the smaller tail, at most 1. ±inf
     /// counts as the largest rank. A NaN difference makes the statistic and p
-    /// NaN; where every value equals `mu0`, W⁺ is 0 and p NaN.
+    /// NaN; where every value equals `mu0`, W⁺ is 0 and p 1.
     ///
     /// Ties are those of the exact differences where the data have a decimal
     /// step: 0.3 − 0.1 ties with 0.2.
@@ -447,7 +448,12 @@ impl OneSample {
                     if n < 8 {
                         return Err(StatError::TooFewObservations { needed: 8, got: n });
                     }
-                    let z = skew_z(crate::skewness(x)?, n as f64);
+                    let unscaled = self.scale_exp == 0;
+                    let g1 = match unscaled.then(|| self.s.skewness_of(x)).flatten() {
+                        Some(g1) => g1,
+                        None => crate::skewness(x)?,
+                    };
+                    let z = skew_z(g1, n as f64);
                     Ok(analytic(z, None, None, normal_p(z, side), side))
                 });
             }
@@ -493,9 +499,8 @@ impl OneSample {
     fn whole_differences(&self, mu0: f64) -> Option<Vec<f64>> {
         let (x, pair) = self.parts();
         let n = x.len();
-        let mut v = if pair.is_empty() { x } else { pair }.to_vec();
-        v.push(mu0);
-        let mut k = whole_steps(&v)?;
+        let given = if pair.is_empty() { x } else { pair };
+        let mut k = whole_steps(given.iter().chain([&mu0]))?;
         let mu0 = k.pop()?;
         let (x, b) = k.split_at_mut(n);
         x.iter_mut().for_each(|x| *x -= mu0);
@@ -703,14 +708,27 @@ fn ks_test(
 ) -> Result<TestResult, StatError> {
     let (n, nf) = (x.len(), x.len() as f64);
     let (mut dp, mut dm) = (0.0f64, 0.0f64);
-    for (i, x) in math::sorted_total(x).into_iter().enumerate() {
+    // i/n, the share of the values before this one.
+    let mut before = 0.0;
+    for (i, x) in math::sorted_total(x.iter().copied())
+        .into_iter()
+        .enumerate()
+    {
         let f = dist.cdf(x);
         // f64::max would skip a NaN cdf.
         if f.is_nan() {
             return Ok(analytic(f64::NAN, None, None, f64::NAN, side));
         }
-        dp = dp.max((i + 1) as f64 / nf - f);
-        dm = dm.max(f - i as f64 / nf);
+        let upto = (i + 1) as f64 / nf;
+        // `f64::max` would add a NaN test to every value.
+        let (above, below) = (upto - f, f - before);
+        if above > dp {
+            dp = above;
+        }
+        if below > dm {
+            dm = below;
+        }
+        before = upto;
     }
     let (d, p) = match side {
         Sidedness::Greater => (dp, smirnov_sf(n, dp)),

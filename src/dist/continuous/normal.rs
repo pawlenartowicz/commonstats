@@ -16,6 +16,9 @@ pub struct Normal {
     pub(super) sd: f64,
 }
 
+/// `N(0, 1)`.
+pub(super) const STANDARD: Normal = Normal { mean: 0.0, sd: 1.0 };
+
 impl Normal {
     /// Construct `N(mean, sd)`.
     ///
@@ -37,7 +40,7 @@ impl Normal {
     pub fn new(mean: f64, sd: f64) -> Result<Self, StatError> {
         if !mean.is_finite() || !positive_normal(sd) {
             return Err(StatError::DomainError(
-                "Normal: sd must be finite and ≥ f64::MIN_POSITIVE (normal)",
+                "Normal: mean must be finite, sd finite and ≥ f64::MIN_POSITIVE (normal)",
             ));
         }
         Ok(Normal { mean, sd })

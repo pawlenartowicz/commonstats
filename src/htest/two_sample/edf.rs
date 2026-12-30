@@ -4,29 +4,36 @@ use super::{TwoSample, mark_a};
 use crate::Sidedness;
 use crate::error::StatError;
 use crate::htest::ad::{ad2_sf, ad2_stat};
-use crate::htest::ks::{ks2_merged, ks2_stat, pooled2, smirnov2_sf};
+use crate::htest::ks::{Pooled2, ks2_merged, ks2_stat, smirnov2_sf};
 use crate::htest::perm::{self, Null};
 use crate::htest::result::{Method, TestResult, analytic, two_sided_only};
 
 impl TwoSample {
     pub(super) fn ks_test(&self, side: Sidedness, method: Method) -> Result<TestResult, StatError> {
-        let (a, b) = (&self.a, &self.b);
-        let nan = a.iter().chain(b).any(|x| x.is_nan());
-        let (dmn, p) = ks2_merged(a, b, side);
-        let mn = (p.m * p.n) as f64;
-        let d = if nan { f64::NAN } else { dmn as f64 / mn };
+        let nan = self.any_nan();
+        let d = |dmn: u64, p: &Pooled2| {
+            if nan {
+                f64::NAN
+            } else {
+                dmn as f64 / (p.m * p.n) as f64
+            }
+        };
         match method {
             Method::Analytic => {
+                let (a, b) = self.parts();
+                let (dmn, p) = ks2_merged(a, b, side);
                 let pv = if nan {
                     f64::NAN
                 } else {
                     smirnov2_sf(&p, dmn, side)
                 };
-                Ok(analytic(d, None, None, pv, side))
+                Ok(analytic(d(dmn, &p), None, None, pv, side))
             }
             Method::Permutation { n_perm, seed } => {
-                perm::check(n_perm, (a.len() + b.len()) as u64)?;
-                let stat = self.ks_shuffle_stat(side, seed);
+                perm::check(n_perm, self.pooled.len() as u64)?;
+                let p = self.pooled_order();
+                let d = d(ks2_stat(&p, side), &p);
+                let stat = self.ks_shuffle_stat(p, side, seed);
                 // The side's own statistic is the one tested upward.
                 let mut r = perm::result(d, None, None, Sidedness::Greater, n_perm, false, stat)?;
                 r.side = side;
@@ -37,9 +44,8 @@ impl TwoSample {
 
     pub(super) fn ad_test(&self, side: Sidedness, method: Method) -> Result<TestResult, StatError> {
         two_sided_only(side)?;
-        let (a, b) = (&self.a, &self.b);
-        let nan = a.iter().chain(b).any(|x| x.is_nan());
-        let p = pooled2(a, b);
+        let nan = self.any_nan();
+        let p = self.pooled_order();
         let a2 = if nan { f64::NAN } else { ad2_stat(&p) };
         match method {
             Method::Analytic => {
@@ -47,8 +53,8 @@ impl TwoSample {
                 Ok(analytic(a2, None, None, pv, side))
             }
             Method::Permutation { n_perm, seed } => {
-                perm::check(n_perm, (a.len() + b.len()) as u64)?;
-                let stat = self.ad_shuffle_stat(seed);
+                perm::check(n_perm, self.pooled.len() as u64)?;
+                let stat = self.ad_shuffle_stat(p, seed);
                 perm::result(a2, None, None, side, n_perm, false, stat)
             }
         }
@@ -60,14 +66,12 @@ impl TwoSample {
     /// statistic bit for bit; NaN data gives NaN on every draw.
     pub(in crate::htest) fn ks_shuffle_stat(
         &self,
+        mut p: Pooled2,
         side: Sidedness,
         seed: u64,
-    ) -> impl FnMut(u64, &mut Null) + '_ {
-        let (a, b) = (&self.a, &self.b);
-        let nan = a.iter().chain(b).any(|x| x.is_nan());
-        let mut p = pooled2(a, b);
-        let na = a.len();
-        let n = na + b.len();
+    ) -> impl FnMut(u64, &mut Null) + use<> {
+        let nan = self.any_nan();
+        let (na, n) = (p.m as usize, self.pooled.len());
         let mn = (p.m * p.n) as f64;
         let mut idx = alloc::vec![0u32; n];
         let mut in_a = alloc::vec![false; n];
@@ -88,12 +92,13 @@ impl TwoSample {
     /// bit; NaN data gives NaN on every draw. Splits with the same A² on paper tie:
     /// the terms of the G tie groups and their sum round by at most
     /// `(G + 8)·ε·A²`.
-    pub(in crate::htest) fn ad_shuffle_stat(&self, seed: u64) -> impl FnMut(u64, &mut Null) + '_ {
-        let (a, b) = (&self.a, &self.b);
-        let nan = a.iter().chain(b).any(|x| x.is_nan());
-        let mut p = pooled2(a, b);
-        let na = a.len();
-        let n = na + b.len();
+    pub(in crate::htest) fn ad_shuffle_stat(
+        &self,
+        mut p: Pooled2,
+        seed: u64,
+    ) -> impl FnMut(u64, &mut Null) + use<> {
+        let nan = self.any_nan();
+        let (na, n) = (p.m as usize, self.pooled.len());
         let groups = p.end.iter().filter(|&&end| end).count();
         let share = (groups + 8) as f64 * f64::EPSILON;
         let mut idx = alloc::vec![0u32; n];

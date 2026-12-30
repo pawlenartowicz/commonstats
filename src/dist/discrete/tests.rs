@@ -1,5 +1,5 @@
 use super::*;
-use crate::dist::{Bound, DiscreteMass, Distribution};
+use crate::dist::{Bound, DiscreteMass, DiscreteSampler, Distribution};
 use crate::rng::CommonStatsRng;
 use crate::rng::hypergeometric::{hyper_invert, hyper_mode};
 use crate::special::masses::hyper_inv_mass;
@@ -426,4 +426,35 @@ fn discrete_quantile_few_cdf_calls() {
         15
     );
     assert!(c.1.get() <= 4, "{} cdf calls", c.1.get());
+}
+
+/// The limits with all mass at 0.
+#[test]
+fn point_mass_at_zero() {
+    fn check<D: DiscreteMass + DiscreteCdf + DiscreteSampler>(d: D) {
+        assert_eq!(
+            (d.mass(0), d.log_mass(0).to_bits()),
+            (1.0, 0.0f64.to_bits())
+        );
+        assert_eq!((d.cdf(-1), d.sf(-1)), (0.0, 1.0));
+        for k in [1, 2, 300, i64::MAX] {
+            assert_eq!((d.mass(k), d.log_mass(k)), (0.0, f64::NEG_INFINITY), "{k}");
+        }
+        for k in [0, 1, 300, i64::MAX] {
+            assert_eq!((d.cdf(k), d.sf(k)), (1.0, 0.0), "{k}");
+        }
+        for p in [0.0, 1e-310, 0.3, 0.7, 1.0] {
+            assert_eq!(d.quantile(p), Ok(0), "{p}");
+        }
+        let zero = Some(0.0);
+        assert_eq!((d.mean(), d.variance(), d.sd()), (zero, zero, zero));
+        assert_eq!((d.skewness(), d.kurtosis_excess()), (None, None));
+        let mut rng = CommonStatsRng::new(1, 1);
+        assert!((0..20).all(|_| d.sample(&mut rng) == 0));
+    }
+    check(Binomial::new(0, 0.3).unwrap());
+    check(Poisson::new(0.0).unwrap());
+    check(NegBinomial::new(5.0, 1.0).unwrap());
+    check(NegBinomial::new(1.0, 1.0).unwrap());
+    check(NegBinomial::from_mean_size(0.0, 2.5).unwrap());
 }

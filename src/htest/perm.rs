@@ -323,9 +323,9 @@ mod tests {
             an,
         )?;
         rs.statistic -= (a.len() * b.len()) as f64 / 2.0;
-        checks.push((first(two.rank_shuffle_stat(1)), rs));
+        checks.push((first(two.rank_shuffle_stat(&two.pooled_ranks().0, 1)), rs));
         checks.push((
-            first(two.bm_shuffle_stat(1)),
+            first(two.bm_shuffle_stat(two.pooled_order(), 1)),
             two.test(
                 TwoSampleH::Rank {
                     method: RankMethod::BrunnerMunzel,
@@ -335,11 +335,11 @@ mod tests {
             )?,
         ));
         checks.push((
-            first(two.ks_shuffle_stat(Sidedness::TwoSided, 1)),
+            first(two.ks_shuffle_stat(two.pooled_order(), Sidedness::TwoSided, 1)),
             two.test(TwoSampleH::KolmogorovSmirnov, Sidedness::TwoSided, an)?,
         ));
         checks.push((
-            first(two.ad_shuffle_stat(1)),
+            first(two.ad_shuffle_stat(two.pooled_order(), 1)),
             two.test(TwoSampleH::AndersonDarling, Sidedness::TwoSided, an)?,
         ));
         let groups = Groups::fit(&[&a[..3], &b, &a[3..]])?;

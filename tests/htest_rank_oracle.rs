@@ -37,8 +37,7 @@ struct Row {
     b: Vec<f64>,
     side: String,
     u: f64,
-    // The p is null where every value is tied.
-    p: Option<f64>,
+    p: f64,
 }
 
 #[derive(Deserialize)]
@@ -57,18 +56,15 @@ fn rank_sum_matches_r() {
         let label = format!("{}x{} {}", r.a.len(), r.b.len(), r.side);
         assert_eq!(t.statistic, r.u, "{label}"); // U is a half-integer, exact
         assert!(t.df.is_none());
-        match r.p {
-            Some(p) => assert_close(
-                &format!("ranksum p {label}"),
-                t.p_value,
-                p,
-                Tol {
-                    rel: 1e-13,
-                    abs: 0.0,
-                },
-            ),
-            None => assert!(t.p_value.is_nan(), "{label}"),
-        }
+        assert_close(
+            &format!("ranksum p {label}"),
+            t.p_value,
+            r.p,
+            Tol {
+                rel: 1e-13,
+                abs: 0.0,
+            },
+        );
     }
 }
 
@@ -190,8 +186,7 @@ fn rank_sum_all_tied() {
     let f = TwoSample::fit(&x, &x).unwrap();
     for s in [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided] {
         let t = f.test(MW, s, AN).unwrap();
-        assert_eq!(t.statistic, 32.0);
-        assert!(t.p_value.is_nan(), "{s:?}");
+        assert_eq!((t.statistic, t.p_value), (32.0, 1.0), "{s:?}");
     }
 }
 
@@ -341,7 +336,8 @@ fn brunner_munzel_separated() {
 
 /// `Auto` is the named test, field for field, and names it: Brunner–Munzel from
 /// 10 values in both groups, Mann–Whitney below and for separated groups, and
-/// Brunner–Munzel at every size under permutation.
+/// Brunner–Munzel at every size under permutation. Where every value is tied it is
+/// Mann–Whitney throughout.
 #[test]
 fn rank_auto_is_the_test_it_names() {
     let up = |n: u32, from: f64| -> Vec<f64> { (0..n).map(|i| f64::from(i) + from).collect() };
@@ -375,6 +371,18 @@ fn rank_auto_is_the_test_it_names() {
         let r = f.test(AUTO, Sidedness::TwoSided, AN).unwrap();
         assert_eq!(r.p_value, 2.0 / 2_704_156.0);
         assert!(is_mw(&f, AN) && !is_mw(&f, perm));
+        assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::Unsupported(_))));
+    }
+    for n in [2, 10] {
+        let f = TwoSample::fit(&vec![7.0; n], &vec![7.0; n]).unwrap();
+        for m in [AN, perm] {
+            assert!(is_mw(&f, m));
+            assert!(
+                SIDES
+                    .iter()
+                    .all(|&s| f.test(AUTO, s, m).unwrap().p_value == 1.0)
+            );
+        }
         assert!(matches!(f.ci(AUTO, 0.95), Err(StatError::Unsupported(_))));
     }
     // One shared value is not separation, and neither is a NaN.

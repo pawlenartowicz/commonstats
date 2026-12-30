@@ -227,7 +227,8 @@ pub trait DiscreteCdf: Distribution {
     /// # Errors
     /// `ProbabilityOutOfRange(p)` when `p ∉ [0, 1]`; `TooLarge` when the
     /// quantile exceeds `i64::MAX`: at `p = 1` on an unbounded support
-    /// (`Poisson`, `NegBinomial`, `Geometric` with success probability < 1),
+    /// (`Poisson` with rate > 0, `NegBinomial` and `Geometric` with success
+    /// probability < 1),
     /// where it is +∞, or at `p < 1` for parameters that put it that far out.
     fn quantile(&self, p: f64) -> Result<i64, StatError>;
 }

@@ -7,7 +7,7 @@
 
 **Everyday statistics, accurate over the whole f64 range: descriptives, classical tests, distributions, density, transforms and resampling.**
 
-Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. It avoids the usual inaccuracies at extreme values. Its speed usually matches or beats other packages. Built for WASM. See the [accuracy summary](accuracy_summary.md).
+Results of the distributions and special functions are usually correct to 15–16 significant digits and to at least 12. It avoids the usual inaccuracies at extreme values. Its speed usually matches or beats other packages. Built for WASM. See the [accuracy summary](accuracy_summary.md). The reference values for the distributions and special functions, and the code that computes them, are in [commonstats-ref](https://github.com/pawlenartowicz/commonstats-ref).
 
 ## Features
 
@@ -39,7 +39,7 @@ The [crate guide](Documentation/rust/README.md) lists which tests have a permuta
 
 ### Automatic method selection
 
-P-values of the rank, correlation, Kolmogorov–Smirnov and two-sample Anderson–Darling tests are exact where the computation is short and approximate elsewhere, with the error in the docs. For two groups, `RankMethod::Auto` uses Brunner–Munzel when both have at least 10 values and do not separate completely, otherwise Mann–Whitney. `TestResult::rank_method` names the test that ran. Either test can also be chosen by name.
+P-values of the rank, correlation, Kolmogorov–Smirnov and two-sample Anderson–Darling tests are exact where the computation is short and approximate elsewhere, with the error in the docs. For two groups, `RankMethod::Auto` uses Brunner–Munzel when both have at least 10 values, do not separate completely and are not all tied, otherwise Mann–Whitney. `TestResult::rank_method` names the test that ran. Either test can also be chosen by name.
 
 ## What's in it
 

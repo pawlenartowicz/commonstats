@@ -278,8 +278,10 @@ fn signed_rank_edges() {
 
     let perm = Method::Permutation { n_perm: 9, seed: 1 };
     for method in [AN, perm] {
-        let zero = test(&[0.0; 5], Sidedness::TwoSided, method);
-        assert!(zero.statistic == 0.0 && zero.p_value.is_nan());
+        for side in [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided] {
+            let zero = test(&[0.0; 5], side, method);
+            assert_eq!((zero.statistic, zero.p_value), (0.0, 1.0));
+        }
         let t = test(&[1.0, nan, 3.0], Sidedness::Less, method);
         assert!(t.statistic.is_nan() && t.p_value.is_nan());
         let pair = OneSample::fit_paired(&[inf, 1.0, 2.0], &[inf, 0.0, 0.0]).unwrap();

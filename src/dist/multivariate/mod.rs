@@ -1,8 +1,9 @@
 //! The multivariate normal distribution `N_p(μ, Σ)`.
 //!
 //! Matrices are column-major `p × p` slices, as in [`crate::linalg`]: entry
-//! `(i, j)` sits at index `j·p + i`. Only the lower triangle (`i ≥ j`) of a
-//! covariance or of a Cholesky factor is read; the upper triangle is ignored.
+//! `(i, j)` sits at index `j·p + i`. A covariance must be symmetric, and its
+//! lower triangle (`i ≥ j`) is the one used. Of a Cholesky factor only the lower
+//! triangle is read.
 //! The type factors the covariance once, `Σ = L·Lᵀ`
 //! ([`crate::linalg::cholesky`]), and every density goes through one forward
 //! substitution `z = L⁻¹(x − μ)`, in double-double where `Σ` is
@@ -27,7 +28,7 @@ use crate::dd::{
 use crate::dist::{LN_SQRT_2PI_DD, draws::std_normal_draw};
 use crate::error::StatError;
 use crate::linalg;
-use crate::math::{positive_normal, pow2};
+use crate::math::{self, positive_normal, pow2};
 use crate::rng::RandomSource;
 
 /// Multivariate normal distribution `N_p(μ, Σ)` with mean vector `μ`
@@ -254,6 +255,11 @@ fn dd_cholesky(full: &[f64], p: usize, d: &[f64]) -> Result<Vec<Dd>, StatError> 
     Ok(l)
 }
 
+/// Largest difference between the two triangles of a covariance, in units of
+/// `√(Σ_ii·Σ_jj)`, that counts as rounding. NumPy's `multivariate_normal` has the
+/// same default. A covariance computed as a product is off by a few ε.
+const SYMMETRY_TOL: f64 = 1e-8;
+
 /// `p` and `p²` after the shared checks of both constructors: `mean`
 /// non-empty and finite, `matrix.len() == p²`.
 fn check_shape(mean: &[f64], matrix: &[f64]) -> Result<(usize, usize), StatError> {
@@ -305,8 +311,9 @@ impl MultivariateNormal {
     /// # Parameters
     /// - `mean`: the mean vector `μ`, length `p ≥ 1`, finite entries.
     /// - `cov`: the covariance `Σ`, `p × p` column-major (length `p²`),
-    ///   positive definite. Only the lower triangle is read; [`Self::cov`]
-    ///   returns the symmetric matrix built from it.
+    ///   symmetric and positive definite. Differences between the triangles up
+    ///   to `1e-8·√(Σ_ii·Σ_jj)` are taken as rounding; [`Self::cov`] returns
+    ///   the symmetric matrix built from the lower one.
     ///
     /// Cost: O(p³) for the factorization, two `p²` buffers. Under
     /// [`MvnPrecision::Auto`] also an O(p²) condition estimate on a scaled
@@ -317,11 +324,10 @@ impl MultivariateNormal {
     /// - [`StatError::EmptyInput`] if `mean` is empty.
     /// - [`StatError::MismatchedLengths`] if `cov.len() != p²` (`a = p²`, or
     ///   `usize::MAX` where `p²` overflows).
-    /// - [`StatError::DomainError`] if an entry of `mean` is not finite, or a
+    /// - [`StatError::DomainError`] if an entry of `mean` is not finite, a
     ///   diagonal entry of `cov` is subnormal (above 0, below
-    ///   `f64::MIN_POSITIVE`).
-    /// - [`StatError::NonFinite`] if an entry of the lower triangle of `cov` is
-    ///   not finite.
+    ///   `f64::MIN_POSITIVE`), or `cov` is not symmetric.
+    /// - [`StatError::NonFinite`] if an entry of `cov` is not finite.
     /// - [`StatError::NotPositiveDefinite`] from [`linalg::cholesky`] if `cov`
     ///   is not positive definite in floating point, or, where the
     ///   double-double factor is built, if it finds a pivot at or below 0.
@@ -348,9 +354,9 @@ impl MultivariateNormal {
     /// As [`Self::new`].
     pub fn new_with(mean: &[f64], cov: &[f64], precision: MvnPrecision) -> Result<Self, StatError> {
         let (p, pp) = check_shape(mean, cov)?;
-        if (0..p).any(|j| cov[j * p + j..(j + 1) * p].iter().any(|v| !v.is_finite())) {
+        if cov.iter().any(|v| !v.is_finite()) {
             return Err(StatError::NonFinite(
-                "MultivariateNormal: cov must be finite in its lower triangle",
+                "MultivariateNormal: cov must be finite",
             ));
         }
         if (0..p).any(|j| {
@@ -371,6 +377,14 @@ impl MultivariateNormal {
         }
         let mut chol = full.clone();
         linalg::cholesky(&mut chol, p)?;
+        // After the factorization, so that every variance is above 0.
+        let sd: Vec<f64> = (0..p).map(|j| math::sqrt(full[j * p + j])).collect();
+        let apart = |i: usize, j: usize| math::fabs(cov[j * p + i] - cov[i * p + j]);
+        if (0..p).any(|j| (0..j).any(|i| apart(i, j) > SYMMETRY_TOL * (sd[i] * sd[j]))) {
+            return Err(StatError::DomainError(
+                "MultivariateNormal: cov must be symmetric",
+            ));
+        }
         let d = match precision {
             MvnPrecision::Auto => row_scales((0..p).map(|j| full[j * p + j]), 2),
             MvnPrecision::F64 => Vec::new(),

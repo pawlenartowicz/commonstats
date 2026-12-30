@@ -41,7 +41,7 @@ fn unit(v: f64, lo: f64, hi: f64) -> f64 {
 /// A² of `x` against `dist`; NaN where `dist` gives a NaN, `x` has none.
 pub(in crate::htest) fn known_stat(x: &[f64], dist: &dyn ContinuousCdf) -> f64 {
     a_squared(
-        x,
+        x.iter().copied(),
         |x| dist.cdf(x),
         |x| dist.sf(x),
         |x| dist.ln_cdf(x),
@@ -57,7 +57,7 @@ pub(in crate::htest) fn known_stat(x: &[f64], dist: &dyn ContinuousCdf) -> f64 {
 /// difference of two numbers of size n. The sum is compensated: a plain one
 /// loses 1e-14 relative at n = 200,000.
 fn a_squared(
-    x: &[f64],
+    x: impl ExactSizeIterator<Item = f64>,
     cdf: impl Fn(f64) -> f64,
     sf: impl Fn(f64) -> f64,
     ln_cdf: impl Fn(f64) -> f64,

@@ -16,7 +16,7 @@ use crate::htest::result::{
 use crate::htest::scale::{scale_down, scale_exp};
 use crate::htest::steps::whole_steps;
 use crate::htest::tails::{f_sf, t_p};
-use crate::linalg::{Qr, norm2, qr, sq_in_range, sum_sq};
+use crate::linalg::{Qr, norm2, qr, qr_owned, sq_in_range, sum_sq};
 use crate::math;
 use crate::{htest::perm, resample::draw_permutation};
 use alloc::vec::Vec;
@@ -81,7 +81,7 @@ pub struct Ols {
 
 /// `v` in whole numbers of its step, where it has one.
 fn in_steps(v: &[f64]) -> Vec<f64> {
-    whole_steps(v).unwrap_or_else(|| v.to_vec())
+    whole_steps(v.iter()).unwrap_or_else(|| v.to_vec())
 }
 
 impl Ols {
@@ -205,7 +205,7 @@ impl Ols {
     /// column sits at its tolerance edge.
     fn z_qr(&self, tested: &[usize]) -> Result<Qr, StatError> {
         let z: Vec<f64> = self.others(tested).flatten().copied().collect();
-        qr(&z, self.n(), self.coef.len() - tested.len())
+        qr_owned(z, self.n(), self.coef.len() - tested.len())
     }
 
     /// This fit with `y` and every column of `x` divided by the power of two
@@ -372,7 +372,8 @@ impl Ols {
         let df = self.df_resid;
         let p = self.coef.len();
         let z: Vec<f64> = self.others(tested).flat_map(in_steps).collect();
-        let qz = qr(&z, n, p - k)?;
+        let z_norm: Vec<f64> = z.chunks_exact(n).map(norm2).collect();
+        let qz = qr_owned(z, n, p - k)?;
         let mut e: Vec<f64> = tested.iter().flat_map(|&j| in_steps(self.col(j))).collect();
         let mut x_norm = Vec::with_capacity(k);
         for c in e.chunks_exact_mut(n) {
@@ -405,7 +406,6 @@ impl Ols {
         let mut col = alloc::vec![0.0; n];
         let mut ed = unit;
         let mut qr_r = alloc::vec![0.0; m];
-        let z_norm: Vec<f64> = z.chunks_exact(n).map(norm2).collect();
         let mut turn = alloc::vec![0.0; p];
         // The part of the rounding that no draw changes.
         let fixed = y_norm / math::sqrt(rr) + qz.rinv_norm(&z_norm, &mut turn);

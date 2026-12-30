@@ -62,8 +62,24 @@ fn new_rejects_non_finite_cov() {
 }
 
 #[test]
-fn new_reads_lower_triangle() {
-    let m = MultivariateNormal::new(&[0.0, 0.0], &[4.0, 2.0, f64::NAN, 10.0]).unwrap();
+fn new_checks_symmetry() {
+    let new = |cov: &[f64]| MultivariateNormal::new(&[0.0, 0.0], cov);
+    assert!(matches!(
+        new(&[4.0, 2.0, f64::NAN, 10.0]),
+        Err(StatError::NonFinite(_))
+    ));
+    // The same matrix in other units of each coordinate.
+    for (a, b) in [(1.0, 1.0), (1e150, 1e-150), (1e150, 1e150)] {
+        let cov = |upper: f64| [a * a, 0.5 * a * b, upper * a * b, b * b];
+        assert!(new(&cov(0.5 + 1e-12)).is_ok(), "{a} {b}");
+        for upper in [0.2, 0.0, 0.5 + 1e-6] {
+            assert!(
+                matches!(new(&cov(upper)), Err(StatError::DomainError(_))),
+                "{a} {b}"
+            );
+        }
+    }
+    let m = new(&[4.0, 2.0, 2.0 + 1e-12, 10.0]).unwrap();
     assert_eq!(m.cov(), &[4.0, 2.0, 2.0, 10.0]);
     assert_eq!(m.cholesky(), &[2.0, 1.0, 0.0, 3.0]);
     assert_eq!(m.dim(), 2);

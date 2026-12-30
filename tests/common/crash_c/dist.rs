@@ -5,7 +5,7 @@ use super::*;
 // quantile at parameters up to `f64::MAX`.
 const NM: [f64; 6] = [0.0, -1e300, 1e300, 1e-300, f64::MIN, f64::MAX];
 const SC: [f64; 7] = [f64::MIN_POSITIVE, 1e-300, 1e-10, 1.0, 1e10, 1e300, f64::MAX];
-const TDF: [f64; 13] = [
+const TDF: [f64; 14] = [
     f64::MIN_POSITIVE,
     1e-300,
     1e-10,
@@ -19,6 +19,7 @@ const TDF: [f64; 13] = [
     1e10,
     1e300,
     f64::MAX,
+    INF,
 ];
 const CHI: [f64; 11] = [
     f64::MIN_POSITIVE,
@@ -122,7 +123,8 @@ const IGP: [f64; 9] = [
 const BP: [f64; 7] = [0.0, 5e-324, 1e-300, 0.3, 0.5, 1.0 - 1e-16, 1.0];
 const BN: [i64; 6] = [0, 1, 10, 1000, 1 << 31, 1 << 53];
 const BNP: [f64; 8] = [0.0, 5e-324, 1e-300, 1e-10, 0.3, 0.5, 1.0 - 1e-10, 1.0];
-const PL: [f64; 10] = [
+const PL: [f64; 11] = [
+    0.0,
     5e-324,
     1e-300,
     1e-10,
@@ -147,7 +149,7 @@ const NBR: [f64; 10] = [
     1e300,
     f64::MAX,
 ];
-const NBP: [f64; 5] = [f64::MIN_POSITIVE, 1e-300, 1e-10, 0.3, 1.0 - 1e-10];
+const NBP: [f64; 6] = [f64::MIN_POSITIVE, 1e-300, 1e-10, 0.3, 1.0 - 1e-10, 1.0];
 const HG: [(i64, i64, i64); 10] = [
     (10, 3, 4),
     (100, 50, 50),
@@ -862,19 +864,18 @@ pub(super) fn dist_lntails(c: &mut Ctx) {
                         .map(|d| (d.mean(), d.variance(), d.mass(0)))
                 },
                 move |r| {
-                    let valid = mu.is_finite() && size.is_finite() && mu > 0.0 && size > 0.0;
+                    let valid = mu.is_finite() && size.is_finite() && mu >= 0.0 && size > 0.0;
                     // documented: ProbabilityOutOfRange when mu/(mu + size) is below
-                    // MIN_POSITIVE or rounds to 1
+                    // MIN_POSITIVE at mu > 0 or rounds to 1
                     let pr = if (mu + size).is_finite() {
                         mu / (mu + size)
                     } else {
                         (0.5 * mu) / (0.5 * mu + 0.5 * size)
                     };
+                    let subnormal = mu > 0.0 && pr < f64::MIN_POSITIVE;
                     match r {
-                        Err(e) if valid && is_prob(e) && (pr < f64::MIN_POSITIVE || pr == 1.0) => {
-                            None
-                        }
-                        Ok(_) if pr < f64::MIN_POSITIVE => Some("Ok for a subnormal p".into()),
+                        Err(e) if valid && is_prob(e) && (subnormal || pr == 1.0) => None,
+                        Ok(_) if subnormal => Some("Ok for a subnormal p".into()),
                         Err(e) if valid => Some(format!("Err({e:?}) for valid parameters")),
                         Err(e) => (!is_domain(e)).then(|| format!("wrong error {e:?}")),
                         Ok(_) if !valid => Some("Ok for invalid parameters".into()),

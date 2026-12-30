@@ -36,22 +36,22 @@ pub struct Poisson {
 }
 
 impl Poisson {
-    /// Construct with `λ > 0`.
+    /// Construct with `λ ≥ 0`. At `λ = 0` all mass is at 0.
     ///
     /// # Errors
-    /// `DomainError` if `λ` is non-finite or `≤ 0`.
+    /// `DomainError` if `λ` is non-finite or `< 0`.
     ///
     /// ```
     /// use commonstats::dist::discrete::Poisson;
     /// use commonstats::dist::DiscreteMass;
     /// let p = Poisson::new(3.0).unwrap();
     /// assert!((p.mass(2) - 0.22404180765538775).abs() < 1e-12);
-    /// assert!(Poisson::new(0.0).is_err());
+    /// assert!(Poisson::new(-1.0).is_err());
     /// ```
     pub fn new(lambda: f64) -> Result<Self, StatError> {
-        if !lambda.is_finite() || lambda <= 0.0 {
+        if !lambda.is_finite() || lambda < 0.0 {
             return Err(StatError::DomainError(
-                "Poisson: lambda must be finite and > 0",
+                "Poisson: lambda must be finite and ≥ 0",
             ));
         }
         Ok(Poisson { lambda })
@@ -72,10 +72,10 @@ impl Distribution for Poisson {
         Some(self.lambda)
     }
     fn skewness(&self) -> Option<f64> {
-        Some(1.0 / math::sqrt(self.lambda))
+        (self.lambda > 0.0).then(|| 1.0 / math::sqrt(self.lambda))
     }
     fn kurtosis_excess(&self) -> Option<f64> {
-        Some(1.0 / self.lambda)
+        (self.lambda > 0.0).then(|| 1.0 / self.lambda)
     }
 }
 
@@ -92,6 +92,9 @@ impl DiscreteMass for Poisson {
         }
         if k == 0 {
             return math::exp(-self.lambda);
+        }
+        if self.lambda == 0.0 {
+            return 0.0;
         }
         if let Some(v) = poisson_direct(k, self.lambda) {
             return v;
@@ -110,7 +113,10 @@ impl DiscreteMass for Poisson {
             return f64::NEG_INFINITY;
         }
         if k == 0 {
-            return -self.lambda;
+            return 0.0 - self.lambda; // not −0 at λ = 0
+        }
+        if self.lambda == 0.0 {
+            return f64::NEG_INFINITY;
         }
         // Loader (2000): `−δ(k) − bd0(k, λ) − ½·ln(2πk)`, no term of
         // size λ·ln λ (see `ln_binom_saddle`); `E = −δ − bd0` as in `mass`.
@@ -157,13 +163,14 @@ impl DiscreteCdf for Poisson {
         pq_from_parts(m, e, lower).0
     }
     /// `TooLarge` at `p = 1` (the support is unbounded, so the quantile is
-    /// +∞), and where the quantile exceeds `i64::MAX`, e.g.
+    /// +∞; 0 at `λ = 0`), and where the quantile exceeds `i64::MAX`, e.g.
     /// `Poisson::new(1e19).quantile(0.5)`. About 2 `cdf` calls when the
     /// Cornish–Fisher start is right, `O(log distance)` otherwise (at most about 126).
     fn quantile(&self, p: f64) -> Result<i64, StatError> {
         let sd = math::sqrt(self.lambda);
         let guess = cornish_fisher_guess(self.lambda, sd, 1.0 / sd, p);
-        discrete_quantile(self, p, 0, None, guess, &|k| {
+        let hi = (self.lambda == 0.0).then_some(0);
+        discrete_quantile(self, p, 0, hi, guess, &|k| {
             let (m, e, lower) = poisson_tail_parts(k, self.lambda);
             subnormal_margin((m, e, !lower), p)
         })

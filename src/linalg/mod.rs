@@ -17,7 +17,7 @@ mod tridiag;
 
 pub use cholesky::{cholesky, solve_lower, solve_lower_t};
 pub use qr::{Qr, qr};
-pub(crate) use qr::{RANK_TOL, rank_norms};
+pub(crate) use qr::{RANK_TOL, qr_owned, rank_norms};
 pub use tridiag::{SymEig, tridiag_top_k};
 
 /// [`StatError::TooLarge`] if `rows·cols` overflows `usize`, else

@@ -23,9 +23,9 @@ fn signed_rank_checks(c: &mut Ctx, lab: &str, f: &OneSample, d: &[f64]) {
                 format!("{lab}.test({hl}, {}, {})", side_lit(s), meth_lit(m)),
                 || twice(|| f.test(h, s, m)),
                 move |r| match r {
-                    // No difference to rank: W⁺ is 0 and p is 0/0.
-                    (Ok(t), Ok(_)) if zero => (t.statistic != 0.0 || !t.p_value.is_nan())
-                        .then(|| format!("{t:?}, documented W⁺ = 0 and p NaN")),
+                    // W⁺ is 0 whatever the signs.
+                    (Ok(t), Ok(_)) if zero => (t.statistic != 0.0 || t.p_value != 1.0)
+                        .then(|| format!("{t:?}, documented W⁺ = 0 and p = 1")),
                     _ if nan => tr_chk(r, Exp::OkNan { df: false }),
                     _ => tr_chk(r, Exp::Ok),
                 },
@@ -499,15 +499,15 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
         let auto = method == RankMethod::Auto;
         for m in [Method::Analytic, PERM20] {
             let analytic = m == Method::Analytic;
-            let mw =
-                method == RankMethod::MannWhitney || auto && (one || analytic && (small || apart));
+            let mw = method == RankMethod::MannWhitney
+                || auto && (one || tied || analytic && (small || apart));
             let ran = if mw {
                 RankMethod::MannWhitney
             } else {
                 RankMethod::BrunnerMunzel
             };
-            // Mann–Whitney has a statistic and no p for tied data; Brunner–Munzel is ±∞
-            // without df for separated data, and then without an analytic p.
+            // Brunner–Munzel is ±∞ without df for separated data, and then without an
+            // analytic p.
             let exp = match (nan, mw) {
                 (_, false) if one => Exp::Err(is_few),
                 (true, _) => Exp::OkNan { df: !mw },
@@ -516,7 +516,7 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
                 _ if apart => Exp::OkDfNan,
                 _ => Exp::Ok,
             };
-            let no_p = analytic && !nan && if mw { tied } else { apart };
+            let no_p = analytic && !nan && !mw && apart;
             for s in SIDES {
                 cl(
                     c,
@@ -526,14 +526,14 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
                         Ok(t) if t.rank_method != Some(ran) => {
                             Some(format!("ran {:?}, documented {ran:?}", t.rank_method))
                         }
-                        Ok(t) if no_p => (t.statistic.is_infinite() == mw || !t.p_value.is_nan())
+                        Ok(t) if no_p => (!t.statistic.is_infinite() || !t.p_value.is_nan())
                             .then(|| format!("{t:?}, documented without a p")),
                         _ => tr_chk(r, exp),
                     },
                 );
             }
         }
-        let no_ci = method == RankMethod::MannWhitney || auto && (small || apart);
+        let no_ci = method == RankMethod::MannWhitney || auto && (small || apart || tied);
         for l in LEVELS {
             cl(
                 c,

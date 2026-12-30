@@ -181,8 +181,8 @@ pub(crate) fn order_key(bits: i64) -> i64 {
 }
 
 /// `xs` in the order of `total_cmp`, sorted as integers, which takes about 2/3 of the time.
-pub(crate) fn sorted_total(xs: &[f64]) -> Vec<f64> {
-    let mut keys: Vec<i64> = xs.iter().map(|x| order_key(x.to_bits() as i64)).collect();
+pub(crate) fn sorted_total(xs: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut keys: Vec<i64> = xs.map(|x| order_key(x.to_bits() as i64)).collect();
     keys.sort_unstable();
     let back = |k| f64::from_bits(order_key(k) as u64);
     keys.into_iter().map(back).collect()
@@ -205,7 +205,7 @@ mod tests {
             3.0
         ];
         v.extend(v.clone().iter().map(|x: &f64| -x));
-        let got = sorted_total(&v);
+        let got = sorted_total(v.iter().copied());
         v.sort_by(f64::total_cmp);
         assert!(got.iter().zip(&v).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(got.len(), v.len());

@@ -8,16 +8,14 @@ use crate::descriptive::Ddof;
 use crate::math;
 use crate::special::elementary::ln_norm_upper;
 use crate::special::erfc;
-use alloc::vec::Vec;
 
 /// A² of `x`, whose moments are `s`, against the normal distribution with the
 /// mean and the n − 1 sd of `x`; NaN for ±∞ or NaN in `x` and without spread.
 pub(in crate::htest) fn normality_stat(x: &[f64], s: &Variance) -> f64 {
     let sd = s.sd(Ddof::Sample);
-    let z: Vec<f64> = x.iter().map(|&x| -s.mean_minus(x, 0.0) / sd).collect();
     let upper = |z: f64| 0.5 * erfc(z / core::f64::consts::SQRT_2);
     a_squared(
-        &z,
+        x.iter().map(|&x| -s.mean_minus(x, 0.0) / sd),
         |z| upper(-z),
         upper,
         |z| ln_norm_upper(-z),
