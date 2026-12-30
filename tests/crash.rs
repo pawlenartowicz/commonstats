@@ -1,7 +1,7 @@
 //! Crash tests B and C: every public function swept over hard inputs, each call
-//! in a child process with a hang budget and a memory limit (see
-//! `common/crash_harness.rs`). The run fails on a record that `KNOWN` does not
-//! list and on a `KNOWN` entry that matches no record.
+//! in a child process with a hang budget and a memory limit, or all in one
+//! process on wasm32 (see `common/crash_harness.rs`). The run fails on a record
+//! that `KNOWN` does not list and on a `KNOWN` entry that matches no record.
 //!
 //! Arguments: `--only a,b` runs only the named families; `--ignored` runs only
 //! the `SLOW` families, `--include-ignored` runs all. Other arguments are

@@ -258,9 +258,7 @@ fn p_values_are_uniform_under_h0() {
             &omnibus,
             |r| r.multinomial(300, &probs),
             |o, s| {
-                let h = CountsH::Gof {
-                    expected: &expected,
-                };
+                let h = CountsH::Expected(&expected);
                 Counts::fit(o).unwrap().test(h, s, AN).unwrap().p_value
             },
         ),
@@ -612,7 +610,9 @@ fn ks2_null_calibrated() {
             |r| (r.normals(na, 0.0, 1.0), r.normals(nb, 0.0, 1.0)),
             |(a, b), s| {
                 let f = TwoSample::fit(a, b).unwrap();
-                f.test(TwoSampleH::Ks, s, AN).unwrap().p_value
+                f.test(TwoSampleH::KolmogorovSmirnov, s, AN)
+                    .unwrap()
+                    .p_value
             },
         );
         for (s, p) in SIDES.iter().zip(&ps) {
@@ -621,12 +621,41 @@ fn ks2_null_calibrated() {
     }
 }
 
+#[test]
+fn ad2_null_calibrated() {
+    // The grid, the limit law at two sizes, and the normal form with ties.
+    for (name, seed, na, nb, levels) in [
+        ("10 v 12", 47, 10, 12, false),
+        ("1001 v 1000", 48, 1001, 1000, false),
+        ("200 v 220", 49, 200, 220, false),
+        ("300 v 320, 5 levels", 50, 300, 320, true),
+    ] {
+        let sample = |r: &mut Rng, n| {
+            let mut x = r.normals(n, 0.0, 1.0);
+            if levels {
+                x.iter_mut().for_each(|v| *v = v.round().clamp(-2.0, 2.0));
+            }
+            x
+        };
+        let ps = batch(
+            seed,
+            &[Sidedness::TwoSided],
+            |r| (sample(r, na), sample(r, nb)),
+            |(a, b), s| {
+                let f = TwoSample::fit(a, b).unwrap();
+                f.test(TwoSampleH::AndersonDarling, s, AN).unwrap().p_value
+            },
+        );
+        check(&format!("ad2 {name}"), &ps[0], true);
+    }
+}
+
 #[cfg(feature = "dist")]
 #[test]
 fn ks1_null_calibrated() {
-    use commonstats::Gof;
-    use commonstats::GofH;
     use commonstats::KsExact;
+    use commonstats::OneSample;
+    use commonstats::OneSampleH;
     use commonstats::dist::continuous::Normal;
     let d = Normal::new(0.0, 1.0).unwrap();
     for (n, seed) in [(20, 26), (200, 27)] {
@@ -635,9 +664,9 @@ fn ks1_null_calibrated() {
             &SIDES,
             |r| r.normals(n, 0.0, 1.0),
             |x, s| {
-                let f = Gof::fit(x).unwrap();
+                let f = OneSample::fit(x).unwrap();
                 f.test(
-                    GofH::Ks {
+                    OneSampleH::KolmogorovSmirnov {
                         dist: &d,
                         exact: KsExact::Auto,
                     },
@@ -654,6 +683,43 @@ fn ks1_null_calibrated() {
     }
 }
 
+#[cfg(feature = "dist")]
+#[test]
+fn ad_null_calibrated() {
+    use commonstats::dist::continuous::Normal;
+    let d = Normal::new(0.0, 1.0).unwrap();
+    for (n, seed) in [(5, 40), (20, 41), (200, 42)] {
+        let ps = batch(
+            seed,
+            &[Sidedness::TwoSided],
+            |r| r.normals(n, 0.0, 1.0),
+            |x, s| {
+                let f = OneSample::fit(x).unwrap();
+                f.test(OneSampleH::AndersonDarling { dist: &d }, s, AN)
+                    .unwrap()
+                    .p_value
+            },
+        );
+        check(&format!("ad n={n}"), &ps[0], false);
+    }
+}
+
+#[test]
+fn normality_null_calibrated() {
+    for (n, seed) in [(3, 43), (8, 44), (20, 45), (200, 46)] {
+        let ps = batch(
+            seed,
+            &[Sidedness::TwoSided],
+            |r| r.normals(n, 3.0, 2.0),
+            |x, s| {
+                let f = OneSample::fit(x).unwrap();
+                f.test(OneSampleH::Normality, s, AN).unwrap().p_value
+            },
+        );
+        check(&format!("normality n={n}"), &ps[0], false);
+    }
+}
+
 #[test]
 fn skewtest_null_calibrated() {
     let ps = batch(
@@ -661,8 +727,10 @@ fn skewtest_null_calibrated() {
         &SIDES,
         |r| r.normals(50, 0.0, 1.0),
         |x, s| {
-            let f = commonstats::Gof::fit(x).unwrap();
-            f.test(commonstats::GofH::Skewness, s, AN).unwrap().p_value
+            let f = commonstats::OneSample::fit(x).unwrap();
+            f.test(commonstats::OneSampleH::Skewness, s, AN)
+                .unwrap()
+                .p_value
         },
     );
     for (s, p) in SIDES.iter().zip(&ps) {

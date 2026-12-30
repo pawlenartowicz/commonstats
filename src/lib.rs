@@ -30,7 +30,7 @@
 //!
 //! The functions in `special` and the `dist` types are checked against
 //! reference values correct to about 1 ulp of f64; `tests/accuracy.rs` replays
-//! a fixed sample of them on every test run. A row passes when its relative error, taken against at least 2⁻¹⁰²², is at
+//! a fixed sample of them with `bit-parity`. A row passes when its relative error, taken against at least 2⁻¹⁰²², is at
 //! most 1e-14, or at most 1e-12 with r ≤ 10 or as a speed exception, where r is
 //! the error in units of ε · max(K, |truth|, 2⁻¹⁰²²), ε = 2⁻⁵², and K is |truth|
 //! times the summed relative sensitivities to the inputs, leaving out shape
@@ -46,6 +46,9 @@
 //! r ≤ 10 or a speed exception when it is above 1e-14. An absolute error δ in
 //! ln f is a relative error δ in f, so the cap makes each log row as strict as
 //! its exp twin.
+//!
+//! A test whose p-value is an approximation has its measured error in its docs
+//! instead; the limits above do not apply to it.
 //!
 //! A NaN, an error for a valid input, a hang, and a wrong discrete quantile
 //! always fail. Symmetries must hold bit for bit and complements (`cdf` and
@@ -105,10 +108,10 @@ pub use descriptive::{
     pearson, quantile, range, sd, skewness, spearman, sum, var,
 };
 pub use htest::{
-    Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Gof, GofH,
-    Group, Groups, GroupsH, KsExact, Logistic, LogisticH, Method, Ols, OlsH, OneSample, OneSampleH,
-    PermInfo, Proportion, ProportionH, ProportionMethod, RankMethod, Table, TableH, TableMethod,
-    TestResult, TwoSample, TwoSampleH, VarAssumption, p_adjust_bh,
+    Bivariate, BivariateH, Ci, CorMethod, Counts, CountsH, EffectKind, EffectSize, Group, Groups,
+    GroupsH, KsExact, Logistic, LogisticH, Method, Ols, OlsH, OneSample, OneSampleH, PermInfo,
+    Proportion, ProportionH, ProportionMethod, RankMethod, Table, TableH, TableMethod, TestResult,
+    TwoSample, TwoSampleH, VarAssumption, p_adjust_bh,
 };
 
 #[cfg(test)]

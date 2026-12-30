@@ -236,13 +236,7 @@ fn chi2_matches_scipy() {
     let fx: Chi2Fix = load("chi2");
     let g = Counts::fit(&fx.gof_obs)
         .unwrap()
-        .test(
-            CountsH::Gof {
-                expected: &fx.gof_exp,
-            },
-            Sidedness::TwoSided,
-            AN,
-        )
+        .test(CountsH::Expected(&fx.gof_exp), Sidedness::TwoSided, AN)
         .unwrap();
     assert_close("gof χ²", g.statistic, fx.gof_chi2, STAT);
     assert_close("gof p", g.p_value, fx.gof_p, PVAL);
@@ -483,9 +477,7 @@ fn counts_validated() {
     }
     let c = Counts::fit(&[3.0, 4.0]).unwrap();
     for bad in [f64::NAN, -1.0, f64::INFINITY] {
-        let h = CountsH::Gof {
-            expected: &[bad, 1.0],
-        };
+        let h = CountsH::Expected(&[bad, 1.0]);
         assert!(matches!(
             c.test(h, Sidedness::TwoSided, AN),
             Err(StatError::DomainError(_))
@@ -501,13 +493,7 @@ fn counts_validated() {
 fn counts_zero_expected_is_infinite() {
     let c = Counts::fit(&[3.0, 4.0]).unwrap();
     let r = c
-        .test(
-            CountsH::Gof {
-                expected: &[0.0, 1.0],
-            },
-            Sidedness::TwoSided,
-            AN,
-        )
+        .test(CountsH::Expected(&[0.0, 1.0]), Sidedness::TwoSided, AN)
         .unwrap();
     assert_eq!(r.statistic, f64::INFINITY);
     assert_eq!(r.p_value, 0.0);
@@ -518,22 +504,10 @@ fn counts_zero_zero_category_is_dropped() {
     let full = Counts::fit(&[5.0, 0.0, 7.0]).unwrap();
     let red = Counts::fit(&[5.0, 7.0]).unwrap();
     let a = full
-        .test(
-            CountsH::Gof {
-                expected: &[1.0, 0.0, 1.0],
-            },
-            Sidedness::TwoSided,
-            AN,
-        )
+        .test(CountsH::Expected(&[1.0, 0.0, 1.0]), Sidedness::TwoSided, AN)
         .unwrap();
     let b = red
-        .test(
-            CountsH::Gof {
-                expected: &[1.0, 1.0],
-            },
-            Sidedness::TwoSided,
-            AN,
-        )
+        .test(CountsH::Expected(&[1.0, 1.0]), Sidedness::TwoSided, AN)
         .unwrap();
     assert_eq!(a.df, Some(1.0));
     assert_eq!(a.statistic, b.statistic);
@@ -541,26 +515,14 @@ fn counts_zero_zero_category_is_dropped() {
     // SciPy chisquare([5, 7], [6, 6]): statistic 1/3
     assert!((a.statistic - 1.0 / 3.0).abs() < 1e-15);
     let ea = full
-        .effect_size(
-            CountsH::Gof {
-                expected: &[1.0, 0.0, 1.0],
-            },
-            EffectKind::Default,
-        )
+        .effect_size(CountsH::Expected(&[1.0, 0.0, 1.0]), EffectKind::Default)
         .unwrap();
     let eb = red
-        .effect_size(
-            CountsH::Gof {
-                expected: &[1.0, 1.0],
-            },
-            EffectKind::Default,
-        )
+        .effect_size(CountsH::Expected(&[1.0, 1.0]), EffectKind::Default)
         .unwrap();
     assert_eq!(ea.value, eb.value);
     let one = Counts::fit(&[5.0, 0.0]).unwrap();
-    let h = CountsH::Gof {
-        expected: &[1.0, 0.0],
-    };
+    let h = CountsH::Expected(&[1.0, 0.0]);
     assert!(one.test(h, Sidedness::TwoSided, AN).is_err());
     assert!(one.effect_size(h, EffectKind::Default).is_err());
 }
@@ -612,7 +574,7 @@ fn table_out(t: &[Vec<f64>]) -> (f64, f64, f64) {
 
 fn counts_out(o: &[f64], e: &[f64]) -> (f64, f64, f64) {
     let f = Counts::fit(o).unwrap();
-    let h = CountsH::Gof { expected: e };
+    let h = CountsH::Expected(e);
     let r = f.test(h, Sidedness::TwoSided, AN).unwrap();
     let w = f.effect_size(h, EffectKind::Default).unwrap();
     (r.statistic, r.p_value, w.value)
@@ -662,13 +624,7 @@ fn chi2_count_scale() {
 
     let f = Counts::fit(&[1e308, 1e308]).unwrap();
     let r = f
-        .test(
-            CountsH::Gof {
-                expected: &[1., 1.],
-            },
-            Sidedness::TwoSided,
-            AN,
-        )
+        .test(CountsH::Expected(&[1., 1.]), Sidedness::TwoSided, AN)
         .unwrap();
     assert_eq!(r.statistic, 0.0);
 

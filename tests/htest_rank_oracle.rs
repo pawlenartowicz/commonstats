@@ -6,8 +6,8 @@
 use commonstats::error::StatError;
 use commonstats::resample::draw_permutation;
 use commonstats::{
-    EffectKind, Gof, GofH, Method, RankMethod, Sidedness, Table, TableH, TableMethod, TwoSample,
-    TwoSampleH, VarAssumption,
+    EffectKind, Method, OneSample, OneSampleH, RankMethod, Sidedness, Table, TableH, TableMethod,
+    TwoSample, TwoSampleH, VarAssumption,
 };
 use serde::Deserialize;
 
@@ -155,7 +155,7 @@ fn one_value_against_a_sample() {
             .into_iter()
             .enumerate()
         {
-            for (h, stat, p) in [(MW, u, mw[i]), (TwoSampleH::Ks, d[i], ks[i])] {
+            for (h, stat, p) in [(MW, u, mw[i]), (TwoSampleH::KolmogorovSmirnov, d[i], ks[i])] {
                 let label = format!("{x} {h:?} {side:?}");
                 let r = f.test(h, side, AN).unwrap();
                 assert_eq!(r.statistic, stat, "{label}");
@@ -383,7 +383,9 @@ fn rank_auto_is_the_test_it_names() {
     let mut a = up(12, 0.0);
     a[3] = f64::NAN;
     assert!(!is_mw(&TwoSample::fit(&a, &up(12, 12.0)).unwrap(), AN));
-    let ks = f.test(TwoSampleH::Ks, Sidedness::TwoSided, AN).unwrap();
+    let ks = f
+        .test(TwoSampleH::KolmogorovSmirnov, Sidedness::TwoSided, AN)
+        .unwrap();
     assert_eq!(ks.rank_method, None);
 }
 
@@ -500,7 +502,7 @@ fn ks2_matches_r() {
 fn ks2_check(a: &[f64], b: &[f64], s: &str, (d, p): (f64, f64), rel: f64) {
     let label = format!("ks2 {}x{} {s}", a.len(), b.len());
     let f = TwoSample::fit(a, b).unwrap();
-    let t = f.test(TwoSampleH::Ks, side(s), AN).unwrap();
+    let t = f.test(TwoSampleH::KolmogorovSmirnov, side(s), AN).unwrap();
     assert_eq!(t.statistic, d, "{label}"); // k/(m·n), rounded once
     assert!(t.df.is_none());
     assert_close(&label, t.p_value, p, Tol { rel, abs: 0.0 });
@@ -533,12 +535,12 @@ fn ks2_large_matches_r() {
 fn ks2_errors() {
     let f = TwoSample::fit(&[1.0, 2.0, 3.0], &[2.5, 4.0]).unwrap();
     assert!(matches!(
-        f.ci(TwoSampleH::Ks, 0.95),
+        f.ci(TwoSampleH::KolmogorovSmirnov, 0.95),
         Err(StatError::Unsupported(_))
     ));
     for kind in [EffectKind::Default, EffectKind::ProbSuperiority] {
         assert!(matches!(
-            f.effect_size(TwoSampleH::Ks, kind),
+            f.effect_size(TwoSampleH::KolmogorovSmirnov, kind),
             Err(StatError::Unsupported(_))
         ));
     }
@@ -548,10 +550,14 @@ fn ks2_errors() {
 #[test]
 fn ks2_compares_raw_values() {
     let f = TwoSample::fit(&[1e300, 2e300, 3e300], &[1e-300, 2e-300, 3e-300]).unwrap();
-    let t = f.test(TwoSampleH::Ks, Sidedness::Less, AN).unwrap();
+    let t = f
+        .test(TwoSampleH::KolmogorovSmirnov, Sidedness::Less, AN)
+        .unwrap();
     assert_eq!(t.statistic, 1.0);
     let f = TwoSample::fit(&[1.0, f64::NAN, 3.0], &[2.0, 4.0]).unwrap();
-    let t = f.test(TwoSampleH::Ks, Sidedness::TwoSided, AN).unwrap();
+    let t = f
+        .test(TwoSampleH::KolmogorovSmirnov, Sidedness::TwoSided, AN)
+        .unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
 }
 
@@ -581,9 +587,9 @@ fn skewtest_matches_scipy() {
     assert_eq!(fx.rows.len(), 39);
     for r in &fx.rows {
         let label = format!("n={} {}", r.x.len(), r.side);
-        let t = Gof::fit(&r.x)
+        let t = OneSample::fit(&r.x)
             .unwrap()
-            .test(GofH::Skewness, side(&r.side), AN)
+            .test(OneSampleH::Skewness, side(&r.side), AN)
             .unwrap();
         assert!(t.df.is_none());
         assert_close(&format!("{label} z"), t.statistic, r.z, tol());
@@ -598,26 +604,28 @@ fn skewtest_matches_scipy() {
 #[test]
 fn skewtest_symmetric_is_zero() {
     let x: Vec<f64> = (1..=8).map(f64::from).collect();
-    let f = Gof::fit(&x).unwrap();
-    let t = f.test(GofH::Skewness, Sidedness::TwoSided, AN).unwrap();
+    let f = OneSample::fit(&x).unwrap();
+    let t = f
+        .test(OneSampleH::Skewness, Sidedness::TwoSided, AN)
+        .unwrap();
     assert_eq!(t.statistic, 0.0);
     assert_eq!(t.p_value, 1.0);
 }
 
 #[test]
 fn skewtest_needs_eight() {
-    let f = Gof::fit(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]).unwrap();
+    let f = OneSample::fit(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]).unwrap();
     assert!(matches!(
-        f.test(GofH::Skewness, Sidedness::TwoSided, AN),
+        f.test(OneSampleH::Skewness, Sidedness::TwoSided, AN),
         Err(StatError::TooFewObservations { needed: 8, got: 7 })
     ));
 }
 
 #[test]
-fn gof_errors() {
-    assert!(matches!(Gof::fit(&[]), Err(StatError::EmptyInput)));
-    let f = Gof::fit(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0]).unwrap();
-    let h = GofH::Skewness;
+fn skewtest_errors() {
+    assert!(matches!(OneSample::fit(&[]), Err(StatError::EmptyInput)));
+    let f = OneSample::fit(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0]).unwrap();
+    let h = OneSampleH::Skewness;
     let perm = Method::Permutation {
         n_perm: 99,
         seed: 1,
@@ -629,15 +637,17 @@ fn gof_errors() {
 }
 
 #[test]
-fn gof_propagates_nan() {
-    let f = Gof::fit(&[0.2, f64::NAN, 1.5]).unwrap();
-    let t = f.test(GofH::Skewness, Sidedness::TwoSided, AN).unwrap();
+fn skewtest_propagates_nan() {
+    let f = OneSample::fit(&[0.2, f64::NAN, 1.5]).unwrap();
+    let t = f
+        .test(OneSampleH::Skewness, Sidedness::TwoSided, AN)
+        .unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
     // Omit: the cleaned data is the data without the NaN.
     let xs = [0.2, f64::NAN, 1.5];
-    let a = Gof::fit(&commonstats::nan::complete(&xs).unwrap()).unwrap();
-    let b = Gof::fit(&[0.2, 1.5]).unwrap();
-    let h = GofH::Skewness;
+    let a = OneSample::fit(&commonstats::nan::complete(&xs).unwrap()).unwrap();
+    let b = OneSample::fit(&[0.2, 1.5]).unwrap();
+    let h = OneSampleH::Skewness;
     let (ra, rb) = (
         a.test(h, Sidedness::TwoSided, AN),
         b.test(h, Sidedness::TwoSided, AN),
@@ -647,9 +657,9 @@ fn gof_propagates_nan() {
 
 #[test]
 fn skewtest_constant_infinite_and_extreme_scale() {
-    let h = GofH::Skewness;
+    let h = OneSampleH::Skewness;
     let nan = |x: &[f64]| {
-        let t = Gof::fit(x)
+        let t = OneSample::fit(x)
             .unwrap()
             .test(h, Sidedness::TwoSided, AN)
             .unwrap();
@@ -659,13 +669,13 @@ fn skewtest_constant_infinite_and_extreme_scale() {
     assert!(nan(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, f64::INFINITY]));
     // The statistic does not depend on the scale.
     let base = [1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 9.0, 20.0];
-    let want = Gof::fit(&base)
+    let want = OneSample::fit(&base)
         .unwrap()
         .test(h, Sidedness::TwoSided, AN)
         .unwrap();
     for k in [1e300, 1e-300] {
         let x: Vec<f64> = base.iter().map(|v| v * k).collect();
-        let t = Gof::fit(&x)
+        let t = OneSample::fit(&x)
             .unwrap()
             .test(h, Sidedness::TwoSided, AN)
             .unwrap();
@@ -755,7 +765,7 @@ fn ks1_matches_mpmath() {
                 .collect(),
             _ => panic!("row without data"),
         };
-        let f = Gof::fit(&x).unwrap();
+        let f = OneSample::fit(&x).unwrap();
         // Durbin's matrix at n = 1e5 and ⌈n·d⌉ near 200 takes seconds.
         let modes: &[KsExact] = if r.n <= 10_000 {
             &[KsExact::Auto, KsExact::Always, KsExact::Never]
@@ -764,8 +774,8 @@ fn ks1_matches_mpmath() {
         };
         for &exact in modes {
             let h = match &r.normal_x {
-                Some(_) => GofH::Ks { dist: &norm, exact },
-                None => GofH::Ks { dist: &unif, exact },
+                Some(_) => OneSampleH::KolmogorovSmirnov { dist: &norm, exact },
+                None => OneSampleH::KolmogorovSmirnov { dist: &unif, exact },
             };
             let t = f.test(h, side(&r.side), AN).unwrap();
             assert!(t.df.is_none());
@@ -815,12 +825,12 @@ fn ks1_large_n_is_finite() {
         let d: f64 = (w / n as f64).sqrt();
         let c = (1.0 - d) / (1.0 - 0.5 / n as f64);
         let x: Vec<f64> = (1..=n).map(|i| c * (i as f64 - 0.5) / n as f64).collect();
-        let f = Gof::fit(&x).unwrap();
+        let f = OneSample::fit(&x).unwrap();
         for s in [Sidedness::Greater, Sidedness::Less, Sidedness::TwoSided] {
             let t0 = std::time::Instant::now();
             let p = f
                 .test(
-                    GofH::Ks {
+                    OneSampleH::KolmogorovSmirnov {
                         dist: &unif,
                         exact: KsExact::Auto,
                     },
@@ -849,10 +859,10 @@ fn ks1_always_caps_durbin_size() {
     let d: f64 = (5.03 / n as f64).sqrt();
     let c = (1.0 - d) / (1.0 - 0.5 / n as f64);
     let x: Vec<f64> = (1..=n).map(|i| c * (i as f64 - 0.5) / n as f64).collect();
-    let f = Gof::fit(&x).unwrap();
+    let f = OneSample::fit(&x).unwrap();
     let t0 = std::time::Instant::now();
     let r = f.test(
-        GofH::Ks {
+        OneSampleH::KolmogorovSmirnov {
             dist: &unif,
             exact: KsExact::Always,
         },
@@ -863,7 +873,11 @@ fn ks1_always_caps_durbin_size() {
     assert!(t0.elapsed().as_secs_f64() < 1.0);
     for exact in [KsExact::Auto, KsExact::Never] {
         let p = f
-            .test(GofH::Ks { dist: &unif, exact }, Sidedness::TwoSided, AN)
+            .test(
+                OneSampleH::KolmogorovSmirnov { dist: &unif, exact },
+                Sidedness::TwoSided,
+                AN,
+            )
             .unwrap()
             .p_value;
         assert!(p > 0.0 && p < 1e-3, "{exact:?}: {p:e}");
@@ -877,22 +891,22 @@ fn ks1_nan_and_errors() {
     use commonstats::KsExact;
     use commonstats::dist::Normal;
     let norm = Normal::new(0.0, 1.0).unwrap();
-    let h = GofH::Ks {
+    let h = OneSampleH::KolmogorovSmirnov {
         dist: &norm,
         exact: KsExact::Auto,
     };
-    let t = Gof::fit(&[0.1, f64::NAN])
+    let t = OneSample::fit(&[0.1, f64::NAN])
         .unwrap()
         .test(h, Sidedness::TwoSided, AN)
         .unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
     // ±∞ is an ordinary value: F = 0 and 1.
-    let t = Gof::fit(&[f64::NEG_INFINITY, f64::INFINITY])
+    let t = OneSample::fit(&[f64::NEG_INFINITY, f64::INFINITY])
         .unwrap()
         .test(h, Sidedness::Greater, AN)
         .unwrap();
     assert_eq!(t.statistic, 0.5);
-    let f = Gof::fit(&[0.3]).unwrap();
+    let f = OneSample::fit(&[0.3]).unwrap();
     let perm = Method::Permutation {
         n_perm: 99,
         seed: 1,
@@ -1283,7 +1297,7 @@ fn fisher_errors() {
 }
 
 const SIDES: [Sidedness; 3] = [Sidedness::Less, Sidedness::Greater, Sidedness::TwoSided];
-const RANK_TESTS: [TwoSampleH; 3] = [MW, BM, TwoSampleH::Ks];
+const RANK_TESTS: [TwoSampleH; 3] = [MW, BM, TwoSampleH::KolmogorovSmirnov];
 
 #[test]
 fn rank_tests_rank_infinity_as_largest() {
@@ -1312,7 +1326,7 @@ fn ks1_with_infinity() {
     use commonstats::KsExact;
     use commonstats::dist::Normal;
     let norm = Normal::new(0.0, 1.0).unwrap();
-    let h = GofH::Ks {
+    let h = OneSampleH::KolmogorovSmirnov {
         dist: &norm,
         exact: KsExact::Auto,
     };
@@ -1320,7 +1334,7 @@ fn ks1_with_infinity() {
     let (mut inf, mut big) = (xs.to_vec(), xs.to_vec());
     inf.push(f64::INFINITY);
     big.push(1e300);
-    let (fi, fb) = (Gof::fit(&inf).unwrap(), Gof::fit(&big).unwrap());
+    let (fi, fb) = (OneSample::fit(&inf).unwrap(), OneSample::fit(&big).unwrap());
     for s in SIDES {
         let r = fi.test(h, s, AN).unwrap();
         assert!(r.statistic.is_finite() && r.p_value.is_finite());
@@ -1332,16 +1346,125 @@ fn ks1_with_infinity() {
 #[test]
 fn skewtest_with_infinity() {
     let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, f64::INFINITY];
-    let f = Gof::fit(&xs).unwrap();
-    let t = f.test(GofH::Skewness, Sidedness::TwoSided, AN).unwrap();
+    let f = OneSample::fit(&xs).unwrap();
+    let t = f
+        .test(OneSampleH::Skewness, Sidedness::TwoSided, AN)
+        .unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
     let mut ys = xs;
     ys[0] = f64::NEG_INFINITY;
-    let t = Gof::fit(&ys)
+    let t = OneSample::fit(&ys)
         .unwrap()
-        .test(GofH::Skewness, Sidedness::Less, AN)
+        .test(OneSampleH::Skewness, Sidedness::Less, AN)
         .unwrap();
     assert!(t.statistic.is_nan() && t.p_value.is_nan());
+}
+
+#[test]
+fn skewtest_paired_is_that_of_the_differences() {
+    let a = [1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 9.0, 20.0];
+    let b = [0.5, 0.25, 1.0, 2.0, 1.5, 4.0, 3.0, 2.0];
+    let d: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
+    // `fit` scales the values for the t-test at the last two factors.
+    for k in [1.0, 2f64.powi(-700), 2f64.powi(600)] {
+        let by = |v: &[f64]| v.iter().map(|x| x * k).collect::<Vec<f64>>();
+        let pairs = OneSample::fit_paired(&by(&a), &by(&b)).unwrap();
+        let one = OneSample::fit(&by(&d)).unwrap();
+        for s in SIDES {
+            let h = OneSampleH::Skewness;
+            assert_eq!(pairs.test(h, s, AN), one.test(h, s, AN), "{k:e} {s:?}");
+        }
+    }
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn ks1_reads_the_values_as_given() {
+    use commonstats::dist::Normal;
+    let unit = Normal::new(0.0, 1.0).unwrap();
+    fn h(dist: &commonstats::dist::Normal) -> OneSampleH<'_> {
+        let exact = commonstats::KsExact::Auto;
+        OneSampleH::KolmogorovSmirnov { dist, exact }
+    }
+    let ks = |f: &OneSample, d: &Normal, s| {
+        let r = f.test(h(d), s, AN).unwrap();
+        (r.statistic, r.p_value)
+    };
+    let x = [-1.0, 0.25, 0.5, 1.5];
+    for k in [2f64.powi(-700), 2f64.powi(600)] {
+        let by = x.map(|v| v * k);
+        let wide = Normal::new(0.0, k).unwrap();
+        for s in SIDES {
+            let want = ks(&OneSample::fit(&x).unwrap(), &unit, s);
+            assert_eq!(ks(&OneSample::fit(&by).unwrap(), &wide, s), want);
+            let pairs = OneSample::fit_paired(&by, &[0.0; 4]).unwrap();
+            assert_eq!(ks(&pairs, &wide, s), want);
+        }
+    }
+    // 1e308 − (−1e308) is beyond f64 and counts as +∞.
+    let pairs = OneSample::fit_paired(&[1e308, 0.5, 1.0], &[-1e308, 0.0, 2.0]).unwrap();
+    let one = OneSample::fit(&[f64::INFINITY, 0.5, -1.0]).unwrap();
+    for s in SIDES {
+        let r = ks(&pairs, &unit, s);
+        assert!(r.0.is_finite() && r.1.is_finite());
+        assert_eq!(r, ks(&one, &unit, s));
+    }
+    // ∞ − ∞
+    let inf = f64::INFINITY;
+    let r = ks(
+        &OneSample::fit_paired(&[inf, 0.5], &[inf, 0.0]).unwrap(),
+        &unit,
+        Sidedness::Less,
+    );
+    assert!(r.0.is_nan() && r.1.is_nan());
+}
+
+#[cfg(feature = "dist")]
+#[test]
+fn shape_tests_have_only_a_test() {
+    use commonstats::KsExact;
+    use commonstats::dist::Uniform;
+    let unif = Uniform::new(0.0, 1.0).unwrap();
+    let f = OneSample::fit(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.9]).unwrap();
+    let ks = OneSampleH::KolmogorovSmirnov {
+        dist: &unif,
+        exact: KsExact::Auto,
+    };
+    let perm = Method::Permutation {
+        n_perm: 99,
+        seed: 1,
+    };
+    for h in [OneSampleH::Skewness, ks] {
+        assert!(
+            matches!(f.ci(h, 2.0), Err(StatError::Unsupported(_))),
+            "{h:?}"
+        );
+        for kind in [
+            EffectKind::Default,
+            EffectKind::CohenD,
+            EffectKind::RankBiserial,
+        ] {
+            assert!(
+                matches!(f.effect_size(h, kind), Err(StatError::Unsupported(_))),
+                "{h:?}"
+            );
+        }
+        let r = f.test(h, Sidedness::TwoSided, perm);
+        assert!(matches!(r, Err(StatError::Unsupported(_))), "{h:?}");
+    }
+    assert_eq!(
+        format!("{ks:?}"),
+        "KolmogorovSmirnov { dist: .., exact: Auto }"
+    );
+    assert_eq!(
+        format!("{:?}", OneSampleH::Mean { mu0: 0.5 }),
+        "Mean { mu0: 0.5 }"
+    );
+    assert_eq!(
+        format!("{:?}", OneSampleH::SignedRank { mu0: 0.5 }),
+        "SignedRank { mu0: 0.5 }"
+    );
+    assert_eq!(format!("{:?}", OneSampleH::Skewness), "Skewness");
 }
 
 #[test]
@@ -1448,6 +1571,8 @@ fn rank_tests_above_2_pow_32_pairs() {
     let one = Method::Permutation { n_perm: 1, seed: 1 };
     let r = f.test(MW, Sidedness::Greater, one).unwrap();
     assert_eq!(r.perm.unwrap().null, [-35_000.0]);
-    let r = f.test(TwoSampleH::Ks, Sidedness::TwoSided, AN).unwrap();
+    let r = f
+        .test(TwoSampleH::KolmogorovSmirnov, Sidedness::TwoSided, AN)
+        .unwrap();
     assert_eq!(r.statistic, 1.0 / 70_000.0);
 }

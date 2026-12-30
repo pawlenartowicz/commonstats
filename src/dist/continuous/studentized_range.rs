@@ -1,13 +1,12 @@
 use super::gamma::ln_gamma_at_mean;
 use super::ln_quad::ln_quad;
-use super::normal::ln_norm_upper;
 use super::srange_fit::{LN_SQRT_PI, RangeFit, RangePart};
 use super::{Gamma, StudentT, ln_gamma_1p, positive_quantile};
 use crate::dd::{Dd, dd_add, dd_div, dd_mul, dd_neg, exp_dd, ln_dd, two_prod, two_sum};
 use crate::dist::{Bound, ContinuousCdf, ContinuousDensity, Distribution, LN_SQRT_2PI_DD};
 use crate::error::StatError;
 use crate::math;
-use crate::special::elementary::{LN_SQRT_2PI, erfcx, ln_1m_exp};
+use crate::special::elementary::{LN_SQRT_2PI, erfcx, ln_1m_exp, ln_norm_upper};
 use crate::special::incomplete::{ln_gamma_q, value_of_dd};
 use crate::special::inverse::{bracketed_newton, cut_ln_mass, norm_quantile, polish_root};
 use crate::special::student;

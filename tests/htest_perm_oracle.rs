@@ -132,7 +132,7 @@ fn run(c: &Case) -> (TestResult, TestResult) {
         }
         "ks2" => {
             let f = TwoSample::fit(&c.a, &c.b).unwrap();
-            both(&|m| f.test(TwoSampleH::Ks, s, m).unwrap())
+            both(&|m| f.test(TwoSampleH::KolmogorovSmirnov, s, m).unwrap())
         }
         "cor" | "spearman" | "kendall" => {
             let method = match c.test.as_str() {
@@ -354,9 +354,7 @@ fn permutation_errors() {
         m
     )));
     let counts = Counts::fit(&[3.0, 5.0, 2.0]).unwrap();
-    let gof = CountsH::Gof {
-        expected: &[4.0, 4.0, 2.0],
-    };
+    let gof = CountsH::Expected(&[4.0, 4.0, 2.0]);
     assert!(unsupported(counts.test(gof, Sidedness::Greater, m)));
     let prop = Proportion::fit(3, 10).unwrap();
     assert!(unsupported(prop.test(

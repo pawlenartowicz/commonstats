@@ -336,7 +336,11 @@ mod tests {
         ));
         checks.push((
             first(two.ks_shuffle_stat(Sidedness::TwoSided, 1)),
-            two.test(TwoSampleH::Ks, Sidedness::TwoSided, an)?,
+            two.test(TwoSampleH::KolmogorovSmirnov, Sidedness::TwoSided, an)?,
+        ));
+        checks.push((
+            first(two.ad_shuffle_stat(1)),
+            two.test(TwoSampleH::AndersonDarling, Sidedness::TwoSided, an)?,
         ));
         let groups = Groups::fit(&[&a[..3], &b, &a[3..]])?;
         checks.push((
@@ -365,7 +369,7 @@ mod tests {
         for (i, (t0, r)) in checks.iter().enumerate() {
             assert_eq!(t0.to_bits(), r.statistic.to_bits(), "fit {i}");
         }
-        assert_eq!(checks.len(), 12);
+        assert_eq!(checks.len(), 13);
         Ok(())
     }
 

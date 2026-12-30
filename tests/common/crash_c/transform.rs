@@ -62,7 +62,8 @@ pub(super) fn transform_fam(c: &mut Ctx) {
                         }
                         match t {
                             Ties::Average => {
-                                (rel(v.iter().sum::<f64>(), (m * (m + 1)) as f64 / 2.0) > 1e-12)
+                                (rel(v.iter().sum::<f64>(), m as f64 * (m + 1) as f64 / 2.0)
+                                    > 1e-12)
                                     .then(|| "average ranks do not sum to m(m+1)/2".into())
                             }
                             Ties::Ordinal => {

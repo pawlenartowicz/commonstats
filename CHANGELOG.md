@@ -3,7 +3,7 @@
 All notable changes to this crate are documented in this file. Earlier
 releases (0.1.0–0.2.2) predate it.
 
-## [0.5.0] — 2026-12-24
+## [0.5.0] — 2026-12-30
 
 0.5.0 is close to a new package. This section describes what the crate offers now. What to change in code written for 0.4 is at the end.
 
@@ -23,10 +23,10 @@ releases (0.1.0–0.2.2) predate it.
 ### Hypothesis tests
 
 - One pattern for every test: fit the data once, then ask the fit for `test`, `ci` or `effect_size`. Tests are one- or two-sided where that makes sense, and most take their p-value from the reference distribution or from permutations.
-- One sample and pairs: the t-test, the Wilcoxon signed-rank test, D'Agostino's skewness test, and the Kolmogorov–Smirnov test against any distribution, your own included. The signed-rank p-value is exact at every sample size, with ties and zeros. SciPy drops zeros by default, and R and SciPy switch to the normal approximation from about 50 values. The one-sample Kolmogorov–Smirnov p-value is within 1e-12 of the exact one at every sample size.
-- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel and Kolmogorov–Smirnov. The Kolmogorov–Smirnov p-value takes ties into account at every sample size. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier. Mann–Whitney and Brunner–Munzel are one hypothesis, `TwoSampleH::Rank`. `RankMethod::Auto`, the default, chooses between them from the group sizes, and `TestResult::rank_method` names the test that ran.
+- One sample and pairs: the t-test, the Wilcoxon signed-rank test, D'Agostino's skewness test, the Kolmogorov–Smirnov and Anderson–Darling tests against any distribution, your own included, and the Anderson–Darling test of normality. The signed-rank p-value is exact at every sample size, with ties and zeros. SciPy drops zeros by default, and R and SciPy switch to the normal approximation from about 50 values. The one-sample Kolmogorov–Smirnov p-value is within 1e-12 of the exact one at every sample size. The Anderson–Darling p-values are for the sample size at hand: against a distribution within 1e-12 of the reference values, for normality within 0.04% for p from 0.001 up.
+- Two samples: Student's and Welch's t, the variance ratio F, Mann–Whitney, Brunner–Munzel, Kolmogorov–Smirnov and Anderson–Darling. The Kolmogorov–Smirnov and Anderson–Darling p-values take ties into account at every sample size. The Anderson–Darling one is exact in small samples and an approximation above, with its errors in the docs; SciPy keeps its p between 0.001 and 0.25. The Mann–Whitney p-value is exact without ties at every sample size, and with ties wherever that is quick; R and SciPy switch to the normal approximation much earlier. Mann–Whitney and Brunner–Munzel are one hypothesis, `TwoSampleH::Rank`. `RankMethod::Auto`, the default, chooses between them from the group sizes, and `TestResult::rank_method` names the test that ran.
 - Several groups: one-way ANOVA.
-- Samples of one value are accepted wherever the statistic exists: Mann–Whitney, Kolmogorov–Smirnov, the signed-rank test, the pooled t and one-way ANOVA. `describe` accepts one value too.
+- Samples of one value are accepted wherever the statistic exists: Mann–Whitney, Kolmogorov–Smirnov, Anderson–Darling, the signed-rank test, the pooled t and one-way ANOVA. `describe` accepts one value too.
 - Correlation: Pearson, Spearman and Kendall. Without ties the p-value is exact up to 20 pairs for Spearman and 100 pairs for Kendall. Above 20 pairs Spearman's is an approximation within 0.1% for p from 0.0001 up. With ties it comes from the null distribution given the ties, exact wherever that is quick; R and SciPy use the plain t and the normal approximation at every sample size, so their p-values with ties differ.
 - Counts: χ² goodness of fit, independence, and the exact binomial test. `TableH::Independence { method }` tests a table by Fisher's exact test (the default for 2×2), by χ², or by χ² with Yates' correction. For a 2×2 table each method gives a one-sided p, the odds ratio and an interval that always agrees with the two-sided p.
 - Regression: `Ols` with the t-test of a coefficient and the partial F of a set of columns, and `Logistic` with Rao's score test of an added column.
@@ -66,6 +66,8 @@ releases (0.1.0–0.2.2) predate it.
 - `EffectSize` is `Clone` but no longer `Copy`.
 - `TestResult::df2` is `Some(nB − 1)` for the variance-ratio test; it was `None`.
 - `TwoSampleH::MeanDiff` is now `TwoSampleH::Mean`, and `TwoSampleH::VarRatio` is now `TwoSampleH::Var`.
+- `CountsH::Gof { expected: &e }` is now `CountsH::Expected(&e)`.
+- `OneSampleH` has a lifetime parameter, `OneSampleH<'_>` in a struct field, and can no longer be compared with `==`.
 - `TestResult` has a new field `rank_method`, `None` except for the rank tests of two groups. Every option type has a `Default`, the usual choice: `Sidedness::TwoSided`, `Method::Analytic`, `VarAssumption::Welch`, `CorMethod::Pearson`, `Ddof::Sample`, `Ties::Average`, `Infinities::AsExtremes`, `Kernel::Gaussian`, `Bandwidth::Scott`, `Rule::Sturges`, `Norm::Count`.
 - `accum::quantile_edges` returns each edge once, so tied data can give fewer than `k + 1`.
 - `Variance::mean` and `Moments::mean` give NaN before the first value; they gave 0.

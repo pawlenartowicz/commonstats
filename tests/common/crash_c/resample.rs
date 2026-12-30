@@ -153,23 +153,47 @@ pub(super) fn resample_fam(c: &mut Ctx) {
         || sign_flip_draws(usize::MAX, 10),
         |&r| (r != (10, false)).then(|| format!("{r:?}")),
     );
-    let too_big = u32::MAX as usize + 1;
-    cl(
-        c,
-        format!("gen_resample_indices(Scheme::Permutation, {too_big}, 1, 1, &mut [0u32; 4])"),
-        || gen_resample_indices(Scheme::Permutation, too_big, 1, 1, &mut [0u32; 4]),
-        |r| {
-            (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}, documented TooLarge"))
-        },
-    );
-    cl(
-        c,
-        format!("draw_permutation({too_big}, 1, 1, &mut [0u32; 4])"),
-        || draw_permutation(too_big, 1, 1, &mut [0u32; 4]),
-        |r| {
-            (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}, documented TooLarge"))
-        },
-    );
+    // Every n fits u32 where `usize` has 32 bits.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let too_big = u32::MAX as usize + 1;
+        cl(
+            c,
+            format!("gen_resample_indices(Scheme::Permutation, {too_big}, 1, 1, &mut [0u32; 4])"),
+            || gen_resample_indices(Scheme::Permutation, too_big, 1, 1, &mut [0u32; 4]),
+            |r| {
+                (!matches!(r, Err(e) if is_too_large(e)))
+                    .then(|| format!("{r:?}, documented TooLarge"))
+            },
+        );
+        cl(
+            c,
+            format!("draw_permutation({too_big}, 1, 1, &mut [0u32; 4])"),
+            || draw_permutation(too_big, 1, 1, &mut [0u32; 4]),
+            |r| {
+                (!matches!(r, Err(e) if is_too_large(e)))
+                    .then(|| format!("{r:?}, documented TooLarge"))
+            },
+        );
+        cl(
+            c,
+            format!(
+                "run_serial(Scheme::Permutation, &[], {too_big}, 5, 1, stat, &mut NullDist::new(0.0, Sidedness::Greater))"
+            ),
+            || {
+                run_serial(
+                    Scheme::Permutation,
+                    &[],
+                    too_big,
+                    5,
+                    1,
+                    |_, _| 0.0,
+                    &mut NullDist::new(0.0, Sidedness::Greater),
+                )
+            },
+            |r| (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}")),
+        );
+    }
     cl(
         c,
         "gen_resample_indices(Scheme::Bootstrap, 5, 1, 1, &mut [0u32; 4])".into(),
@@ -241,24 +265,6 @@ pub(super) fn resample_fam(c: &mut Ctx) {
             }
         }
     }
-    cl(
-        c,
-        format!(
-            "run_serial(Scheme::Permutation, &[], {too_big}, 5, 1, stat, &mut NullDist::new(0.0, Sidedness::Greater))"
-        ),
-        || {
-            run_serial(
-                Scheme::Permutation,
-                &[],
-                too_big,
-                5,
-                1,
-                |_, _| 0.0,
-                &mut NullDist::new(0.0, Sidedness::Greater),
-            )
-        },
-        |r| (!matches!(r, Err(e) if is_too_large(e))).then(|| format!("{r:?}")),
-    );
 
     // NullDist
     let vals = [

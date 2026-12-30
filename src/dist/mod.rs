@@ -8,8 +8,10 @@
 //! `Err(ProbabilityOutOfRange)` for `p ∉ [0,1]`.
 //!
 //! [`Bound`], [`Distribution`] and [`ContinuousCdf`] are always compiled:
-//! [`GofH::Ks`](crate::htest::GofH::Ks) takes any `ContinuousCdf`, a type of
-//! your own included. The rest of the module needs the feature `dist`.
+//! [`OneSampleH::KolmogorovSmirnov`](crate::htest::OneSampleH::KolmogorovSmirnov)
+//! and [`OneSampleH::AndersonDarling`](crate::htest::OneSampleH::AndersonDarling)
+//! take any `ContinuousCdf`, a type of your own included. The rest of the
+//! module needs the feature `dist`.
 //!
 //! Moments are **`None`** where undefined for the parameters or not provided
 //! (never a NaN sentinel); `kurtosis_excess` is **excess** (Kurt − 3),

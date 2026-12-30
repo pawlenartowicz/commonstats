@@ -62,15 +62,13 @@ fn gof_ext(observed: &[f64], expected: &[f64]) -> (Ext, Ext) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum CountsH<'a> {
-    /// The observed counts follow `expected` (Pearson χ² goodness of fit).
+    /// The observed counts follow the expected ones (Pearson χ² goodness of
+    /// fit). The value is the expected count or proportion of each category,
+    /// the same length as the observed counts, rescaled to the observed total
+    /// (as R's `p = exp/sum(exp)`). A category with expected 0 and observed 0
+    /// is dropped; with observed > 0 it gives χ² = +∞.
     #[doc(alias("chisq.test", "chisquare"))]
-    Gof {
-        /// Expected count or proportion of each category, the same length as
-        /// the observed counts, rescaled to the observed total (as R's
-        /// `p = exp/sum(exp)`). A category with expected 0 and observed 0 is
-        /// dropped; with observed > 0 it gives χ² = +∞.
-        expected: &'a [f64],
-    },
+    Expected(&'a [f64]),
 }
 
 /// Observed category counts, fitted once for the χ² goodness-of-fit test and
@@ -79,7 +77,7 @@ pub enum CountsH<'a> {
 /// ```
 /// use commonstats::{Counts, CountsH, EffectKind, Method, Sidedness};
 /// let f = Counts::fit(&[16., 18., 16., 14., 12., 12.]).unwrap();
-/// let h = CountsH::Gof { expected: &[16., 16., 16., 16., 12., 12.] };
+/// let h = CountsH::Expected(&[16., 16., 16., 16., 12., 12.]);
 /// let r = f.test(h, Sidedness::TwoSided, Method::Analytic).unwrap();
 /// assert!(r.p_value > 0.05);
 /// let w = f.effect_size(h, EffectKind::Default).unwrap();
@@ -193,7 +191,7 @@ impl Counts {
         if method != Method::Analytic {
             return Err(no_scheme());
         }
-        let CountsH::Gof { expected } = h;
+        let CountsH::Expected(expected) = h;
         let g = self.chi2(expected)?;
         two_sided_only(side)?;
         let df = (g.kept - 1) as f64;
@@ -212,7 +210,7 @@ impl Counts {
     /// `expected` and the category counts, as [`Counts::test`];
     /// [`StatError::Unsupported`] for any other kind.
     pub fn effect_size(&self, h: CountsH<'_>, kind: EffectKind) -> Result<EffectSize, StatError> {
-        let CountsH::Gof { expected } = h;
+        let CountsH::Expected(expected) = h;
         let g = self.chi2(expected)?;
         effect(kind, EffectKind::CohenW, |k| {
             (k == EffectKind::CohenW).then(|| sqrt_ratio(g.chi2, g.n, 1.0))

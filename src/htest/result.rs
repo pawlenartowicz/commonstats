@@ -34,8 +34,8 @@ pub enum Method {
     /// tables, see [`crate::Table::test`]). Sign flips enumerate all `2ⁿ` patterns
     /// instead when `n < 64` and `2ⁿ ≤ n_perm`. With `B` the draw count and
     /// `T` the statistic oriented by the side (itself for `Greater`, negated
-    /// for `Less`, absolute for `TwoSided`; for `TwoSampleH::Ks` the side's own
-    /// D, never negated), p = `#{d in 0..B : T_d ≥ T_0} / B`,
+    /// for `Less`, absolute for `TwoSided`; for `TwoSampleH::KolmogorovSmirnov`
+    /// the side's own D, never negated), p = `#{d in 0..B : T_d ≥ T_0} / B`,
     /// so p ≥ 1/B; a NaN draw counts as at least as extreme, and a NaN
     /// observed statistic gives p = NaN. A draw equal to `T_0` on paper counts
     /// however its arithmetic rounds, and one that differs from `T_0` does not
@@ -64,8 +64,9 @@ pub enum Method {
 #[non_exhaustive]
 pub struct TestResult {
     /// Test statistic (t, F, χ², z of the skewness and logistic tests, U,
-    /// Kendall's S, D of the Kolmogorov–Smirnov tests, the success count of the
-    /// binomial test, or the count `a` of Fisher's exact test).
+    /// Kendall's S, D of the Kolmogorov–Smirnov tests, A² of the Anderson–Darling
+    /// tests, the success count of the binomial test, or the count `a` of Fisher's
+    /// exact test).
     pub statistic: f64,
     /// Degrees of freedom of the reference distribution: the single df of t
     /// and χ², d1 of F, and the number of trials of the binomial test. `None` for
@@ -96,9 +97,9 @@ pub struct PermInfo {
     pub exact: bool,
     /// The largest statistic among draws 1..B−1, oriented by the side as the
     /// p-value compares it (negated for `Less`, absolute for `TwoSided`; for
-    /// `TwoSampleH::Ks` the side's own D), to show the margin of the observed
-    /// statistic past the 1/B floor of the p-value. `−∞` when B = 1; `+∞` when a
-    /// draw failed (see `failed`) or is itself infinite.
+    /// `TwoSampleH::KolmogorovSmirnov` the side's own D), to show the margin of the
+    /// observed statistic past the 1/B floor of the p-value. `−∞` when B = 1; `+∞`
+    /// when a draw failed (see `failed`) or is itself infinite.
     pub null_max: f64,
     /// Draws among 1..B−1 whose statistic is NaN: a draw with no spread
     /// (0/0), or an OLS draw whose design is degenerate. Each counts as at
@@ -108,7 +109,7 @@ pub struct PermInfo {
     /// The statistic of every draw, in draw order, draw 0 the observed data;
     /// `len == n_draws`. Oriented as the p-value compares it: itself for
     /// `Greater`, negated for `Less`, absolute for `TwoSided`; for
-    /// `TwoSampleH::Ks` the side's own D. NaN for a
+    /// `TwoSampleH::KolmogorovSmirnov` the side's own D. NaN for a
     /// failed draw. A draw that ties the observed statistic is held as
     /// `null[0]`, and any other draw below it as a smaller number, so
     /// `p_value` is the share of `null` that is not below `null[0]`. Feeds
@@ -234,14 +235,15 @@ pub(crate) fn no_scheme() -> StatError {
     StatError::Unsupported("this hypothesis has no permutation scheme")
 }
 
-/// `Ok` for [`Sidedness::TwoSided`], the only side of an F or χ² test of any
-/// difference (p is the upper tail of the statistic); `Unsupported` otherwise.
+/// `Ok` for [`Sidedness::TwoSided`], the only side of a test of any difference
+/// such as F, χ² or Anderson–Darling (p is the upper tail of the statistic);
+/// `Unsupported` otherwise.
 pub(crate) fn two_sided_only(side: Sidedness) -> Result<(), StatError> {
     if side == Sidedness::TwoSided {
         Ok(())
     } else {
         Err(StatError::Unsupported(
-            "an F or χ² test of any difference has only the TwoSided side",
+            "a test of any difference has only the TwoSided side",
         ))
     }
 }

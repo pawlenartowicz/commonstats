@@ -56,6 +56,34 @@ fn signed_rank_checks(c: &mut Ctx, lab: &str, f: &OneSample, d: &[f64]) {
 /// constant at `mu0` (0/0); a NaN `mu0` must be `DomainError`.
 fn onesample_checks(c: &mut Ctx, lab: &str, f: &OneSample, x: &[f64]) {
     signed_rank_checks(c, lab, f, x);
+    let norm = Normal::new(0.0, 1.0).unwrap();
+    let h = OneSampleH::AndersonDarling { dist: &norm };
+    let nan = x.iter().any(|v| v.is_nan());
+    cl(
+        c,
+        format!(
+            "{lab}.test(OneSampleH::AndersonDarling {{ dist: &Normal::new(0.0, 1.0).unwrap() }}, Sidedness::TwoSided, Method::Analytic)"
+        ),
+        || twice(|| f.test(h, Sidedness::TwoSided, Method::Analytic)),
+        move |r| match r {
+            (Ok(t), Ok(_)) if nan => (!t.statistic.is_nan() || !t.p_value.is_nan())
+                .then(|| format!("{t:?}, documented NaN")),
+            _ => tr_chk(r, Exp::Ok),
+        },
+    );
+    let few = x.len() < 3 && !nan;
+    let undefined = nonfinite(x) || constant(x);
+    cl(
+        c,
+        format!("{lab}.test(OneSampleH::Normality, Sidedness::TwoSided, Method::Analytic)"),
+        || twice(|| f.test(OneSampleH::Normality, Sidedness::TwoSided, Method::Analytic)),
+        move |r| match r {
+            _ if few => tr_chk(r, Exp::Err(is_few)),
+            (Ok(t), Ok(_)) if undefined => (!t.statistic.is_nan() || !t.p_value.is_nan())
+                .then(|| format!("{t:?}, documented NaN")),
+            _ => tr_chk(r, Exp::Ok),
+        },
+    );
     for mu0 in [0.0, 1e308, NAN] {
         let h = OneSampleH::Mean { mu0 };
         let hl = format!("OneSampleH::Mean {{ mu0: {} }}", lit(mu0));
@@ -418,7 +446,7 @@ pub(super) fn htest_twosample(c: &mut Ctx) {
     }
 }
 
-/// [`TwoSampleH::Rank`] under its three methods.
+/// [`TwoSampleH::Rank`] under its three methods, and [`TwoSampleH::AndersonDarling`].
 pub(super) fn htest_rank(c: &mut Ctx) {
     let mut ss = slices();
     // The sample of 100,000 takes 25 s here; two of 12 reach the same branches.
@@ -440,6 +468,24 @@ fn rank_checks(c: &mut Ctx, lab: &str, f: &TwoSample, a: &[f64], b: &[f64]) {
     let above = |x: &[f64], y: &[f64]| x.iter().all(|&u| y.iter().all(|&v| u > v));
     let apart = above(a, b) || above(b, a);
     let tied = constant(a) && constant(b) && a[0] == b[0];
+    for m in [Method::Analytic, PERM20] {
+        let h = TwoSampleH::AndersonDarling;
+        cl(
+            c,
+            format!(
+                "{lab}.test(TwoSampleH::AndersonDarling, Sidedness::TwoSided, {})",
+                meth_lit(m)
+            ),
+            || twice(|| f.test(h, Sidedness::TwoSided, m)),
+            move |r| match r {
+                (Ok(t), Ok(_)) if nan => (!t.statistic.is_nan() || !t.p_value.is_nan())
+                    .then(|| format!("{t:?}, documented NaN")),
+                (Ok(t), Ok(_)) if tied => (t.statistic != 0.0 || t.p_value != 1.0)
+                    .then(|| format!("{t:?}, documented A² = 0 and p = 1")),
+                _ => tr_chk(r, Exp::Ok),
+            },
+        );
+    }
     for method in [
         RankMethod::Auto,
         RankMethod::MannWhitney,
@@ -951,8 +997,8 @@ pub(super) fn htest_counts(c: &mut Ctx) {
         z[0] = INF;
         exps.push(z);
         for e in &exps {
-            let h = CountsH::Gof { expected: e };
-            let hl = format!("CountsH::Gof {{ expected: &{} }}", lits(e));
+            let h = CountsH::Expected(e);
+            let hl = format!("CountsH::Expected(&{})", lits(e));
             let mism = e.len() != k;
             // documented: a negative or non-finite expected entry is a DomainError
             let bad_e = !mism && e.iter().any(|v| !(v.is_finite() && *v >= 0.0));
@@ -1027,7 +1073,8 @@ pub(super) fn htest_proportion(c: &mut Ctx) {
         (500, 1000),
         (3, 1_000_000),
         (usize::MAX, usize::MAX),
-        ((1 << 53) + 1, 1 << 54),
+        // (1, 0) where `usize` has 32 bits.
+        (((1u64 << 53) + 1) as usize, (1u64 << 54) as usize),
         (1, usize::MAX),
     ];
     let p0s = [0.0, 1e-300, 0.5, 1.0 - 1e-16, 1.0, -0.1, 1.1, NAN];

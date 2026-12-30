@@ -39,7 +39,7 @@ The [crate guide](Documentation/rust/README.md) lists which tests have a permuta
 
 ### Automatic method selection
 
-P-values of the rank, correlation and Kolmogorov–Smirnov tests are exact where the computation is short and approximate elsewhere, with the error in the docs. For two groups, `RankMethod::Auto` uses Brunner–Munzel when both have at least 10 values and do not separate completely, otherwise Mann–Whitney. `TestResult::rank_method` names the test that ran. Either test can also be chosen by name.
+P-values of the rank, correlation, Kolmogorov–Smirnov and two-sample Anderson–Darling tests are exact where the computation is short and approximate elsewhere, with the error in the docs. For two groups, `RankMethod::Auto` uses Brunner–Munzel when both have at least 10 values and do not separate completely, otherwise Mann–Whitney. `TestResult::rank_method` names the test that ran. Either test can also be chosen by name.
 
 ## What's in it
 
@@ -49,7 +49,7 @@ mean, variance, median, quantiles, skewness, kurtosis, covariance, correlation (
 
 ### **Hypothesis tests** 
 
-t-tests (one-sample, two-sample, Welch, paired), F-test of two variances, one-way ANOVA, rank tests (Wilcoxon signed-rank, Mann–Whitney, Brunner–Munzel), Kolmogorov–Smirnov (one- and two-sample), D'Agostino's skewness test, χ² tests (independence, goodness of fit), Fisher's exact test, exact binomial test, correlation tests (Pearson, Spearman, Kendall), linear regression (OLS: coefficient t-tests and the partial F of a set of columns) and logistic regression (score test of an added column). Tests are one- or two-sided and come with effect sizes and confidence intervals, where these apply. Benjamini–Hochberg adjusted p-values are also included.
+t-tests (one-sample, two-sample, Welch, paired), F-test of two variances, one-way ANOVA, rank tests (Wilcoxon signed-rank, Mann–Whitney, Brunner–Munzel), Kolmogorov–Smirnov (one- and two-sample), Anderson–Darling (against a distribution, for normality, two-sample), D'Agostino's skewness test, χ² tests (independence, goodness of fit), Fisher's exact test, exact binomial test, correlation tests (Pearson, Spearman, Kendall), linear regression (OLS: coefficient t-tests and the partial F of a set of columns) and logistic regression (score test of an added column). Tests are one- or two-sided and come with effect sizes and confidence intervals, where these apply. Benjamini–Hochberg adjusted p-values are also included.
 
 ### **Linear algebra** 
 

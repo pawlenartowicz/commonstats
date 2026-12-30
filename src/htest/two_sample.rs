@@ -1,5 +1,5 @@
 //! Two-sample tests ([`TwoSample`]): t, variance-ratio F, Mann–Whitney,
-//! Brunner–Munzel, Kolmogorov–Smirnov.
+//! Brunner–Munzel, Kolmogorov–Smirnov, Anderson–Darling.
 use crate::Sidedness;
 use crate::accum::moments::{Variance, pooled_var};
 use crate::dd::{dd_add, dd_i128, dd_mul};
@@ -7,7 +7,7 @@ use crate::descriptive::{Ddof, max, min, need_n, need_one, variance_scaled};
 use crate::error::StatError;
 use crate::htest::ci::{check_level, t_crit};
 use crate::htest::effect::hedges_g;
-use crate::htest::ks::{ks2_merged, ks2_stat, pooled2, smirnov2_sf};
+use crate::htest::ks::pooled2;
 use crate::htest::perm::{Exact, Null};
 use crate::htest::rank::{brunner_munzel, pooled_ranks, rank_sum_p, u_a};
 use crate::htest::result::{
@@ -19,6 +19,8 @@ use crate::htest::tails::{f_cdf, f_sf, f_two_sided, t_p};
 use crate::math::{self, scaled};
 use crate::{htest::perm, resample::draw_split};
 use alloc::vec::Vec;
+
+mod edf;
 
 /// Variance assumption for the two-sample t-test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,8 +189,12 @@ pub enum TwoSampleH {
     /// is the alternative that the CDF of A lies above that of B (statistic
     /// `D⁺ = max(F_A − F_B)`, so A tends to have smaller values), `Less` the
     /// reverse (`D⁻ = max(F_B − F_A)`), `TwoSided` `D = max|F_A − F_B|`.
-    #[doc(alias("ks.test", "ks_2samp"))]
-    Ks,
+    #[doc(alias("ks", "ks.test", "ks_2samp"))]
+    KolmogorovSmirnov,
+    /// Two-sample Anderson–Darling: A and B have the same distribution. It gives
+    /// the tails more weight than `KolmogorovSmirnov`. `TwoSided` only.
+    #[doc(alias("ad.test", "anderson_ksamp", "ad_2samp"))]
+    AndersonDarling,
 }
 
 /// The values of the samples A and B.
@@ -272,7 +278,7 @@ impl TwoSample {
     /// A group of one value has no variance. The Welch t, the variance ratio and
     /// Brunner–Munzel then return [`StatError::TooFewObservations`]. The pooled t,
     /// d and g take the variance of the other group, and need 3 values in both
-    /// together. Mann–Whitney and Kolmogorov–Smirnov work at every size.
+    /// together. Mann–Whitney, Kolmogorov–Smirnov and Anderson–Darling work at every size.
     ///
     /// NaN in either sample propagates: t, F, p, the CI and every effect size
     /// are NaN (omit with [`crate::nan::complete`] first). A ±inf value makes
@@ -421,11 +427,11 @@ impl TwoSample {
     /// in the data gives NaN. Cost O(N log N). Matches `scipy.stats.brunnermunzel`
     /// and R `brunnermunzel.test(b, a, …)` (`tests/fixtures/htest_bm.json`).
     ///
-    /// `Ks` (two-sample Kolmogorov–Smirnov): the statistic is D⁺, D⁻ or D (see
-    /// [`TwoSampleH::Ks`] for the sides, which follow R and SciPy) over the pooled
-    /// sorted values, the ECDF difference taken only at the end of each group of
-    /// tied values; `df` = `None`. It is `k/(nA·nB)` for an integer `k`, rounded
-    /// once.
+    /// `KolmogorovSmirnov` (two-sample): the statistic is D⁺, D⁻ or D (see
+    /// [`TwoSampleH::KolmogorovSmirnov`] for the sides, which follow R and
+    /// SciPy) over the pooled sorted values, the ECDF difference taken only at
+    /// the end of each group of tied values; `df` = `None`. It is `k/(nA·nB)` for
+    /// an integer `k`, rounded once.
     ///
     /// The p-value is conditional on the pooled values: under the null every
     /// choice of nA of the N pooled values as group A is equally likely, as in a
@@ -453,11 +459,11 @@ impl TwoSample {
     /// binomial probabilities of the group; the error is at most about 4e-14 with
     /// thousands of groups, 2e-15 in most cases, and within 1e-14 without ties.
     ///
-    /// For other data the p-value of `Ks` is the probability that a random path
-    /// passes the bound at a tie-group end, by an integral from one large group to
-    /// the next (after Dimitrova, Jia & Kaishev 2026, Theorem 2.3) with binomial
-    /// steps and a continuous path over the small groups, or the untied values,
-    /// between. Against the exact p-value `test` was within
+    /// For other data the p-value of `KolmogorovSmirnov` is the probability
+    /// that a random path passes the bound at a tie-group end, by an integral from
+    /// one large group to the next (after Dimitrova, Jia & Kaishev 2026, Theorem
+    /// 2.3) with binomial steps and a continuous path over the small groups, or
+    /// the untied values, between. Against the exact p-value `test` was within
     /// 0.4% in 2642 random cases without ties, up to 4 million values and p down
     /// to 1e-20, and within 1.1% in 10 299 with ties, up to 1.8 million values and
     /// p down to 1e-8. In data too large for the exact count the large-sample form
@@ -467,40 +473,71 @@ impl TwoSample {
     /// form is within 1.3% from 300 values in the smaller sample and within 6%
     /// below that. For p below 1e-20 it can have no correct digit.
     ///
-    /// For `Ks` a NaN in the data gives NaN. Cost O(N log N) for the statistic.
-    /// Matches R `ks.test(a, b, alternative = …, exact = TRUE)` (R ≥ 4.3) on the
-    /// exact rows, and `scipy.stats.ks_2samp(a, b, method = 'exact')` on those
-    /// without ties (`tests/fixtures/htest_ks2.json`). The default of R and SciPy
-    /// for large samples is a limit form, further from the exact p-value.
+    /// For `KolmogorovSmirnov` a NaN in the data gives NaN. Cost O(N log N) for
+    /// the statistic. Matches R `ks.test(a, b, alternative = …, exact = TRUE)`
+    /// (R ≥ 4.3) on the exact rows, and `scipy.stats.ks_2samp(a, b, method =
+    /// 'exact')` on those without ties (`tests/fixtures/htest_ks2.json`). The
+    /// default of R and SciPy for large samples is a limit form, further from
+    /// the exact p-value.
+    ///
+    /// `AndersonDarling` (Scholz & Stephens 1987, equation 6 for two samples):
+    /// `A² = (1/(nA·nB))·Σ l·(N·M − nA·B)²/(B·(N − B))` over the groups of tied
+    /// values but the last, with `l` the size of the group and `B`, `M` the values
+    /// and the values of A up to its end; `df` = `None`. It is within 1e-14 relative.
+    /// `scipy.stats.anderson_ksamp(…, midrank=False)` reports it standardized,
+    /// `(A² − 1)/σ`. Equal samples in every tie group give A² = 0 and p = 1, a NaN
+    /// in the data gives NaN, and ±∞ is the largest or smallest value.
+    ///
+    /// The p-value is the share of the splits of the pooled values into nA and nB
+    /// with an A² at least as large, given the ties. It is computed in one of four
+    /// ways, with these relative errors in 9 of 10 random cases:
+    ///
+    /// | Data | p-value | at p = 0.05 | 0.01 | 0.001 |
+    /// |---|---|---|---|---|
+    /// | 10 against 10, one value against any number, 300 against 300 on 2 levels | every split | below 1e-13 | below 1e-13 | below 1e-13 |
+    /// | up to 240 values in the smaller sample, or fewer than 100 of them expected outside the largest group of equal values | sum on 1000 to 8000 steps | 1.1% | 2.3% | 6.4% |
+    /// | larger samples with ties | normal approximation | 1.6% | 2.4% | 6.0% |
+    /// | no ties, nA·nB ≥ 40 000, both samples from 20 values | limit distribution | 0.3% | 0.6% | 2.0% |
+    ///
+    /// Where a third or more of the values are equal and the smaller sample has few
+    /// values outside them, many splits can have almost the same A²: then the sum gave
+    /// a p from a third too small to 5 times too large. With two or three large groups
+    /// of equal values the normal approximation was up to 18% off.
+    /// Use `Method::Permutation` for such data when p is near your threshold.
+    ///
+    /// Cost O(N log N) for the statistic. The p-value adds at most O(N) and, where it
+    /// is the sum, up to 1.5·10⁹ multiplications with additions and 31 MB.
     ///
     /// `df2` is `None` for all but `Var`.
     ///
-    /// Under `Method::Permutation`, `Mean`, `Rank` and `Ks` only
-    /// (`RankMethod::Auto` is Brunner–Munzel from 2 values in both groups): the values of `a` then `b` are pooled and shuffled, the
-    /// first nA after the shuffle are group A, and each draw's t is the pooled
-    /// or Welch t (as `var`) of the regrouped values, or for Mann–Whitney
-    /// the U of the pooled ranks at the group A positions (O(N) a
-    /// draw). For Mann–Whitney the draw statistic T is U − nA·nB/2, so
-    /// `perm.null` and `null_max` are on that centred scale while `statistic`
-    /// stays U. For Brunner–Munzel each draw relabels the pooled values and
-    /// recomputes the statistic itself (not centred or rescaled; the
-    /// studentized permutation test of Neubert &
-    /// Brunner 2007), O(N) a draw; a draw that separates the
-    /// groups is ±∞. For `Ks` each draw relabels the pooled sorted values
-    /// and takes the side's own statistic (O(N) a draw), so `perm.null` and
+    /// Under `Method::Permutation`, all but `Var`
+    /// (`RankMethod::Auto` is Brunner–Munzel from 2 values in both groups): the
+    /// values of `a` then `b` are pooled and shuffled, the first nA after the
+    /// shuffle are group A, and each draw's t is the pooled or Welch t (as
+    /// `var`) of the regrouped values, or for Mann–Whitney the U of the pooled
+    /// ranks at the group A positions (O(N) a draw). For Mann–Whitney the draw
+    /// statistic T is U − nA·nB/2, so `perm.null` and `null_max` are on that
+    /// centred scale while `statistic` stays U. For Brunner–Munzel each draw
+    /// relabels the pooled values and recomputes the statistic itself (not
+    /// centred or rescaled; the studentized permutation test of Neubert &
+    /// Brunner 2007), O(N) a draw; a draw that separates the groups is ±∞. For
+    /// `KolmogorovSmirnov` each draw relabels the pooled sorted values and
+    /// takes the side's own statistic (O(N) a draw), so `perm.null` and
     /// `null_max` hold D⁺, D⁻ or D itself, never negated, and the count is of
-    /// draws with a statistic at least the observed one. Checked against a
-    /// per-draw replay of
-    /// the published stream (`tests/fixtures/htest_perm.json`).
+    /// draws with a statistic at least the observed one. For `AndersonDarling` each
+    /// draw's A² is taken the same way. Checked against a
+    /// per-draw replay of the published stream
+    /// (`tests/fixtures/htest_perm.json`).
     ///
     /// # Errors
     /// [`StatError::TooFewObservations`] for the pooled t with fewer than 3 values
     /// in both groups together, and for the Welch t, `Var` and
-    /// `RankMethod::BrunnerMunzel` with a group of one value. Under `Permutation`:
-    /// [`StatError::Unsupported`] for `Var` (a label shuffle tests equal
-    /// distributions, not equal variances); [`StatError::DomainError`] when
-    /// `n_perm` is 0; [`StatError::TooLarge`] when it is above `u32::MAX` or its
-    /// draws do not fit in memory.
+    /// `RankMethod::BrunnerMunzel` with a group of one value.
+    /// [`StatError::Unsupported`] for `AndersonDarling` with another side than
+    /// `TwoSided`. Under `Permutation`: [`StatError::Unsupported`] for `Var` (a
+    /// label shuffle tests equal distributions, not equal variances);
+    /// [`StatError::DomainError`] when `n_perm` is 0; [`StatError::TooLarge`] when
+    /// it is above `u32::MAX` or its draws do not fit in memory.
     pub fn test(
         &self,
         h: TwoSampleH,
@@ -533,32 +570,8 @@ impl TwoSample {
                 r.rank_method = Some(rank);
                 Ok(r)
             }
-            TwoSampleH::Ks => {
-                let (a, b) = (&self.a, &self.b);
-                let nan = a.iter().chain(b).any(|x| x.is_nan());
-                let (dmn, p) = ks2_merged(a, b, side);
-                let mn = (p.m * p.n) as f64;
-                let d = if nan { f64::NAN } else { dmn as f64 / mn };
-                match method {
-                    Method::Analytic => {
-                        let pv = if nan {
-                            f64::NAN
-                        } else {
-                            smirnov2_sf(&p, dmn, side)
-                        };
-                        Ok(analytic(d, None, None, pv, side))
-                    }
-                    Method::Permutation { n_perm, seed } => {
-                        perm::check(n_perm, (a.len() + b.len()) as u64)?;
-                        let stat = self.ks_shuffle_stat(side, seed);
-                        // The side's own statistic is the one tested upward.
-                        let mut r =
-                            perm::result(d, None, None, Sidedness::Greater, n_perm, false, stat)?;
-                        r.side = side;
-                        Ok(r)
-                    }
-                }
-            }
+            TwoSampleH::KolmogorovSmirnov => self.ks_test(side, method),
+            TwoSampleH::AndersonDarling => self.ad_test(side, method),
             TwoSampleH::Var => {
                 if method != Method::Analytic {
                     return Err(no_scheme());
@@ -778,35 +791,6 @@ impl TwoSample {
         }
     }
 
-    /// D⁺, D⁻ or D (as `side`) of label-shuffle draw `d`: the pooled sorted
-    /// values with the first nA shuffled positions labelled A. Equal D are equal
-    /// bit for bit: each is a whole number over nA·nB. Draw 0 gives the analytic
-    /// statistic bit for bit; NaN data gives NaN on every draw.
-    pub(super) fn ks_shuffle_stat(
-        &self,
-        side: Sidedness,
-        seed: u64,
-    ) -> impl FnMut(u64, &mut Null) + '_ {
-        let (a, b) = (&self.a, &self.b);
-        let nan = a.iter().chain(b).any(|x| x.is_nan());
-        let mut p = pooled2(a, b);
-        let na = a.len();
-        let n = na + b.len();
-        let mn = (p.m * p.n) as f64;
-        let mut idx = alloc::vec![0u32; n];
-        let mut in_a = alloc::vec![false; n];
-        move |d, null| {
-            if nan {
-                return null.push(f64::NAN, 0.0, || None);
-            }
-            mark_a(na, d, seed, &mut idx, &mut in_a);
-            for (lab, &k) in p.in_a.iter_mut().zip(&p.order) {
-                *lab = in_a[k as usize];
-            }
-            null.push(ks2_stat(&p, side) as f64 / mn, 0.0, || None);
-        }
-    }
-
     /// Two-sided t confidence interval of `mean(a) − mean(b)` at coverage
     /// `level`: pooled (df = nA + nB − 2) for `Equal`, Welch (se
     /// `√(vA/nA + vB/nB)`, Welch–Satterthwaite df) for `Welch`, so each inverts
@@ -825,10 +809,12 @@ impl TwoSample {
     ///
     /// # Errors
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
-    /// [`StatError::Unsupported`] for `Var`, `Ks` and a `Rank` that takes
-    /// Mann–Whitney (`RankMethod::MannWhitney`, or `Auto` for other groups than
-    /// those above), which have no CI here; [`StatError::TooFewObservations`] at
-    /// the sizes where [`test`](Self::test) returns it.
+    /// [`StatError::Unsupported`] for `Var`, `KolmogorovSmirnov`,
+    /// `AndersonDarling` and a `Rank`
+    /// that takes Mann–Whitney (`RankMethod::MannWhitney`, or `Auto` for other
+    /// groups than those above), which have no CI here;
+    /// [`StatError::TooFewObservations`] at the sizes where
+    /// [`test`](Self::test) returns it.
     pub fn ci(&self, h: TwoSampleH, level: f64) -> Result<Ci, StatError> {
         let var = match h {
             TwoSampleH::Rank { method } => {
@@ -859,8 +845,15 @@ impl TwoSample {
             TwoSampleH::Var => {
                 return Err(StatError::Unsupported("Var has no confidence interval"));
             }
-            TwoSampleH::Ks => {
-                return Err(StatError::Unsupported("Ks has no confidence interval"));
+            TwoSampleH::KolmogorovSmirnov => {
+                return Err(StatError::Unsupported(
+                    "KolmogorovSmirnov has no confidence interval",
+                ));
+            }
+            TwoSampleH::AndersonDarling => {
+                return Err(StatError::Unsupported(
+                    "AndersonDarling has no confidence interval",
+                ));
             }
         };
         check_level(level)?;
@@ -902,10 +895,11 @@ impl TwoSample {
     /// Glass's Δ `effectsize::glass_delta(a, b, adjust = FALSE)` (control B)
     /// (`tests/fixtures/htest_effects.json`).
     ///
-    /// `Ks` has no effect size.
+    /// `KolmogorovSmirnov` and `AndersonDarling` have no effect size.
     ///
     /// # Errors
-    /// [`StatError::Unsupported`] for a kind not listed for `h`, and for `Ks`;
+    /// [`StatError::Unsupported`] for a kind not listed for `h`, and for
+    /// `KolmogorovSmirnov` and `AndersonDarling`;
     /// [`StatError::TooFewObservations`] for d and g with fewer than 3 values in
     /// both groups together, Glass's Δ with one value in the control group, and
     /// the variance ratio with one value in either group.
@@ -965,7 +959,12 @@ impl TwoSample {
                     _ => None,
                 })
             }
-            TwoSampleH::Ks => Err(StatError::Unsupported("Ks has no effect size")),
+            TwoSampleH::KolmogorovSmirnov => Err(StatError::Unsupported(
+                "KolmogorovSmirnov has no effect size",
+            )),
+            TwoSampleH::AndersonDarling => {
+                Err(StatError::Unsupported("AndersonDarling has no effect size"))
+            }
         }
     }
 }

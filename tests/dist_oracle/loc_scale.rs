@@ -1,7 +1,7 @@
 //! `loc_scale` and `LocScale`.
 use commonstats::dist::*;
 use commonstats::rng::CommonStatsRng;
-use commonstats::{Gof, GofH, KsExact, Method, Sidedness, StatError};
+use commonstats::{KsExact, Method, OneSample, OneSampleH, Sidedness, StatError};
 
 const INF: f64 = f64::INFINITY;
 
@@ -350,10 +350,10 @@ fn own_type_and_ks() {
     let t = StudentT::new(5.0).unwrap();
     let tt = t.loc_scale(-8.0, 4.0).unwrap();
     let p = |xs: &[f64], dist: &dyn ContinuousCdf| {
-        Gof::fit(xs)
+        OneSample::fit(xs)
             .unwrap()
             .test(
-                GofH::Ks {
+                OneSampleH::KolmogorovSmirnov {
                     dist,
                     exact: KsExact::Auto,
                 },

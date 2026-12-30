@@ -12,13 +12,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  CARGO_PROFILE_TEST_DEBUG: 0 # faster test builds; panics keep file and line
 
 jobs:
-  test:
-    name: build + test
+  lint:
+    name: lint + docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
@@ -36,12 +37,6 @@ jobs:
         run: |
           find src -name '*.rs' ! -name '*tests.rs' -exec grep -L 'do not edit by hand' {} + |
             xargs wc -l | awk '$2 != "total" && $1 > 1000 { print; bad = 1 } END { exit bad }'
-      # --all-features includes `bit-parity` (float math through `libm`);
-      # `--features dist` is the default `std` math.
-      - run: cargo test --all-features
-      - run: cargo test --features dist
-      # The crash families the plain run skips (17 s).
-      - run: cargo test --features dist --test crash -- --ignored
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --features dist -- -D warnings
       # The default features, and `no_std`: what a user gets without `dist`.
@@ -56,21 +51,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --features dist
+      # The `std` math of each host; `tests/accuracy.rs` is ignored in
+      # this build because its points depend on the host's math library.
+      - run: cargo test --features dist --no-fail-fast
+      # The steps below run after a failure too, so one run shows every failure.
+      # The crash families the plain run skips:
+      - run: cargo test --features dist --test crash -- --ignored
+        if: ${{ !cancelled() }}
+      # `bit-parity` promises the same bits on every host. The full suite runs
+      # with it on wasm32.
+      - run: cargo test --features dist,bit-parity --test accuracy --test dist_oracle --no-fail-fast
+        if: ${{ !cancelled() }}
 
   msrv:
     name: MSRV 1.85 (library)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.85"
@@ -79,42 +85,25 @@ jobs:
       - run: cargo check --all-features --lib
 
   wasm:
-    name: wasm32 build
+    name: tests on wasm32
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --all-features --target wasm32-unknown-unknown
-      - run: cargo build --features dist --target wasm32-unknown-unknown
-
-  parity:
-    name: bit parity on wasm32
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: stable
-          targets: wasm32-wasip1
+          targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32v1-none
       - uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1.1.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The bit pins were recorded on x86_64; passing them here is the
-      # `bit-parity` promise.
-      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test dist_oracle sampler_known_answers
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-      # Sample-size products above 2^32, the range of `usize` there.
-      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test htest_rank_oracle rank_tests_above_2_pow_32_pairs
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test htest_rankcor_oracle kendall_above_2_pow_32_pairs
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
-      # Every reference point; `--dir` opens the checkout, where the fixtures are.
-      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --test accuracy
+      # What the browser gets, and `no_std` on a target that has no `std`.
+      - run: cargo build --features dist --target wasm32-unknown-unknown
+      - run: cargo build --no-default-features --features dist --target wasm32v1-none
+      # Users get the newest compatible versions, not the ones in Cargo.lock, and
+      # a new `libm` can move the bits `bit-parity` promises.
+      - run: cargo update libm rand_philox
+      # The whole suite with a 32-bit `usize`; the bit pins in it were recorded on
+      # x86_64. `--dir` opens the checkout, where the fixtures are.
+      - run: cargo test --features dist,bit-parity --target wasm32-wasip1 --lib --tests --no-fail-fast -- --include-ignored
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime --dir=${{ github.workspace }}

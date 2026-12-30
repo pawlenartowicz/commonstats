@@ -11,6 +11,10 @@
 //! way the parent restarts the family at the next call, so one bad call never
 //! hides the rest. Calls must run in a fixed order for this to work.
 //!
+//! On wasm32 there are no child processes, so the families run in the test's own
+//! process. A failed check is a record as above. A panic aborts the run, and the
+//! panic hook prints the call; a hang is left to the caller's time limit.
+//!
 //! Records (one per line, in the results file):
 //! - `FAIL <family> <label> :: <message>`: a check failed, or the call panicked
 //!   (`PANIC <message> @ file:line`).
@@ -33,6 +37,8 @@ const MAX_RESTARTS: usize = 40;
 
 thread_local! {
     static LAST_PANIC: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The label of the running call (wasm32 only).
+    static LAST_CALL: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// The per-child call context.
@@ -40,6 +46,8 @@ pub struct Ctx {
     idx: u64,
     start: u64,
     err: std::io::Stderr,
+    /// `<label> :: <message>` of each failed call (wasm32 only).
+    fails: Vec<String>,
 }
 
 impl Ctx {
@@ -57,6 +65,14 @@ impl Ctx {
             return;
         }
         let label = label();
+        if cfg!(target_family = "wasm") {
+            LAST_CALL.with(|l| l.borrow_mut().clone_from(&label));
+            if let Some(m) = check(&f()) {
+                self.fails
+                    .push(format!("{label} :: {}", m.replace('\n', " ")));
+            }
+            return;
+        }
         let mut e = self.err.lock();
         let _ = writeln!(e, "CALL {} {}", self.idx, label);
         drop(e);
@@ -163,6 +179,7 @@ fn child(families: &[Family], fam: &str, start: u64) {
         idx: 0,
         start,
         err: std::io::stderr(),
+        fails: Vec::new(),
     };
     f(&mut c);
     eprintln!("DONE {}", c.idx);
@@ -290,12 +307,39 @@ pub fn child_main(families: &[Family]) -> bool {
     true
 }
 
+/// Run every family in this process, print its number of calls and return the
+/// `FAIL` records.
+fn run_in_process(families: &[Family]) -> Vec<String> {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        LAST_CALL.with(|l| eprintln!("panic in {}", l.borrow()));
+        default_hook(info);
+    }));
+    let mut out = Vec::new();
+    for (fam, f) in families {
+        println!("{fam}"); // before the calls: names the family if they hang
+        let mut c = Ctx {
+            idx: 0,
+            start: 0,
+            err: std::io::stderr(),
+            fails: Vec::new(),
+        };
+        f(&mut c);
+        println!("  {} calls, {} fails", c.idx, c.fails.len());
+        out.extend(c.fails.iter().map(|r| format!("FAIL {fam} {r}")));
+    }
+    out
+}
+
 /// Parent mode: run every family in `families` with hang budget `hang`, print
 /// the per-family table and return the records. Environment: `CRASH_MEM_GB`
 /// memory limit (default 8).
 pub fn run(families: &[Family], hang: Duration) -> Vec<String> {
     if families.is_empty() {
         return Vec::new();
+    }
+    if cfg!(target_family = "wasm") {
+        return run_in_process(families);
     }
     let exe = std::env::current_exe()
         .unwrap()

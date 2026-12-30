@@ -1,21 +1,29 @@
-//! The one-sample and paired t-test and Wilcoxon signed-rank test ([`OneSample`]).
+//! The one-sample and paired t-test, Wilcoxon signed-rank test, D'Agostino's
+//! skewness test, the one-sample Kolmogorov–Smirnov and Anderson–Darling tests,
+//! and the Anderson–Darling test of normality ([`OneSample`]).
 use crate::Sidedness;
 use crate::accum::moments::Variance;
 use crate::descriptive::{Ddof, need_n, need_one};
+use crate::dist::ContinuousCdf;
 use crate::error::StatError;
+use crate::htest::ad::{ad_sf, known_stat, normality_sf, normality_stat};
 use crate::htest::ci::{check_level, t_crit};
 use crate::htest::effect::hedges_g;
+use crate::htest::ks::{KsExact, kolmogorov_sf, smirnov_sf};
 use crate::htest::perm::{Exact, Null};
 use crate::htest::result::{
-    Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect,
+    Ci, EffectKind, EffectSize, Method, TestResult, analytic, check_h, effect, no_scheme,
+    two_sided_only,
 };
 use crate::htest::scale::{in_range, scale_down, scale_exp};
 use crate::htest::signed_rank::SignedRanks;
 use crate::htest::steps::{exact_sum, max_abs, whole_steps};
-use crate::htest::tails::t_p;
+use crate::htest::tails::{normal_p, t_p};
 use crate::math;
 use crate::{htest::perm, resample::draw_sign_flips};
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// One-sample t = (mean − mu0)/(sd/√n), sd ddof 1. Unchecked sd: the
 /// sign-flip draws of `x − mu0` are not rescaled, and a huge mu0 puts their
@@ -26,9 +34,9 @@ fn t_one(s: &Variance, mu0: f64) -> f64 {
 }
 
 /// The hypothesis of a [`OneSample`] fit.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
-pub enum OneSampleH {
+pub enum OneSampleH<'a> {
     /// The population mean (of the differences, for a paired fit) equals `mu0`.
     /// `Greater` is the alternative `mean > mu0`.
     #[doc(alias("t.test", "ttest_1samp", "ttest_rel"))]
@@ -44,11 +52,70 @@ pub enum OneSampleH {
         /// The centre of symmetry under the null hypothesis.
         mu0: f64,
     },
+    /// The data (the differences, for a paired fit) are symmetric (skewness
+    /// 0): D'Agostino's (1970) test of the sample skewness `g1`. Needs n ≥ 8.
+    #[doc(alias("skewtest", "agostino.test"))]
+    Skewness,
+    /// The data (the differences, for a paired fit) come from `dist`: the
+    /// one-sample Kolmogorov–Smirnov test with the finite-n null. Needs n ≥ 1.
+    #[doc(alias("ks", "ks.test", "ks_1samp", "kstest"))]
+    KolmogorovSmirnov {
+        /// The hypothesised continuous distribution, fully specified: a type
+        /// of [`crate::dist`] (feature `dist`) or your own `ContinuousCdf`.
+        dist: &'a dyn ContinuousCdf,
+        /// How the two-sided p-value is computed; the one-sided p-value is
+        /// always exact.
+        exact: KsExact,
+    },
+    /// The data (the differences, for a paired fit) come from `dist`: the
+    /// Anderson–Darling test with the finite-n null, which gives the tails of
+    /// `dist` more weight than `KolmogorovSmirnov` does. `TwoSided` only. Needs
+    /// n ≥ 1.
+    ///
+    /// The parameters of `dist` must not come from the same data: p would be far
+    /// too large. For a normal distribution with the mean and sd of the data use
+    /// [`OneSampleH::Normality`].
+    #[doc(alias("ad.test", "anderson", "goodness of fit"))]
+    AndersonDarling {
+        /// The hypothesised continuous distribution, fully specified: a type
+        /// of [`crate::dist`] (feature `dist`) or your own `ContinuousCdf`.
+        dist: &'a dyn ContinuousCdf,
+    },
+    /// Anderson–Darling: the data come from a normal distribution whose mean and
+    /// sd are not known. After a paired fit the data are the differences.
+    /// `TwoSided` only. Needs n ≥ 3.
+    ///
+    /// For a normal distribution with a known mean and sd use
+    /// [`OneSampleH::AndersonDarling`].
+    #[doc(alias("normal_ad", "ad.test", "anderson"))]
+    Normality,
+}
+
+impl fmt::Debug for OneSampleH<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Mean { mu0 } => f.debug_struct("Mean").field("mu0", &mu0).finish(),
+            Self::SignedRank { mu0 } => f.debug_struct("SignedRank").field("mu0", &mu0).finish(),
+            Self::Skewness => f.write_str("Skewness"),
+            Self::KolmogorovSmirnov { exact, .. } => f
+                .debug_struct("KolmogorovSmirnov")
+                .field("dist", &format_args!(".."))
+                .field("exact", &exact)
+                .finish(),
+            Self::AndersonDarling { .. } => f
+                .debug_struct("AndersonDarling")
+                .field("dist", &format_args!(".."))
+                .finish(),
+            Self::Normality => f.write_str("Normality"),
+        }
+    }
 }
 
 /// One sample, or the differences of paired samples, fitted once for the
 /// one-sample t-test, the t CI of the mean and Cohen's d, and for the Wilcoxon
-/// signed-rank test and its rank-biserial correlation.
+/// signed-rank test and its rank-biserial correlation, for D'Agostino's
+/// skewness test, the one-sample Kolmogorov–Smirnov and Anderson–Darling tests,
+/// and the Anderson–Darling test of normality.
 ///
 /// ```
 /// use commonstats::{EffectKind, Method, OneSample, OneSampleH, Sidedness};
@@ -84,6 +151,10 @@ impl OneSample {
     ///
     /// One value has no sd, so it has no t, CI or d; the signed-rank test and the
     /// unstandardised difference work.
+    ///
+    /// `Skewness`, `KolmogorovSmirnov` and `AndersonDarling` read the values as
+    /// given; for the last two ±∞ is an ordinary value. `Normality` gives NaN for
+    /// ±∞ and for values without spread.
     ///
     /// # Errors
     /// [`StatError::EmptyInput`] for an empty `x`.
@@ -122,6 +193,10 @@ impl OneSample {
     /// infinities gives a NaN difference. Omit pairs with
     /// [`crate::nan::complete_pairs`] first.
     ///
+    /// `Skewness`, `KolmogorovSmirnov` and `AndersonDarling` test these
+    /// differences. For them a difference beyond f64 counts as ±∞. `Normality`
+    /// tests them too, and takes such a difference at its true size.
+    ///
     /// # Errors
     /// [`StatError::MismatchedLengths`] when `a.len() != b.len()`; otherwise
     /// as [`OneSample::fit`] on the differences.
@@ -153,6 +228,35 @@ impl OneSample {
     /// sample empty, or the sample and zeros where the values are scaled).
     fn parts(&self) -> (&[f64], &[f64]) {
         self.x.split_at(self.s.count() as usize)
+    }
+
+    /// The values as the caller gave them, or their paired differences.
+    fn given(&self) -> Cow<'_, [f64]> {
+        let (x, pair) = self.parts();
+        if self.scale_exp == 0 {
+            return Cow::Borrowed(x);
+        }
+        // A scaled single sample is stored as a pair with zeros.
+        let (a, b) = pair.split_at(x.len());
+        Cow::Owned(a.iter().zip(b).map(|(a, b)| a - b).collect())
+    }
+
+    /// The rules shared by the tests of the sample's shape: no permutation
+    /// scheme, and a NaN value gives NaN before `test` checks n.
+    fn shape_test(
+        &self,
+        side: Sidedness,
+        method: Method,
+        test: impl FnOnce(&[f64]) -> Result<TestResult, StatError>,
+    ) -> Result<TestResult, StatError> {
+        if matches!(method, Method::Permutation { .. }) {
+            return Err(no_scheme());
+        }
+        let x = self.given();
+        if x.iter().any(|v| v.is_nan()) {
+            return Ok(analytic(f64::NAN, None, None, f64::NAN, side));
+        }
+        test(&x)
     }
 
     /// One-sample t-test: `statistic` = t = (mean − mu0)/(sd/√n) (sd ddof 1),
@@ -193,11 +297,141 @@ impl OneSample {
     /// enumerated (`tests/fixtures/htest_perm.json`). The signed-rank test flips
     /// the signs of the ranks, and its draws are W⁺ less its mean.
     ///
+    /// `Skewness`: the statistic is D'Agostino's Z, standard normal under
+    /// symmetry; `Greater` is positive skew. `df` is `None`. With `g1` the
+    /// Fisher–Pearson skewness of the sample (no bias correction, as
+    /// [`crate::skewness`]), `y = g1·√((n + 1)(n + 3)/(6(n − 2)))`,
+    /// `β₂ = 3(n² + 27n − 70)(n + 1)(n + 3)/((n − 2)(n + 5)(n + 7)(n + 9))`,
+    /// `W² = −1 + √(2(β₂ − 1))`, `δ = 1/√(½·ln W²)`, `α = √(2/(W² − 1))` and
+    /// `Z = δ·asinh(y/α)`. Each p tail comes from its own `erfc`, never as
+    /// `1 − p`. Statistic and p are NaN for constant data, ±∞, or NaN in the
+    /// data, and for a spread outside the skewness range of
+    /// [`crate::accum::moments::Moments`] without rescaling, which it applies for finite
+    /// data (that range depends on n: about 1.1e-100 to 1.1e99 for n = 1000). Cost
+    /// O(n). Matches `scipy.stats.skewtest` except at `y = 0`, where SciPy
+    /// replaces `y` by 1 and returns Z ≈ 1.01 for symmetric data, and this
+    /// returns Z = 0 (`tests/fixtures/htest_skew.json`).
+    ///
+    /// `KolmogorovSmirnov { dist, exact }`: with `F_i = dist.cdf(x_(i))` over the sorted
+    /// data, `Greater` gives `D⁺ = max(i/n − F_i)` (the empirical CDF above
+    /// `F`, as R and SciPy name it, the opposite of the crate's "A larger"
+    /// rule), `Less` gives `D⁻ = max(F_i − (i − 1)/n)` and `TwoSided` `D =
+    /// max(D⁺, D⁻)`; `df` is `None`. ±∞ in the data is an ordinary value (F = 0
+    /// or 1); NaN in the data gives NaN statistic and p. The p-value is the
+    /// finite-n tail, never `1 − cdf` of a small tail in f64. One-sided:
+    /// `P(D⁺_n ≥ d)` by the Birnbaum–Tingey (1951) sum of positive binomial
+    /// terms, exact under every `exact`. Two-sided: `P(D_n ≥ d)` with `w =
+    /// n·d²`: the exact Ruben–Gambino forms for `n·d ≤ 1`; `2·P(D⁺ ≥ d)` for
+    /// `d ≥ ½` (exact) and for `w ≥ 6` (the left-out `P(D⁺ ≥ d, D⁻ ≥ d)` is
+    /// under 2.3e-16 relative). Elsewhere [`KsExact`] chooses the
+    /// method. The table (`Auto` for n ≥ 12 and `w < 3.7`) holds the
+    /// eigenvalues and weights of Durbin's matrix as series in `1/(n·d)`, so
+    /// it is the exact null at every n. Durbin's matrix (`Always`, and `Auto`
+    /// outside the table for n < 40) takes one row of its n-th power and then
+    /// `1 − cdf`, both in double-double. The approximation (`Never`) is
+    /// `2·P(D⁺ ≥ d)` plus the `l ≥ 2` terms of the Pelz–Good (1976) expansion
+    /// through `n^{−3/2}` in its large-z form, and `1 −` the Pelz–Good series
+    /// itself below `w = 0.55`. `Auto` for the rest adds terms in `n^{−2}` to
+    /// `n^{−4}`, fitted to Durbin's matrix.
+    ///
+    /// Accuracy against Durbin's matrix in ball arithmetic and mpmath
+    /// (`tests/fixtures/htest_ks1.json`), n = 1 to 1e5 (the approximation to
+    /// 3e5), w = 0.1 to 18: one-sided within 2.3e-16 relative; two-sided by
+    /// Durbin's matrix or a closed form within 1.5e-16. The table is within
+    /// 3.4e-13 of the matrix on 1.3 million points with `⌈n·d⌉ ≤ 500`, and the
+    /// corrected approximation within 2.0e-15 on 50,480 (n = 40 to 40,000). The
+    /// approximation is worst near `w = 0.3` and within 1e-12 from `w = 4.5`
+    /// at every n ≥ 50; [`KsExact`] gives its error by n. Matches
+    /// `scipy.stats.kstest(method='exact')` within SciPy's own error (2e-5 at
+    /// n = 141). Cost: O(n log n) for the sort; the one-sided sum at most
+    /// n·(1 − d) binomial masses, and fewer than 256·max(1, 2/w) where `n·d >
+    /// 40 + 2w`; the approximation that plus a few `exp`; the table
+    /// and Durbin's matrix as [`KsExact`] gives.
+    ///
+    /// `AndersonDarling { dist }`: with `F_i` and `S_i` the `cdf` and `sf` of
+    /// `dist` at the sorted data, the statistic is `A² = −n − (1/n)·Σ (2i − 1)·
+    /// [ln F_i + ln S_(n+1−i)]`, computed as a compensated sum of positive terms,
+    /// because the formula subtracts two numbers of size n; `df` is `None`. The
+    /// logarithm of an `F_i` or `S_i` below the smallest normal f64 comes from
+    /// `ln_cdf` or `ln_sf`. Where the true `F_i` or `S_i` is 0 (a value outside
+    /// the support, or ±∞) or its logarithm is beyond f64, A² is ∞ and p is 0. NaN
+    /// in the data, or from `dist`, gives NaN statistic and p. A² is within
+    /// 1.2e-15 relative of mpmath on the samples of
+    /// `tests/fixtures/htest_ad.json`. On random normal samples against
+    /// `dist::Normal` it is within 1e-14 at n = 20,000 and 3e-14 at n = 200,000:
+    /// the rounding of the `cdf` and `sf` values adds up.
+    ///
+    /// p is the finite-n tail `P(A²_n ≥ A²)`: `1 − √(1 − 4·e^(−1 − A²))` for one
+    /// value, and otherwise from stored Chebyshev series, fitted to 80-bit
+    /// inversions of the Laplace transform of A²: for `A² < 20` a set for each n
+    /// below 28, and from there the limit for large n plus a correction in `1/n`;
+    /// for `A² ≥ 20` a series in A² and `A²/n`, except that below n = 8 the set of
+    /// n covers every A². Largest relative error at the reference values left out
+    /// of the fit (`tests/fixtures/ad_values.csv`, p down to the smallest normal
+    /// f64), which reach n = 700, and n = 1000 for A² from 22 to 125 and from 220:
+    ///
+    /// | n | A² | error of p |
+    /// |---|---|---|
+    /// | 2 to 8 | below 20 | 8.6e-15 |
+    /// | 2 to 7 | from 20 | 1.4e-14 |
+    /// | 9 to 27 | below 20 | 6.6e-13 |
+    /// | from 28 | below 20 | 2.1e-13 |
+    /// | from 8 | 20 to 2.5·n | 4.3e-13 |
+    /// | from 8 | from 20, above 2.5·n | 2.5e-13 |
+    /// | limit | any | 3.4e-14 |
+    ///
+    /// Between those n and the limit there are no reference values. Cost: O(n log
+    /// n) for the sort, then one `cdf` and one `sf` per value; the cost of p does
+    /// not grow with n.
+    ///
+    /// `Normality`: the same A², with `F_i = Φ(z_i)`, `S_i = Φ(−z_i)`, `z_i =
+    /// (x_(i) − mean)/sd` and the n − 1 sd; `df` is `None`. Statistic and p are
+    /// NaN for constant data, ±∞ or NaN in the data. The statistic is that of
+    /// `scipy.stats.anderson(x, 'norm')` and of R `nortest::ad.test`. It is
+    /// within 1e-14 relative of mpmath for n = 3 to 200,000, on the samples of
+    /// `tests/fixtures/htest_ad.json`, on random normal samples and on n − 1 equal
+    /// values with one other.
+    ///
+    /// p is `P(A²_n ≥ A²)` for a normal sample of n values, not Stephens'
+    /// formula, which `nortest` uses: from n = 10 a stored series in A² and
+    /// `1/n`, below that one in A² for each n. Its accuracy is stated, not held
+    /// to the limits of the crate. Largest relative error at the reference
+    /// values (`tests/fixtures/ad_normal_values.csv`, n = 3 to 20, 40, 60, 100
+    /// and the limit for large n, most of them also used in the fit):
+    ///
+    /// | p | n = 3 to 9 | from n = 10 |
+    /// |---|---|---|
+    /// | above 0.01 | 9.9e-5 | 3.3e-5 |
+    /// | 0.001 to 0.01 | 3.1e-4 | 1.8e-4 |
+    /// | 1e-5 to 0.001 | 3.4e-4 | 1.5e-3 |
+    /// | 1e-8 to 1e-5 | 6.6e-4 | 2.4e-2 |
+    ///
+    /// For p from 1e-8 to 1e-5 the reference values themselves are known only to
+    /// 8e-2 at n = 10 to 19. Below 1e-8, from n = 10, p comes from a formula:
+    /// against simulations at n = 10 to 1000 it is within 6% to 1e-15, 13% to
+    /// 1e-25 and 23% to 1e-40. Below 1e-40 its error is not measured. For n below
+    /// 10 the series cover every p, with an error of at most 5.2e-5 at the 18
+    /// reference values below 1e-8. Where all values but one are equal, A² is
+    /// the largest that n values can have, and p is 0 up to rounding. Cost:
+    /// O(n log n) for the sort, then two `erfc` per value; the cost of p does
+    /// not grow with n.
+    ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `mu0`;
-    /// [`StatError::TooFewObservations`] for `Mean` with one value. Under `Permutation`:
-    /// [`StatError::DomainError`] when `n_perm` is 0, and [`StatError::TooLarge`]
-    /// when it is above `u32::MAX` or its draws do not fit in memory.
+    /// [`StatError::TooFewObservations`] for `Mean` with one value, and for
+    /// `Skewness` when n < 8 and `Normality` when n < 3 (checked after the NaN
+    /// rule: data with a NaN gives NaN, not this error);
+    /// [`StatError::TooLarge`] for two-sided `KolmogorovSmirnov` under
+    /// `KsExact::Always` when Durbin's matrix would pass `k = ⌈n·d⌉ = 500`.
+    /// [`StatError::Unsupported`] for `AndersonDarling` and `Normality` with a
+    /// side other than `TwoSided`.
+    /// Under `Permutation`: [`StatError::Unsupported`] for `Skewness`,
+    /// `KolmogorovSmirnov`, `AndersonDarling` and `Normality`; for the others
+    /// [`StatError::DomainError`] when `n_perm` is 0, and
+    /// [`StatError::TooLarge`] when it is above `u32::MAX` or its draws do not fit
+    /// in memory.
+    // Inlined at every call, so a program links only the code and tables of the hypotheses it uses.
+    #[inline(always)]
     pub fn test(
         &self,
         h: OneSampleH,
@@ -207,6 +441,36 @@ impl OneSample {
         let mu0 = match h {
             OneSampleH::Mean { mu0 } => mu0,
             OneSampleH::SignedRank { mu0 } => return self.signed_rank_test(mu0, side, method),
+            OneSampleH::Skewness => {
+                return self.shape_test(side, method, |x| {
+                    let n = x.len();
+                    if n < 8 {
+                        return Err(StatError::TooFewObservations { needed: 8, got: n });
+                    }
+                    let z = skew_z(crate::skewness(x)?, n as f64);
+                    Ok(analytic(z, None, None, normal_p(z, side), side))
+                });
+            }
+            OneSampleH::KolmogorovSmirnov { dist, exact } => {
+                return self.shape_test(side, method, |x| ks_test(x, dist, side, exact));
+            }
+            OneSampleH::AndersonDarling { dist } => {
+                two_sided_only(side)?;
+                return self.shape_test(side, method, |x| {
+                    let a = known_stat(x, dist);
+                    Ok(analytic(a, None, None, ad_sf(x.len(), a), side))
+                });
+            }
+            OneSampleH::Normality => {
+                two_sided_only(side)?;
+                return self.shape_test(side, method, |_| {
+                    // The values as fitted: z has no scale.
+                    let x = self.parts().0;
+                    need_n(3, x.len())?;
+                    let a = normality_stat(x, &self.s);
+                    Ok(analytic(a, None, None, normality_sf(x.len(), a), side))
+                });
+            }
         };
         check_h(mu0)?;
         need_n(2, self.s.count() as usize)?;
@@ -345,7 +609,8 @@ impl OneSample {
     ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `mu0`;
-    /// [`StatError::Unsupported`] for [`OneSampleH::SignedRank`];
+    /// [`StatError::Unsupported`] for every hypothesis but
+    /// [`OneSampleH::Mean`];
     /// [`StatError::ProbabilityOutOfRange`] if `level` ∉ (0, 1);
     /// [`StatError::TooFewObservations`] for one value.
     pub fn ci(&self, h: OneSampleH, level: f64) -> Result<Ci, StatError> {
@@ -353,6 +618,14 @@ impl OneSample {
             OneSampleH::Mean { mu0 } => mu0,
             OneSampleH::SignedRank { .. } => {
                 return Err(StatError::Unsupported("the signed-rank test has no CI"));
+            }
+            OneSampleH::Skewness
+            | OneSampleH::KolmogorovSmirnov { .. }
+            | OneSampleH::AndersonDarling { .. }
+            | OneSampleH::Normality => {
+                return Err(StatError::Unsupported(
+                    "only the mean has a confidence interval",
+                ));
             }
         };
         check_h(mu0)?;
@@ -380,7 +653,8 @@ impl OneSample {
     ///
     /// # Errors
     /// [`StatError::DomainError`] for a NaN `mu0`;
-    /// [`StatError::Unsupported`] for any other kind;
+    /// [`StatError::Unsupported`] for any other kind, and for `Skewness`,
+    /// `KolmogorovSmirnov`, `AndersonDarling` and `Normality` whatever the kind;
     /// [`StatError::TooFewObservations`] for d and g of one value.
     pub fn effect_size(&self, h: OneSampleH, kind: EffectKind) -> Result<EffectSize, StatError> {
         let mu0 = match h {
@@ -391,6 +665,14 @@ impl OneSample {
                     let ranks = || SignedRanks::new(&self.differences(mu0));
                     (k == EffectKind::RankBiserial).then(|| ranks().rank_biserial())
                 });
+            }
+            OneSampleH::Skewness
+            | OneSampleH::KolmogorovSmirnov { .. }
+            | OneSampleH::AndersonDarling { .. }
+            | OneSampleH::Normality => {
+                return Err(StatError::Unsupported(
+                    "Skewness, KolmogorovSmirnov, AndersonDarling and Normality have no effect size",
+                ));
             }
         };
         check_h(mu0)?;
@@ -410,4 +692,46 @@ impl OneSample {
             _ => None,
         })
     }
+}
+
+/// The one-sample KS statistic for `side` and its exact p-value.
+fn ks_test(
+    x: &[f64],
+    dist: &dyn ContinuousCdf,
+    side: Sidedness,
+    exact: KsExact,
+) -> Result<TestResult, StatError> {
+    let (n, nf) = (x.len(), x.len() as f64);
+    let (mut dp, mut dm) = (0.0f64, 0.0f64);
+    for (i, x) in math::sorted_total(x).into_iter().enumerate() {
+        let f = dist.cdf(x);
+        // f64::max would skip a NaN cdf.
+        if f.is_nan() {
+            return Ok(analytic(f64::NAN, None, None, f64::NAN, side));
+        }
+        dp = dp.max((i + 1) as f64 / nf - f);
+        dm = dm.max(f - i as f64 / nf);
+    }
+    let (d, p) = match side {
+        Sidedness::Greater => (dp, smirnov_sf(n, dp)),
+        Sidedness::Less => (dm, smirnov_sf(n, dm)),
+        Sidedness::TwoSided => (dp.max(dm), kolmogorov_sf(n, dp.max(dm), exact)?),
+    };
+    Ok(analytic(d, None, None, p, side))
+}
+
+/// D'Agostino's Z of the skewness `g1` of `n ≥ 8` values; NaN for NaN `g1`.
+fn skew_z(g1: f64, n: f64) -> f64 {
+    let y = g1 * math::sqrt((n + 1.0) * (n + 3.0) / (6.0 * (n - 2.0)));
+    let b2 = 3.0 * (n * n + 27.0 * n - 70.0) * (n + 1.0) * (n + 3.0)
+        / ((n - 2.0) * (n + 5.0) * (n + 7.0) * (n + 9.0));
+    let w2 = -1.0 + math::sqrt(2.0 * (b2 - 1.0));
+    let delta = 1.0 / math::sqrt(0.5 * math::log(w2));
+    let alpha = math::sqrt(2.0 / (w2 - 1.0));
+    let u = y / alpha;
+    let asinh = math::copysign(
+        libm::log1p(math::fabs(u) + u * u / (1.0 + math::sqrt(1.0 + u * u))),
+        u,
+    );
+    delta * asinh
 }

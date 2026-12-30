@@ -265,12 +265,9 @@ fn effect_sizes_match_r_effectsize() {
             "cor" => Bivariate::fit(&c.a, &c.b, CorMethod::Pearson)
                 .unwrap()
                 .effect_size(BivariateH::Zero, kind),
-            "counts" => Counts::fit(&c.observed).unwrap().effect_size(
-                CountsH::Gof {
-                    expected: &c.gof_expected,
-                },
-                kind,
-            ),
+            "counts" => Counts::fit(&c.observed)
+                .unwrap()
+                .effect_size(CountsH::Expected(&c.gof_expected), kind),
             other => panic!("unknown fit {other}"),
         }
         .unwrap();
@@ -287,9 +284,7 @@ fn errors_follow_the_hypothesis() {
     let groups = Groups::fit(&g).unwrap();
     let table = Table::fit(&g).unwrap();
     let counts = Counts::fit(&[3., 5., 7.]).unwrap();
-    let gof = CountsH::Gof {
-        expected: &[5., 5., 5.],
-    };
+    let gof = CountsH::Expected(&[5., 5., 5.]);
     let two = TwoSample::fit(&[1., 2., 3.], &[2., 4., 5.]).unwrap();
     let one = OneSample::fit(&[1., 2., 3.]).unwrap();
     let mu = OneSampleH::Mean { mu0: 0.0 };
@@ -329,13 +324,7 @@ fn errors_follow_the_hypothesis() {
     );
     assert_eq!(
         counts
-            .test(
-                CountsH::Gof {
-                    expected: &[1., 2.]
-                },
-                Sidedness::TwoSided,
-                AN
-            )
+            .test(CountsH::Expected(&[1., 2.]), Sidedness::TwoSided, AN)
             .map(drop),
         Err(StatError::MismatchedLengths { a: 3, b: 2 })
     );
@@ -369,9 +358,7 @@ fn errors_follow_the_hypothesis() {
 #[test]
 fn gof_rescales_expected_proportions() -> Result<(), StatError> {
     let f = Counts::fit(&[10.0, 20.0, 30.0, 40.0])?;
-    let h = CountsH::Gof {
-        expected: &[0.25; 4],
-    };
+    let h = CountsH::Expected(&[0.25; 4]);
     let r = f.test(h, Sidedness::TwoSided, Method::Analytic)?;
     assert!((r.statistic - 20.0).abs() < 1e-12, "χ² {}", r.statistic);
     let w = f.effect_size(h, EffectKind::CohenW)?;

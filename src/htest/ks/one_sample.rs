@@ -3,11 +3,40 @@ use super::ks_table::{COEF, LEN, PIECES};
 use crate::accum::{Accumulator, simple::Sum};
 use crate::dd::{Dd, dd_add, dd_div, dd_mul, dd_neg, dd_sqrt, two_prod, two_sum};
 use crate::error::StatError;
-use crate::htest::gof::KsExact;
 use crate::math::{self, pow2};
 use crate::special::elementary::stirling_del;
 use crate::special::masses::binom_mass;
 use alloc::vec::Vec;
+
+/// How the two-sided one-sample Kolmogorov–Smirnov p-value of
+/// [`OneSampleH::KolmogorovSmirnov`](crate::htest::OneSampleH::KolmogorovSmirnov)
+/// is computed where no closed form applies: from a table, by Durbin's exact
+/// matrix, or by the large-n approximation with or without a correction. With
+/// `k = ⌈n·d⌉` (`d` the statistic, `w = n·d²`), Durbin's matrix is m × m with
+/// `m = 2k − 1`; it costs at most O(m³·log n) double-double operations and
+/// `48·m²` bytes. The table holds the matrix's eigenvalues as series in
+/// `1/(n·d)` and costs under 1 µs at any n. The approximation costs about as
+/// much as the one-sided p-value.
+/// [`OneSample::test`](crate::htest::OneSample::test) gives the regions and how
+/// each was measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum KsExact {
+    /// The table for n ≥ 12 and `w < 3.7`, which is p above about 1e-3.
+    /// Outside it Durbin's matrix for n < 40, and the corrected approximation
+    /// from there. The relative error is at most 3.4e-13 with the table, and
+    /// above 1e-14 only for p below 0.05; at most 1.5e-16 with the matrix and
+    /// 2.0e-15 with the corrected approximation.
+    #[default]
+    Auto,
+    /// Durbin's matrix up to `k = 500` (m = 999: 48 MB, about 0.4 s at n =
+    /// 5e4); above it the test returns [`StatError::TooLarge`]. Within
+    /// 1.5e-16 relative.
+    Always,
+    /// The approximation without the correction. Relative error up to about
+    /// 0.07/n² from n = 50, more below: 3.5e-2 at n = 3, 1.9e-3 at n = 10.
+    Never,
+}
 
 /// `P(K > z)` of the Kolmogorov limit distribution. For `z ≥ 1` the
 /// alternating series `2·Σ (−1)^(k−1)·e^(−2k²z²)`; below 1 the theta form

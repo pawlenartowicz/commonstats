@@ -1749,7 +1749,18 @@ fn b4_prop_big(c: &mut Ctx) {
 
 // ---------------------------------------------------------------- B5 sizes
 
-const SZ: [usize; 7] = [0, 1, 1 << 31, 1 << 32, 1 << 53, usize::MAX / 2, usize::MAX];
+// 0 where `usize` has 32 bits.
+const SIZE_P32: usize = (1u64 << 32) as usize;
+const SIZE_P53: usize = (1u64 << 53) as usize;
+const SZ: [usize; 7] = [
+    0,
+    1,
+    1 << 31,
+    SIZE_P32,
+    SIZE_P53,
+    usize::MAX / 2,
+    usize::MAX,
+];
 fn mismatch(want: u128, got: usize) -> bool {
     want != got as u128
 }
@@ -1889,7 +1900,7 @@ fn b5_density(c: &mut Ctx) {
     for &x in &data {
         dig.update(x);
     }
-    for k in [0usize, 1, 1 << 53, usize::MAX / 2, usize::MAX] {
+    for k in [0usize, 1, SIZE_P53, usize::MAX / 2, usize::MAX] {
         run(
             c,
             || format!("accum::quantile_edges(&digest_of_1_to_20, {k})"),

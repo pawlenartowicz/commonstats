@@ -4,8 +4,9 @@
 //! `test`, `ci` or `effect_size` of a hypothesis; a fit has only the ones that
 //! exist for it. Test statistics come off the accumulators; p-values come
 //! straight from the `special` functions. No test needs the `dist` feature:
-//! `GofH::Ks`, the one-sample Kolmogorov–Smirnov test against a distribution,
-//! takes any `ContinuousCdf`, and the feature adds the ready-made ones.
+//! `OneSampleH::KolmogorovSmirnov` and `OneSampleH::AndersonDarling`, the tests of
+//! a sample against a distribution, take any `ContinuousCdf`, and the feature adds
+//! the ready-made ones.
 //!
 //! ## Choosing a test
 //!
@@ -16,6 +17,9 @@
 //! | The same, at a level such as 0.001 with small groups | two groups | [`TwoSample::fit`], [`TwoSampleH::Rank`] with [`RankMethod::MannWhitney`] |
 //! | Does the mean difference differ from 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::Mean`] |
 //! | Do the differences tend to one side of 0? | pairs | [`OneSample::fit_paired`], [`OneSampleH::SignedRank`] |
+//! | Do two groups have the same distribution? | two groups | [`TwoSample::fit`], [`TwoSampleH::AndersonDarling`] |
+//! | Do the data come from a normal distribution? | one group | [`OneSample::fit`], [`OneSampleH::Normality`] |
+//! | Do the data come from a given distribution, its parameters not estimated from them? | one group | [`OneSample::fit`], [`OneSampleH::AndersonDarling`], or [`OneSampleH::KolmogorovSmirnov`], which gives the tails less weight |
 //!
 //! ```
 //! use commonstats::htest::*;
@@ -53,6 +57,10 @@
 //! | SciPy `ttest_ind(a, b)` | [`TwoSampleH::Mean`] | SciPy's default is Student's t. Here [`VarAssumption::default`] is Welch, as in R's `t.test`. |
 //! | R `fisher.test(m)`, SciPy `fisher_exact(m)` | [`TableH::Independence`] with [`TableMethod::Exact`] | 2×2 tables only. The two-sided p is twice the smaller tail, so it always agrees with the interval. R and SciPy sum the outcomes no more likely than the observed one, which differs unless two row or column totals are equal. |
 //! | R `chisq.test(m)`, SciPy `chi2_contingency(m)` | [`TableH::Independence`] with [`TableMethod::ChiSqCorr`] for a 2×2 table, [`TableMethod::ChiSq`] for a larger one | They apply Yates' correction to a 2×2 table by default. Here [`TableMethod::default`] is Fisher's exact test for one. |
+//! | R `nortest::ad.test(x)`, statsmodels `normal_ad(x)` | [`OneSampleH::Normality`] | The statistic is the same. Their p is Stephens' formula. For p above 0.01 it is within 10% of the p here from n = 8 and within 6% from n = 20. `nortest` needs 8 values, this test 3. |
+//! | SciPy `anderson(x)` | [`OneSampleH::Normality`] | The statistic is the same. SciPy before 1.17 gives critical values and no p. From 1.17, `method='interpolate'` gives a p kept between 0.01 and 0.15. |
+//! | R `goftest::ad.test(x, "pnorm", mean, sd)` | [`OneSampleH::AndersonDarling`] with `dist::Normal` | The statistic is the same. R's p has an absolute error of up to 1e-4 from n = 7, so a small one can be far off: at n = 10 and A² = 15 it is 6e-5, where p is 9.4e-8. |
+//! | SciPy `anderson_ksamp([a, b])` | [`TwoSampleH::AndersonDarling`] | SciPy standardizes the statistic and by default uses midranks: with `variant='right'` (`midrank=False` before 1.17) it is (A² − 1)/σ, with A² the statistic here and σ its sd without ties. Its p is kept between 0.001 and 0.25. |
 //!
 //! ## What the accuracy table covers
 //!
@@ -61,7 +69,9 @@
 //! Smirnov D without ties, and the one-sample D⁺ and D under `KsExact::Auto`.
 //! It also has the Kolmogorov limit, which no p-value uses. The accuracy of the
 //! two-sample Kolmogorov–Smirnov p-value with ties, and of its large-sample
-//! form, is in the docs of [`TwoSample::test`].
+//! form, is in the docs of [`TwoSample::test`]. The Anderson–Darling p-values are
+//! approximations; their measured errors are in the docs of [`OneSample::test`]
+//! and [`TwoSample::test`].
 //!
 //! Speed exception for the rank-sum p-value with ties, where it comes from a
 //! Fourier inversion (rule in the docs of [`TwoSample::test`]): the absolute error
@@ -78,22 +88,22 @@
 //! |---|---|
 //! | `Mann–Whitney exact: P(U ≤ k)` | 3.6e-14 / 3.6e-14 |
 //! | `Mann–Whitney exact: P(U > k)` | 7.8e-14 / 7.8e-14 |
-//! | `TwoSampleH::Ks: P(D > k/lcm(m, n))` | 9.2e-15 / 9.2e-15 |
+//! | `TwoSampleH::KolmogorovSmirnov: P(D > k/lcm(m, n))` | 9.2e-15 / 9.2e-15 |
 //! | `Kolmogorov limit: P(K > z)` | 1.1e-15 / 1.9e-14 |
-//! | `GofH::Ks one-sided: P(D⁺ ≥ d)` | 8.6e-16 / 2.3e-15 |
-//! | `GofH::Ks two-sided: P(D ≥ d)` | 1.7e-13 / 1.8e-13 |
+//! | `OneSampleH::KolmogorovSmirnov one-sided: P(D⁺ ≥ d)` | 8.6e-16 / 2.3e-15 |
+//! | `OneSampleH::KolmogorovSmirnov two-sided: P(D ≥ d)` | 1.7e-13 / 1.8e-13 |
 //!
 //! - Exception for `Mann–Whitney exact` when `min(m, n) >= 22 and m + n >= 58 and U within 3.3 sd of its mean and p < 0.1`: speed exception, p is ½ less a Fourier sum with an absolute error of about 1e-16; counting takes 2 to 20 times longer (worst relative error 7.8e-14 over 10 rows, 6.2e-13 over 264,000 other points).
-//! - Exception for `GofH::Ks one-sided: P(D⁺ ≥ d)` when `n == 32 and x / scale < 0.01`: the sf steps backwards by one ulp between neighbouring points near sf 0.99 at n = 32, x = 7.8e-3 (libm build only) (1 point).
-//! - Exception for `GofH::Ks two-sided: P(D ≥ d)` when `n >= 12 and n·d² < 3.7 and p < 0.015`: speed exception, p is 1 − cdf there and the cdf comes from stored series; the exact matrix costs 14 to 230 times more at n = 17 to 80 (worst relative error 1.8e-13 over 7 rows, 3.4e-13 over 1.3 million random points).
+//! - Exception for `OneSampleH::KolmogorovSmirnov one-sided: P(D⁺ ≥ d)` when `n == 32 and x / scale < 0.01`: the sf steps backwards by one ulp between neighbouring points near sf 0.99 at n = 32, x = 7.8e-3 (libm build only) (1 point).
+//! - Exception for `OneSampleH::KolmogorovSmirnov two-sided: P(D ≥ d)` when `n >= 12 and n·d² < 3.7 and p < 0.015`: speed exception, p is 1 − cdf there and the cdf comes from stored series; the exact matrix costs 14 to 230 times more at n = 17 to 80 (worst relative error 1.8e-13 over 7 rows, 3.4e-13 over 1.3 million random points).
 //! <!-- accuracy:end -->
+mod ad;
 mod anova;
 mod chi2;
 pub(crate) mod ci;
 mod cor;
 mod effect;
 mod fisher;
-mod gof;
 mod ks;
 mod logistic;
 mod mann_whitney_table;
@@ -124,7 +134,7 @@ pub use crate::Sidedness;
 pub use anova::{Groups, GroupsH};
 pub use chi2::{Counts, CountsH, Table, TableH, TableMethod};
 pub use cor::{Bivariate, BivariateH, CorMethod};
-pub use gof::{Gof, GofH, KsExact};
+pub use ks::KsExact;
 pub use logistic::{Logistic, LogisticH};
 pub use ols::{Ols, OlsH};
 pub use one_sample::{OneSample, OneSampleH};
@@ -133,9 +143,10 @@ pub use proportion::{Proportion, ProportionH, ProportionMethod};
 pub use result::{Ci, EffectKind, EffectSize, Group, Method, PermInfo, TestResult};
 pub use two_sample::{RankMethod, TwoSample, TwoSampleH, VarAssumption};
 
-/// The null distributions behind the rank-sum, Kolmogorov–Smirnov, Spearman
-/// and Kendall p-values, at given sizes and without data, for
-/// `tests/accuracy.rs` and `tests/htest_rankcor_oracle.rs`.
+/// The null distributions behind the rank-sum, Kolmogorov–Smirnov,
+/// Anderson–Darling, Spearman and Kendall p-values, at given sizes and without
+/// data, for `tests/accuracy.rs`, `tests/htest_ad_oracle.rs` and
+/// `tests/htest_rankcor_oracle.rs`.
 /// Not part of the API.
 #[doc(hidden)]
 pub mod null {
@@ -153,7 +164,7 @@ pub mod null {
     }
 
     /// `P(D > k/lcm(m, n))` of the two-sided two-sample Smirnov D with no
-    /// ties, the two-sided p-value of `TwoSampleH::Ks` at
+    /// ties, the two-sided p-value of `TwoSampleH::KolmogorovSmirnov` at
     /// `m·n·D = (k + 1)·gcd(m, n)`. 1 for `k < 0`.
     pub fn smirnov2_sf(k: i64, m: usize, n: usize) -> f64 {
         let (mut a, mut b) = (m as u64, n as u64);
@@ -191,13 +202,30 @@ pub mod null {
         super::ks::kolmogorov_limit_sf(z)
     }
 
-    /// `P(D⁺_n ≥ d)`, the one-sided p-value of `GofH::Ks`.
+    /// `P(D⁺_n ≥ d)`, the one-sided p-value of `OneSampleH::KolmogorovSmirnov`.
     pub fn smirnov_sf(n: usize, d: f64) -> f64 {
         super::ks::smirnov_sf(n, d)
     }
 
-    /// `P(D_n ≥ d)`, the two-sided p-value of `GofH::Ks` under `KsExact::Auto`.
+    /// `P(D_n ≥ d)`, the two-sided p-value of `OneSampleH::KolmogorovSmirnov`
+    /// under `KsExact::Auto`.
     pub fn kolmogorov_sf(n: usize, d: f64) -> f64 {
         super::ks::kolmogorov_sf(n, d, super::KsExact::Auto).unwrap_or(f64::NAN)
+    }
+
+    /// `P(A²_n ≥ a)`, the p-value of `OneSampleH::AndersonDarling`.
+    pub fn ad_sf(n: usize, a: f64) -> f64 {
+        super::ad::ad_sf(n, a)
+    }
+
+    /// `P(A²_n ≥ a)` with the mean and sd estimated, the p-value of
+    /// `OneSampleH::Normality`; NaN for `n < 3`.
+    pub fn ad_normal_sf(n: usize, a: f64) -> f64 {
+        super::ad::normality_sf(n, a)
+    }
+
+    /// `P(A²_n ≥ a)` in the limit of large n.
+    pub fn ad_limit_sf(a: f64) -> f64 {
+        super::ad::limit_sf(a)
     }
 }

@@ -163,7 +163,12 @@ fn histogram_oracle_edges_counts_density() {
 fn samples() -> [Vec<f64>; 3] {
     let mut rng = CommonStatsRng::new(3, 0);
     let normal: Vec<f64> = (0..1000)
-        .map(|_| (0..12).map(|_| rng.uniform()).sum::<f64>() - 6.0)
+        .map(|_| {
+            (0..12)
+                .map(|_| f64::from(rng.next_u32()) / 4_294_967_296.0)
+                .sum::<f64>()
+                - 6.0
+        })
         .collect();
     let rounded = normal.iter().map(|x| (x * 2.0).round() / 2.0).collect();
     let groups = (normal.iter().enumerate())

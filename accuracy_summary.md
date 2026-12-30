@@ -80,6 +80,12 @@ These p-values are exact up to some sample size and approximate above it. The er
 | | series approximation with a fitted correction: two-sided, n ≥ 40 and 3.7 ≤ n·D² < 6 | 0 | 2.0e-15 | 1.4e-13 | 4.7e-11 |
 | Kolmogorov–Smirnov, two samples | exact: up to about 50,000 values a sample, at any size when nA = nB without ties | 1.9e-16 | 2e-13 | 1.6e-16 | 15% |
 | | large-sample approximation: larger samples | 0.02% | 6% | 0.2% | 55% |
+| Anderson–Darling, against a distribution | stored series: every n | 1.3e-14 | 6.6e-13 | not measured | not measured |
+| Anderson–Darling, normality | stored series: every n | 0.0005% | 0.03% | not measured | not measured |
+| Anderson–Darling, two samples | exact: 10 against 10 and other small samples, one value against any number, few distinct values | 0 | 3.3e-16 | not measured | not measured |
+| | sum on 1000 to 8000 steps: up to 240 values in the smaller sample, or fewer than 100 of them expected outside the largest group of equal values | 0.8% | from a third too small to 5 times too large, where a third or more of the values are equal and the smaller sample has few outside them | not measured | not measured |
+| | limit distribution: without ties, from nA·nB = 40,000 and 20 values in the smaller sample | 0.2% | 2.0% | not measured | not measured |
+| | normal approximation: other large samples with ties | 1.1% | 18% | not measured | not measured |
 
 - The worst Mann–Whitney error is for 147 values against 30,654 with 86% of all values equal.
 - Speed exception: for a small sample against a large one with ties, the exact Mann–Whitney p-value has an absolute error below 1e-14. Its relative error is above 1e-12 for small p, up to 1e-5 at p = 1e-9.
@@ -87,6 +93,7 @@ These p-values are exact up to some sample size and approximate above it. The er
 - Speed exception: without ties, the Mann–Whitney p-value of samples of at least 22 values, 58 together, has a relative error of up to 6.2e-13 for p below 0.1.
 - Approximate p-values get worse below 0.001. Mann–Whitney with rounded ranks is up to 8% off near p = 1e-8. Spearman's without ties at n = 21 is within 0.3% down to p = 1e-6 and 2.1% down to 1e-10. Kendall's without ties at n = 101 is within 0.5% down to p = 1e-6.
 - The rows with ties are for 10 to 50 values with 3 to 20 distinct levels. The true p behind the two rows of Pearson curves comes from a million permutations, whose own error is about as large as the errors shown.
+- The Anderson–Darling errors for a distribution and for normality are relative to the reference values in `tests/fixtures/`. Of the two-sample ones, those of the sum and of the normal approximation are from random cases against simulation, whose own error is about 0.4% at p = 0.05, 1% at 0.01 and 3% at 0.001. Those of the limit distribution are against the sum.
 - With ties and one dominant value in each sample, Spearman's and Kendall's approximate p can be about half of the true one. This was the worst of 1428 samples of up to 20,000 values. With three equally common values in both samples and about 120 pairs, Spearman's is up to 23% off. Below 1e-5 p can be 10 times too small and more. `Method::Permutation` avoids the approximation.
 
 ## `TDigest`

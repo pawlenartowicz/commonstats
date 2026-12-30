@@ -86,6 +86,25 @@ pub(crate) fn erfcx(z: f64) -> f64 {
     FRAC_1_SQRT_PI / t
 }
 
+/// `ln Φ(−z)`, the log of the standard normal upper tail. For `z < 0` the
+/// tail is above ½ and its log is `log1p(−½·erfc(−z/√2))`, the small lower
+/// tail taken directly. For `z ≥ 0`, `ln(½·erfc(z/√2))` while that is
+/// normal; past it (`z ≳ 37.5`) `Φ(−z) = ½·e^{−z²/2}·erfcx(z/√2)`, so
+/// `ln Φ(−z) = −z²/2 + ln(½·erfcx(z/√2))`, both terms negative (no
+/// cancellation). `−(z/2)·z` overflows only where `z²/2` does.
+pub(crate) fn ln_norm_upper(z: f64) -> f64 {
+    let u = z / core::f64::consts::SQRT_2;
+    if z < 0.0 {
+        return libm::log1p(-0.5 * erfc(-u));
+    }
+    let q = 0.5 * erfc(u);
+    if q >= f64::MIN_POSITIVE {
+        math::log(q)
+    } else {
+        -(0.5 * z) * z + math::log(0.5 * erfcx(u))
+    }
+}
+
 /// Gamma function Γ(x) via libm::tgamma, for every real x: +∞ at +0, −∞ at −0,
 /// NaN at the other poles (the negative integers) and at −∞. Same convention as
 /// `scipy.special.gamma`; checked against the reference values

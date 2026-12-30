@@ -5,7 +5,7 @@
 
 Areas: special htest dist density transform descriptives dist_extreme htest_fits htest_perm htest_rank multi linalg
 linalg_scales htest_ols htest_ols_weird htest_ols_large htest_cor_near htest_logistic htest_logistic_skewed
-htest_rankcor htest_signedrank.
+htest_rankcor htest_signedrank htest_ad.
 mpmath/scipy/numpy/statsmodels/Rscript are *generation-time* tools only — never crate or CI dependencies (CI runs only
 `cargo test` against the committed fixtures).
 
@@ -4049,6 +4049,195 @@ def gen_htest_signedrank():
     print(f"wrote htest_signedrank.json ({len(rows)} rows, {len(large)} large)")
 
 
+def _ad_truth(dist, x):
+    """A² of `x` against `dist` by the textbook sum,
+    −n − (1/n)·Σ (2i − 1)·[ln F(x_(i)) + ln S(x_(n+1−i))], at the working precision."""
+    logs = {"normal": lambda v: (mp.log(mp.ncdf(v)), mp.log(mp.ncdf(-v))),
+            "uniform": lambda v: (mp.log(v), mp.log(1 - v)),
+            "exponential": lambda v: (mp.log(-mp.expm1(-v)), -v)}[dist]
+    n = len(x)
+    pairs = [logs(v) for v in sorted(mp.mpf(v) for v in x)]
+    return -n - mp.fsum((2 * i + 1) * (pairs[i][0] + pairs[n - 1 - i][1]) for i in range(n)) / n
+
+
+def _ad2_truth(a, b):
+    """The two-sample A² = (1/(m·n))·Σ_j l_j·(N·M_j − m·B_j)²/(B_j·(N − B_j)) over the tie groups but the last,
+    and the share of the C(N, m) splits of the pooled values with one at least as large, as fractions."""
+    pooled = sorted(set(a + b))
+    sizes = [(a + b).count(v) for v in pooled]
+    m, big = len(a), len(a) + len(b)
+    ends = list(itertools.accumulate(sizes))[:-1]
+    unit = math.lcm(*(e * (big - e) for e in ends))
+    weight = [t * unit // (e * (big - e)) for t, e in zip(sizes, ends)]
+    # For each count of A so far: how many ways lead to each value of m·n·unit·A².
+    ways, seen, stat = {0: {0: 1}}, 0, 0
+    for v, t, e, w in zip(pooled, sizes, ends, weight):
+        seen += a.count(v)
+        stat += w * (big * seen - m * e) ** 2
+        after = {}
+        for k, by_stat in ways.items():
+            for x in range(min(t, m - k) + 1):
+                to, add = after.setdefault(k + x, {}), w * (big * (k + x) - m * e) ** 2
+                for q, c in by_stat.items():
+                    to[q + add] = to.get(q + add, 0) + c * math.comb(t, x)
+        ways = after
+    hit = total = 0
+    for k, by_stat in ways.items():
+        last = math.comb(sizes[-1], m - k)
+        total += last * sum(by_stat.values())
+        hit += last * sum(c for q, c in by_stat.items() if q >= stat)
+    assert total == math.comb(big, m)
+    return Fraction(stat, m * (big - m) * unit), Fraction(hit, total)
+
+
+def _ad2_simulated(rng, runs, m, tail, draws=1_000_000):
+    """A split of tie groups, given as runs of (how many groups, their size), with A² near its upper `tail`
+    quantile: the counts of the first sample of `m` values in the groups, the share of `draws` other random
+    splits with an A² at least as large, and its standard error."""
+    sizes = [size for groups, size in runs for _ in range(groups)]
+    big, batch = sum(sizes), 100_000
+
+    def draw():
+        seen, left, stat, counts = 0, np.full(batch, m), np.zeros(batch), []
+        for size in sizes[:-1]:
+            counts.append(rng.hypergeometric(size, big - seen - size, left))
+            seen, left = seen + size, left - counts[-1]
+            stat += size / (seen * (big - seen)) * (big * (m - left) - m * seen).astype(float) ** 2
+        return stat, [*counts, left]
+
+    stat, counts = draw()
+    at = np.argsort(-stat)[int(tail * batch)]
+    # Equal A² can differ by rounding.
+    least = stat[at] * (1 - 1e-11)
+    p = sum(int((draw()[0] >= least).sum()) for _ in range(draws // batch)) / draws
+    return [int(c[at]) for c in counts], p, math.sqrt(p * (1 - p) / draws)
+
+
+def _ad2_sd(m, n):
+    """sd of the two-sample A², which SciPy divides by (Scholz & Stephens 1987, k = 2)."""
+    big, h_n = m + n, Fraction(1, m) + Fraction(1, n)
+    h = sum(Fraction(1, i) for i in range(1, big))
+    g = sum(Fraction(1, (big - i) * j) for i in range(1, big - 1) for j in range(i + 1, big))
+    a = (4 * g - 6) + (10 - 6 * g) * h_n
+    b = (2 * g - 4) * 4 + 16 * h + (2 * g - 14 * h - 4) * h_n - 8 * h + 4 * g - 6
+    c = (6 * h + 2 * g - 2) * 4 + (4 * h - 4 * g + 6) * 2 + (2 * h - 6) * h_n + 4 * h
+    d = (2 * h + 6) * 4 - 8 * h
+    return math.sqrt((a * big**3 + b * big**2 + c * big + d) / ((big - 1) * (big - 2) * (big - 3)))
+
+
+def gen_htest_ad():
+    mp.mp.dps = 60
+    rng = np.random.default_rng(20261230)
+    frozen = {"normal": st.norm, "uniform": st.uniform, "exponential": st.expon}
+    rows, failures = [], []
+
+    def add(dist, x, stored):
+        a2 = _ad_truth(dist, x)
+        fit = st.goodness_of_fit(frozen[dist], x, known_params={"loc": 0, "scale": 1},
+                                 statistic="ad", n_mc_samples=1, rng=1)
+        if abs(float(fit.statistic) - a2) > CONV_REL * max(a2, 1):
+            failures.append((dist, len(x), float(fit.statistic), float(a2)))
+        rows.append({"dist": dist, "n": len(x), **stored, "a2": float(a2)})
+
+    for n in (1, 2, 5, 20, 300):
+        for dist, draw in (("normal", rng.standard_normal), ("uniform", rng.random),
+                           ("exponential", rng.standard_exponential)):
+            x = [float(v) for v in draw(n)]
+            add(dist, x, {"x": x})
+    for n, far in ((5, (30.0,)), (5, (-40.0, 40.0)), (20, (7.0,)), (20, (8.0,)), (20, (-9.0,)),
+                   (20, (30.0,)), (300, (-8.0, 9.0)), (300, (40.0,))):
+        x = [float(v) for v in rng.standard_normal(n - len(far))] + list(far)
+        add("normal", x, {"x": x})
+    # A survival function below f64, and a cdf near 0.
+    x = [1e-9, 0.25, 1.5, 3.0, 800.0]
+    add("exponential", x, {"x": x})
+    # x_i = quantile((i − ½)/n) + shift, which the test forms itself. A² is the
+    # least one of its n at shift 0: up to n = 27 the crate stores it for each n.
+    for n, dist, shift in ([(n, "uniform", 0.0) for n in (*range(1, 29), 300, 20_000)]
+                           + [(20_000, "normal", 0.01), (20_000, "normal", -0.1), (20_000, "exponential", 0.02),
+                              (200_000, "normal", 0.01), (200_000, "exponential", 0.02)]):
+        level = (np.arange(1, n + 1) - 0.5) / n
+        add(dist, [float(v) + shift for v in frozen[dist].ppf(level)], {"shift": shift})
+
+    # Normality: A² of z = (x − mean)/sd, sd with n − 1. Long samples in few digits, to keep the file small.
+    normality = []
+
+    def add_normality(x):
+        v = [mp.mpf(t) for t in x]
+        mean = mp.fsum(v) / len(v)
+        sd = mp.sqrt(mp.fsum((t - mean) ** 2 for t in v) / (len(v) - 1))
+        z = [(t - mean) / sd for t in v]
+        a2 = _ad_truth("normal", z)
+        got = float(st.anderson(np.array(x), "norm").statistic)
+        if abs(got - a2) > CONV_REL * max(a2, 1):
+            failures.append(("normality", len(x), got, float(a2)))
+        normality.append({"n": len(x), "x": x, "a2": float(a2)})
+        return z
+
+    for n in (3, 8, 12, 300, 2000):
+        x = [float(v) for v in rng.standard_normal(n)]
+        add_normality(x if n < 300 else [round(v, 3) for v in x])
+    z = add_normality([round(float(v), 3) for v in rng.standard_normal(1999)] + [200.0])
+    if mp.ncdf(-max(z)) > 5e-324:
+        failures.append(("normality: the outlier is not below f64", float(max(z))))
+
+    # Two samples, against every split.
+    two = []
+
+    def add_two(a, b):
+        a, b = [float(v) for v in a], [float(v) for v in b]
+        a2, p = _ad2_truth(a, b)
+        if len(a) + len(b) > 3:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                got = float(st.anderson_ksamp([a, b], midrank=False).statistic)
+            want = (float(a2) - 1) / _ad2_sd(len(a), len(b))
+            if abs(got - want) > CONV_REL * max(abs(want), 1):
+                failures.append(("two samples", a, b, got, want))
+        two.append({"a": a, "b": b, "a2": float(a2), "p": float(p)})
+
+    for m, n in ((1, 1), (1, 2), (1, 9), (2, 2), (2, 7), (3, 3), (3, 10), (4, 6), (5, 5), (6, 9), (8, 8), (10, 10)):
+        for shift in (0, 1, 9):
+            x = [float(v) for v in rng.standard_normal(m + n)]
+            add_two(x[:m], [v + shift for v in x[m:]])
+    for m, n in ((1, 6), (2, 2), (4, 7), (7, 8), (10, 10)):
+        for levels in (2, 3, 6):
+            x = [int(v) for v in rng.integers(0, levels, m + n)]
+            if len(set(x)) > 1:
+                add_two(x[:m], x[m:])
+        # Half of the values equal, below or above the others.
+        for sign in (1, -1):
+            x = [sign * max(0.0, round(float(v), 1)) for v in rng.standard_normal(m + n)]
+            if len(set(x)) > 1:
+                add_two(x[:m], x[m:])
+
+    # Two large samples, against random splits. The first row has few enough of them for every split.
+    levels = [float(v) for v in range(20) for _ in range(250)]
+    a = [0.0, 1.0]
+    p = float(_ad2_truth(a, levels)[1])
+    large = [{"name": "2 v 5000, 20 levels", "runs": [[2, 251], [18, 250]], "in_a": [1, 1] + [0] * 18, "p": p, "se": 0}]
+    rng = np.random.default_rng(20261231)
+    for name, m, tail, runs, *draws in (
+        ("57 v 571, 603 equal", 57, 0.01, [[24, 1], [1, 603], [1, 1]]),
+        ("20 v 1e6, 70 outside", 20, 0.0014, [[1, 1_000_020 - 70], [70, 1]]),
+        ("300 v 300, ones and pairs", 300, 0.01, [[1, 1], [1, 2]] * 200),
+        ("1000 v 1000, 81 above", 1000, 0.0201, [[1, 1919], [81, 1]], 4_000_000),
+        ("1000 v 1000, 200 below, 100 above", 1000, 0.01, [[40, 5], [1, 1700], [20, 5]]),
+        ("250 v 250, 200 below, 180 above", 250, 0.01, [[20, 10], [1, 120], [18, 10]]),
+        ("250 000 v 250 000, 2000 outside", 250_000, 0.001, [[50, 20], [1, 498_000], [50, 20]]),
+    ):
+        in_a, p, se = _ad2_simulated(rng, runs, m, tail, *draws)
+        large.append({"name": name, "runs": runs, "in_a": in_a, "p": p, "se": se})
+    if failures:
+        print("\n*** HTEST_AD GATE FAILED — no fixture written ***")
+        for f_ in failures:
+            print("  ", f_)
+        sys.exit(1)
+    with open(os.path.join(OUT, "htest_ad.json"), "w") as f:
+        json.dump({"known": rows, "normality": normality, "two": two, "two_large": large}, f, indent=0)
+    print(f"wrote htest_ad.json ({len(rows)} known, {len(normality)} normality, {len(two)} + {len(large)} two-sample)")
+
+
 AREAS = {
     "special":      gen_special,
     "htest":        gen_htest,
@@ -4071,6 +4260,7 @@ AREAS = {
     "htest_logistic_skewed": gen_htest_logistic_skewed,
     "htest_rankcor": gen_htest_rankcor,
     "htest_signedrank": gen_htest_signedrank,
+    "htest_ad":     gen_htest_ad,
 }
 
 

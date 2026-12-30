@@ -627,12 +627,12 @@ fn walk_cost(p: &Pooled2, z: f64, side: Sidedness) -> f64 {
     cost + 80.0 * bounds * t0 as f64
 }
 
-/// p-value of `TwoSampleH::Ks` for `m·n·D = dmn`. Exact (`smirnov2_exact_sf`)
-/// when `m·n ≤ EXACT_MAX_POINTS` or `min(m, n) ≤ EXACT_MIN_SIZE`, without ties
-/// also when `m = n`, or two-sided when `m·n·(m + n) ≤ STRIP_MAX`. For other
-/// data exact by `smirnov2_walk_sf` up to the cost `WALK_MAX`, or
-/// `WALK_MAX_ROUGH` where the large-sample form is rough, and otherwise that
-/// form (`smirnov2_limit_sf`).
+/// p-value of `TwoSampleH::KolmogorovSmirnov` for `m·n·D = dmn`. Exact
+/// (`smirnov2_exact_sf`) when `m·n ≤ EXACT_MAX_POINTS` or
+/// `min(m, n) ≤ EXACT_MIN_SIZE`, without ties also when `m = n`, or two-sided
+/// when `m·n·(m + n) ≤ STRIP_MAX`. For other data exact by `smirnov2_walk_sf` up
+/// to the cost `WALK_MAX`, or `WALK_MAX_ROUGH` where the large-sample form is
+/// rough, and otherwise that form (`smirnov2_limit_sf`).
 pub(in crate::htest) fn smirnov2_sf(p: &Pooled2, dmn: u64, side: Sidedness) -> f64 {
     // `_ks2_large_rows` in scripts/gen_oracle.py has samples on both sides of `WALK_MAX`;
     // change together.
